@@ -1,0 +1,17 @@
+[package]
+name = "canvas-cpu"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[[bin]]
+name = "cpu-bench"
+path = "cpu.rs"
+
+[[bin]]
+name = "metal-bench"
+path = "ref.rs"
+
+[dependencies]
+argon2 = { version = "=0.5.3", default-features = false }
