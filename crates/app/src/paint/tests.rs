@@ -188,6 +188,92 @@ fn live_pair() -> Result<LivePair> {
 }
 
 #[tokio::test]
+async fn periodic_read_allows_publication_without_waiting_for_the_board() -> Result<()> {
+    let (mut app, _stream) = live_pair()?;
+    let first = submission(&app, 0)?;
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    pipe.feed.schedule_timer();
+    pipe.approved.push_back(first);
+    app.tick()?;
+    ensure!(app.view.synced, "live stream remains authoritative");
+    ensure!(app.view.refreshes == 1, "background GET started");
+    let active = app.pipeline.as_ref().context("pipeline")?;
+    ensure!(active.requests.len() == 1, "no duplicate snapshot");
+    ensure!(active.writes.len() == 1, "no timer barrier on POST");
+    ensure!(
+        app.job.as_ref().context("job")?.pending() == 1,
+        "track intent"
+    );
+    app.cancel_publications();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rate_limit_revokes_an_unstarted_board_request() -> Result<()> {
+    let (mut app, _stream) = live_pair()?;
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    let plan = pipe.client.refresh().await?;
+    pipe.read_board(plan, None);
+    app.receipt(
+        submission(&app, 0)?,
+        Ok(Reply::Limited(Duration::from_secs(17))),
+    )?;
+    ensure!(app.view.phase == Phase::Paused, "pause all admissions");
+    let draining = app.pipeline.as_mut().context("draining")?;
+    let report = draining
+        .requests
+        .join_next()
+        .await
+        .context("board request")??;
+    ensure!(matches!(report, Report::Cancelled), "GET after 429");
+    ensure!(app.ensure_rate_limit().is_err(), "respect Retry-After");
+    app.shutdown_writes().await
+}
+
+#[tokio::test]
+async fn pass_cannot_retire_a_timer_merge_after_its_http_task_has_left() -> Result<()> {
+    let (mut app, _stream) = live_pair()?;
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    pipe.feed.schedule_timer();
+    let job = app.job.as_mut().context("job")?;
+    ensure!(
+        pipe.feed.poll(job) == super::Action::Background,
+        "timer due"
+    );
+    pipe.feed.install(matching_first());
+    job.transition(0, Mark::Accepted);
+    job.transition(1, Mark::Unresolved);
+    app.complete_pass()?;
+    let done = app.store.next().await.context("commit")??;
+    let _saved = app.store.accept(done)?;
+    app.complete_pass()?;
+    ensure!(app.view.phase == Phase::Running, "merge still pending");
+    app.synchronize()?;
+    app.complete_pass()?;
+    ensure!(app.view.phase == Phase::Finished, "release on completion");
+    Ok(())
+}
+
+#[tokio::test]
+async fn periodic_read_cannot_erase_a_later_confirmation() -> Result<()> {
+    let (mut app, _stream) = live_pair()?;
+    let first = submission(&app, 0)?;
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    pipe.feed.submitted(first.work.pixel);
+    pipe.feed.schedule_timer();
+    app.synchronize()?;
+    app.receipt(first, Ok(Reply::Accepted))?;
+    let mut old = matching_first();
+    old.rgb.fill([0; 3]);
+    app.pipeline.as_mut().context("pipeline")?.feed.install(old);
+    app.synchronize()?;
+    ensure!(app.view.synced && app.view.refreshes == 1, "single read");
+    let job = app.job.as_ref().context("job")?;
+    ensure!(job.on_board() == 1 && job.accepted() == 1, "receipt wins");
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_conflict_does_not_freeze_its_neighbour() -> Result<()> {
     let (mut app, _stream) = live_pair()?;
     let first = submission(&app, 0)?;

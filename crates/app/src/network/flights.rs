@@ -1,4 +1,4 @@
-use super::{LEASE, bandwidth, demand::Load};
+use super::{LEASE, demand};
 use engine::Job;
 use model::{BatchKey, Node, Outcome, WINDOW, Work};
 use num_traits::ToPrimitive as _;
@@ -46,22 +46,11 @@ struct Credit {
 #[derive(Default)]
 struct Window {
     active: Vec<Flight>,
-    started: Option<Instant>,
     credit: Option<Credit>,
     fraction: Option<f64>,
 }
 
 impl Window {
-    // A remote executor is serial. Time spent waiting for the head to drain is
-    // not progress on any of its siblings, even if they arrived together.
-    fn remote_progress(&self, node: &Node, fraction: f64) -> f64 {
-        let (Some(head), Some(started)) = (self.active.first(), self.started) else {
-            return 0.0;
-        };
-        let elapsed = (started.elapsed().as_secs_f64() - node.rtt_ms / 1_000.0).max(0.0);
-        (elapsed * bandwidth(node)).min(head.units * fraction)
-    }
-
     fn observe(&mut self, flight: Flight, answers: &[Outcome]) {
         let hashes: f64 = answers.iter().map(|answer| f64::from(answer.hashes)).sum();
         if hashes > 0.0 && hashes <= flight.attempts {
@@ -78,7 +67,6 @@ type Expired = (String, BatchKey);
 #[derive(Default)]
 pub(crate) struct Flights {
     windows: BTreeMap<String, Window>,
-    collecting_since: Option<Instant>,
     last_depth: u32,
     sent: Option<Instant>,
 }
@@ -88,10 +76,13 @@ impl Flights {
         self.windows.values().all(|window| window.active.is_empty())
     }
 
-    pub(super) fn request_due(&self, depth: u32, now: Instant) -> bool {
-        depth != self.last_depth
-            || (depth != 0
-                && self
+    pub(super) fn request_due(&self, depth: u32, active: u32, now: Instant) -> bool {
+        if depth == 0 {
+            return self.last_depth != 0;
+        }
+        active < depth
+            && (depth != self.last_depth
+                || self
                     .sent
                     .is_none_or(|sent| now.saturating_duration_since(sent) >= RETRY))
     }
@@ -149,29 +140,22 @@ impl Flights {
             .flat_map(|window| &window.active)
     }
 
-    pub(super) fn remote_load(&self, node: &Node) -> Load {
-        let Some(window) = self.windows.get(&node.id) else {
-            return Load::default();
-        };
-        let total = window.active.iter().map(|flight| flight.units).sum();
-        let fraction = window.fraction.unwrap_or(1.0);
-        Load::new(total, fraction, window.remote_progress(node, fraction))
+    pub(super) fn committed(&self, node: &str) -> f64 {
+        self.for_node(node).map(|flight| flight.units).sum()
     }
 
-    pub(super) fn local_load(&self, node: &str, processed: impl Fn(BatchKey) -> u64) -> Load {
-        let Some(window) = self.windows.get(node) else {
-            return Load::default();
+    pub(super) fn reserve_ms(&self, node: &Node, processed: impl Fn(BatchKey) -> u64) -> u32 {
+        let Some(window) = self.windows.get(&node.id) else {
+            return 0;
         };
         let fraction = window.fraction.unwrap_or(1.0);
-        let mut total = 0.0;
-        let mut progress = 0.0;
+        let mut expected = 0.0;
         for flight in &window.active {
-            total += flight.units;
             let measured = processed(flight.key).to_f64().unwrap_or_default();
             // A long-running slice cannot pay down a queued sibling's estimate.
-            progress += measured.min(flight.units * fraction);
+            expected += flight.units.mul_add(fraction, -measured).max(0.0);
         }
-        Load::new(total, fraction, progress)
+        demand::millis(node, expected)
     }
 
     pub(super) fn get(&self, node: &str, key: BatchKey) -> Option<Flight> {
@@ -203,9 +187,6 @@ impl Flights {
             };
             grant.remaining = left;
         }
-        if window.active.is_empty() {
-            window.started = Some(Instant::now());
-        }
         window.active.push(flight);
         self.refresh(node);
         true
@@ -214,11 +195,7 @@ impl Flights {
     pub(super) fn remove(&mut self, node: &str, key: BatchKey) -> Option<Flight> {
         let window = self.windows.get_mut(node)?;
         let position = window.active.iter().position(|active| active.key == key)?;
-        let flight = window.active.remove(position);
-        if position == 0 {
-            window.started = (!window.active.is_empty()).then(Instant::now);
-        }
-        Some(flight)
+        Some(window.active.remove(position))
     }
 
     pub(super) fn complete(&mut self, node: &str, key: BatchKey, answers: &[Outcome]) -> bool {
@@ -253,23 +230,6 @@ impl Flights {
         {
             active.revoke(node);
         }
-    }
-
-    pub(super) const fn stop_collecting(&mut self) {
-        self.collecting_since = None;
-    }
-
-    // Only the reserve may wait briefly for a burst of outstanding price
-    // replies. Never wait for a full batch at the end of a pass.
-    pub(super) fn collecting(&mut self, now: Instant, available: usize, waiting: usize) -> bool {
-        if available < waiting.saturating_mul(8) {
-            let since = *self.collecting_since.get_or_insert(now);
-            if now.saturating_duration_since(since) < Duration::from_millis(8) {
-                return true;
-            }
-        }
-        self.stop_collecting();
-        false
     }
 
     pub(super) fn clear(&mut self, job: Option<&mut Job>) {

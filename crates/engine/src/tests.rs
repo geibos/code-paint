@@ -514,6 +514,27 @@ fn reconcile_exhausted_work_only_if_the_final_replay_color_matches() {
 }
 
 #[test]
+fn reconcile_exhausted_keeps_a_sibling_conflict_quarantined() {
+    let mut canvas = board();
+    canvas.rgb.fill([0; 3]);
+    let mut job = Job::restore(checkpoint(), vec![Mark::Open; 2], &canvas).expect("job");
+    assert_eq!(job.fetch(2), [0, 1], "two missing targets");
+    job.offer(0, CHALLENGE);
+    for _ in 0..4 {
+        exhaust_slice(&mut job);
+    }
+    job.intent_logged(1);
+    job.conflict(1);
+    job.observe(job.pixel(0).expect("first target"));
+    let _prior = job.changes();
+    job.reconcile_exhausted();
+    assert_eq!(job.changes(), [(0, Mark::Matched)], "save the match");
+    assert_eq!(job.unresolved(), 0, "no retry for the first target");
+    assert!(job.only_deferred(), "still waiting for the 409 snapshot");
+    assert!(job.fetch(2).is_empty(), "no premature reprice");
+}
+
+#[test]
 fn conflict_recovery_skips_a_fresh_match_without_reopening_other_targets() {
     let (mut job, _) = conflict_with_pending_sibling();
     job.transition(1, Mark::Unresolved);

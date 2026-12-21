@@ -1,4 +1,4 @@
-use crate::{Attempt, Config, Reply, Update, validate_work};
+use crate::{Attempt, Config, Refresh, Reply, Source, Update, validate_work};
 use anyhow::{Context as _, Result, bail, ensure};
 use core::{fmt, net::SocketAddr, time::Duration};
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -10,7 +10,7 @@ use reqwest::{
     redirect, retry,
 };
 use serde::{Deserialize, Serialize};
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -153,14 +153,32 @@ impl Remote {
         Ok(response)
     }
 
-    pub(super) async fn snapshot(&self) -> Result<(Config, Board)> {
+    async fn settings(&self) -> Result<(Settings, usize)> {
         let settings: Settings = serde_json::from_slice(&body(self.get("config").await?).await?)
             .context("Invalid Canvas configuration")?;
         settings.validate()?;
         let count = settings.pixel_count()?;
+        Ok((settings, count))
+    }
+
+    pub(super) async fn prepare_refresh(self: &Arc<Self>) -> Result<Refresh> {
+        let (settings, count) = self.settings().await?;
+        Ok(Refresh {
+            config: settings.config,
+            size: (settings.width, settings.height),
+            source: Source::Remote(Arc::clone(self), count),
+        })
+    }
+
+    pub(super) async fn read_colors(&self, rgb: &mut [[u8; 3]]) -> Result<()> {
+        read_exact(self.get("board").await?, rgb.as_flattened_mut()).await
+    }
+
+    pub(super) async fn snapshot(&self) -> Result<(Config, Board)> {
+        let (settings, count) = self.settings().await?;
         let mut rgb = vec![[0; 3]; count];
         let (pixels, heat) = tokio::join!(
-            async { read_exact(self.get("board").await?, rgb.as_flattened_mut()).await },
+            self.read_colors(&mut rgb),
             self.heat(count, settings.config.base_bits)
         );
         let board = Board {

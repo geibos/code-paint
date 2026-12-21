@@ -1,6 +1,3 @@
-#[path = "scenario.rs"]
-mod scenario;
-
 use super::Options;
 use clap::Parser as _;
 

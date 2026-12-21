@@ -1,4 +1,4 @@
-use super::{Flight, Flights, LEASE, Ready, Runtime, demand::Load};
+use super::{Flight, Flights, LEASE, Ready, Runtime};
 use crate::{executor::Completion, paint::Pipeline};
 use canvas::Client;
 use cluster::Event;
@@ -102,17 +102,15 @@ fn start(runtime: &mut Runtime, job: Job) {
 }
 
 fn take(node: &Node, job: &mut Job, queued: f64) -> usize {
-    let mut ready = Ready::default();
-    ready.include(node);
-    let limit = ready.share(node, job.available());
-    super::allocate(node, job, limit, Load::new(queued, 1.0, 0.0)).len()
+    let available = job.available();
+    super::allocate(node, job, available, queued).len()
 }
 
 fn local_share(peer: Node, measured: f64, price: Challenge, count: u16) -> usize {
     let mut runtime = coordinator(peer, measured);
     start(&mut runtime, priced(count, price));
     let mut ready = runtime.ready_pool(0);
-    reserve_for(&mut runtime, &mut ready, 0)
+    reserve_for(&mut runtime, &mut ready, 0).len()
 }
 
 #[tokio::test]
@@ -138,19 +136,17 @@ async fn single_pixel_bursts_rotate_even_to_the_slowest_worker() {
 }
 
 #[test]
-fn latency_amortization_stays_within_the_lease_and_advertised_capacity() {
+fn fifo_portion_respects_capacity_and_round_trip_without_latency_weighting() {
     let batch_size = |latency, capacity| {
         let mut peer = remote(4_096.0, latency);
-        peer.profile.cpu_hps = 4_096.0;
         peer.capacity = capacity;
         take(&peer, &mut priced(128, PRICE), 0.0)
     };
-    let local = batch_size(0.0, 64);
-    let distant = batch_size(250.0, 64);
-    assert!(distant > local, "amortize RTT with a backlog");
-    assert!(batch_size(11_750.0, 64) <= 4, "allow time for the reply");
+    assert_eq!(batch_size(0.0, 64), 16, "local portion");
+    assert_eq!(batch_size(250.0, 64), 16, "same portion over LAN");
+    assert_eq!(batch_size(11_750.0, 64), 2, "allow for return and variance");
     assert_eq!(batch_size(250.0, 2), 2, "respect worker capacity");
-    assert_eq!(batch_size(2_000.0, 4_096), 64, "protocol cap");
+    assert_eq!(batch_size(2_000.0, 4_096), 16, "large advertised capacity");
 }
 
 #[test]
@@ -172,52 +168,30 @@ fn cheap_hashes_do_not_inflate_the_lease_budget() {
 }
 
 #[test]
-fn equal_throughput_at_different_hash_costs_has_equal_weight() {
-    let cheap = Challenge { kib: 64, ..PRICE };
-    let mut peer = remote(524_288.0, 0.0);
-    peer.active_rate = peer.cpu_hps * f64::from(cheap.kib);
-    let share = local_share(peer, 0.0, cheap, 16);
-    assert_eq!(share, 8, "524288 at 64 KiB equals 32768 at 1024 KiB");
-}
-
-#[test]
-fn faster_nodes_receive_more_without_starving_the_last_peer() {
-    let equal = local_share(remote(32_768.0, 0.0), 0.0, PRICE, 16);
+fn scarce_work_is_shared_evenly_regardless_of_calibration_or_latency() {
     let faster = local_share(remote(32_768.0, 0.0), 131_072.0, PRICE, 16);
     let delayed = local_share(remote(32_768.0, 250.0), 0.0, PRICE, 16);
-    assert_eq!(equal, 8, "use calibration before the first sample");
-    assert!(
-        faster > equal && faster < 16,
-        "apply measured GPU throughput"
-    );
-    assert!(
-        delayed > equal && delayed < 16,
-        "latency matters on a short queue"
-    );
+    assert_eq!(faster, 8, "no GPU bonus");
+    assert_eq!(delayed, 8, "no LAN penalty");
     assert_eq!(local_share(remote(1.0, 0.0), 0.0, PRICE, 2), 1, "one each");
 }
 
 #[test]
-fn expensive_challenges_shrink_batches_without_waiting_for_more_work() {
-    let cheap = local_share(remote(32_768.0, 0.0), 0.0, PRICE, 64);
+fn actual_cost_only_shrinks_portions_at_the_lease_boundary() {
+    let peer = remote(1_024.0, 0.0);
     let hard = Challenge { bits: 10, ..PRICE };
     let heavy = Challenge {
         kib: 8_192,
         ..PRICE
     };
-    assert!(
-        local_share(remote(32_768.0, 0.0), 0.0, hard, 64) < cheap,
-        "attempts"
-    );
-    assert!(
-        local_share(remote(32_768.0, 0.0), 0.0, heavy, 64) < cheap,
-        "memory"
-    );
     assert_eq!(
-        local_share(remote(32_768.0, 0.0), 0.0, heavy, 1),
-        1,
-        "last pixel"
+        take(&peer, &mut priced(64, PRICE), 0.0),
+        16,
+        "room to spare"
     );
+    assert_eq!(take(&peer, &mut priced(64, hard), 0.0), 6, "attempts");
+    assert_eq!(take(&peer, &mut priced(64, heavy), 0.0), 3, "memory");
+    assert_eq!(take(&peer, &mut priced(1, heavy), 0.0), 1, "last pixel");
 }
 
 fn assign_peer(runtime: &mut Runtime, until: Instant) -> Outcome {
@@ -303,25 +277,26 @@ fn connected_worker_without_a_pull_does_not_spend_an_attempt() {
     assert_eq!(job.available(), 1, "work still ready");
 }
 
-#[test]
-fn a_long_local_slice_does_not_trigger_speculative_prefetch() {
+#[tokio::test]
+async fn long_reserve_still_fills_the_window_and_replaces_a_completed_slot() {
     let mut runtime = app();
     runtime.view.phase = Phase::Running;
+    runtime.view.synced = true;
     runtime.local_node.capacity = 1;
     runtime.local_node.profile.threads = 1;
-    runtime.local_node.profile.cpu_hps = 128.0;
+    runtime.local_node.profile.cpu_hps = 8.0;
     runtime.advertise();
-    runtime.job = Some(priced(5, PRICE));
+    runtime.pipeline = Some(Pipeline::new(Client::dry()));
+    runtime.job = Some(priced(5, Challenge { kib: 64, ..PRICE }));
     runtime.distribute();
-    assert_eq!(
-        runtime.local_node.inflight, 1,
-        "one slice already lasts 2 s"
-    );
-    assert_eq!(
-        runtime.job.expect("job").available(),
-        4,
-        "share remains available"
-    );
+    assert_eq!(runtime.local_node.inflight, 4, "four two-second slices fit");
+    let completed = next_computation(&mut runtime).await;
+    assert_eq!(runtime.local_node.inflight, 3, "only one reply consumed");
+    runtime.distribute();
+    assert_eq!(runtime.local_node.inflight, 4, "immediate refill");
+    let live = runtime.deadlines.get(&runtime.local_node.id, completed);
+    assert!(live.is_none(), "the fourth slot contains new work");
+    assert_eq!(runtime.job.expect("job").leased(), 4, "no overbooking");
 }
 
 #[test]
@@ -447,17 +422,19 @@ fn assignment(until: Instant) -> Event {
 #[test]
 fn worker_can_request_before_the_first_task_and_withdraw_while_unavailable() {
     let mut runtime = worker();
-    let depth = |app: &Runtime| app.desired_depth(app.local_load());
-    assert_eq!(depth(&runtime), 1, "request on connect");
+    assert_eq!(runtime.desired_depth(), 4, "full window on connect");
     let mut leader = runtime.view.nodes.last().expect("coordinator").clone();
     leader.job_active = true;
     runtime.network(Event::Stats(leader)).expect("new pass");
-    assert!(depth(&runtime) > 1, "ask for a reserve as the pass starts");
+    runtime
+        .network(assignment(deadline()))
+        .expect("first lease");
+    assert_eq!(runtime.desired_depth(), 4, "total depth, not a delta");
     runtime.local_node.capacity = 0;
-    assert_eq!(depth(&runtime), 0, "withdraw before calibration");
+    assert_eq!(runtime.desired_depth(), 0, "withdraw before calibration");
     runtime.local_node.capacity = 1;
     runtime.offline("leader");
-    assert_eq!(depth(&runtime), 0, "no request after disconnect");
+    assert_eq!(runtime.desired_depth(), 0, "no request after disconnect");
 }
 
 #[test]
@@ -534,44 +511,47 @@ fn mixed_and_partial_replies_leave_the_whole_window_intact() {
     assert_eq!(job.available(), 3, "one next slice per answer");
 }
 
-fn reserve_for(runtime: &mut Runtime, ready: &mut Ready, index: usize) -> usize {
+fn reserve_for(runtime: &mut Runtime, ready: &mut Ready, index: usize) -> Vec<Work> {
     let node = &mut runtime.view.nodes[index];
     let job = runtime.job.as_mut().expect("job");
-    let limit = ready.share(node, job.available());
-    let load = runtime.deadlines.remote_load(node);
-    let work = super::allocate(node, job, limit, load);
+    let limit = ready.share(job.available());
+    let committed = runtime.deadlines.committed(&node.id);
+    let work = super::allocate(node, job, limit, committed);
     let flight = Flight::new(&work, deadline()).expect("nonempty share");
     assert!(runtime.deadlines.reserve(node, flight), "free slot");
-    work.len()
+    work
 }
 
 #[test]
-fn both_passes_share_backlog_by_active_rate() {
+fn four_rounds_take_disjoint_fifo_portions_for_both_workers() {
     let mut runtime = coordinator(remote(8_192.0, 0.0), 24_576.0);
-    start(&mut runtime, priced(64, PRICE));
-    for slot in 0..2 {
+    start(&mut runtime, priced(129, PRICE));
+    let mut targets = (0..128).map(pixel);
+    for slot in 0..4 {
         let mut ready = runtime.ready_pool(slot);
         let fast = reserve_for(&mut runtime, &mut ready, 0);
         let slow = reserve_for(&mut runtime, &mut ready, 1);
-        assert_eq!((fast, slow), (24, 8), "three-to-one share in each pass");
+        assert_eq!((fast.len(), slow.len()), (16, 16), "equal portions");
+        let issued = fast.iter().chain(&slow).map(|work| work.pixel);
+        assert!(issued.eq(targets.by_ref().take(32)), "FIFO without repeats");
     }
-    assert_eq!(runtime.job.expect("job").leased(), 64, "backlog dispatched");
+    assert_eq!(runtime.job.expect("job").available(), 1, "no fifth offer");
     for node in &runtime.view.nodes {
-        assert_eq!(node.inflight, 2, "both windows filled");
+        assert_eq!(node.inflight, 4, "both windows filled");
     }
 }
 
 #[test]
-fn active_throughput_not_wall_time_controls_batch_cost() {
+fn active_throughput_not_wall_time_bounds_the_deadline() {
     let mut peer = remote(1.0, 0.0);
-    peer.profile.cpu_hps = 4_096.0;
+    peer.profile.cpu_hps = 256.0;
     let mut size = |rate| {
         peer.active_rate = rate;
         take(&peer, &mut priced(64, PRICE), 0.0)
     };
-    assert_eq!(size(0.0), 4, "cold start uses calibration");
-    assert_eq!(size(8_388_608.0), 8, "busy rate beats idle wall time");
-    assert_eq!(size(2_097_152.0), 2, "a slowdown shrinks the next portion");
+    assert_eq!(size(0.0), 6, "cold start uses calibration");
+    assert_eq!(size(8_388_608.0), 16, "active rate permits a full portion");
+    assert_eq!(size(131_072.0), 3, "a slowdown shrinks the next portion");
 }
 
 #[test]
@@ -665,8 +645,8 @@ fn a_new_match_does_not_take_the_idle_peers_share() {
     let mut first = runtime.ready_pool(0);
     let priced_job = runtime.job.as_mut().expect("priced job");
     for node in &runtime.view.nodes {
-        let limit = first.share(node, priced_job.available());
-        let batch = super::allocate(node, priced_job, limit, Load::default());
+        let limit = first.share(priced_job.available());
+        let batch = super::allocate(node, priced_job, limit, 0.0);
         assert_eq!(batch.len(), 1, "each free node gets one real target");
         assert_ne!(batch[0].pixel, pixel(0), "no work for a matching pixel");
     }
@@ -807,44 +787,55 @@ fn reserve_does_not_charge_a_slice_that_cannot_finish_behind_previous_work() {
 }
 
 #[test]
-fn reserve_coalescing_is_bounded_and_flushes_the_tail() {
-    let mut flights = Flights::default();
-    let now = Instant::now();
-    assert!(flights.collecting(now, 1, 1), "wait for outstanding quotes");
-    let later = now
-        .checked_add(Duration::from_millis(8))
-        .expect("short wait");
-    assert!(!flights.collecting(later, 1, 1), "bounded wait");
-    assert!(flights.collecting(later, 1, 1), "another burst");
-    assert!(!flights.collecting(later, 1, 0), "no more prices");
-    assert!(!flights.collecting(later, 20, 2), "backlog is sufficient");
+fn partial_tail_goes_to_a_running_executor_in_the_same_dispatch() {
+    let mut runtime = app();
+    runtime.view.phase = Phase::Running;
+    runtime.local_node.capacity = 64;
+    runtime.local_node.profile.threads = 1;
+    runtime.local_node.profile.cpu_hps = 32_768.0;
+    runtime.advertise();
+    runtime.job = Some(priced(49, Challenge { kib: 64, ..PRICE }));
+    runtime.distribute();
+    assert_eq!(
+        runtime.local_node.inflight, 4,
+        "three full portions and one point"
+    );
+    assert_eq!(
+        runtime.job.expect("job").leased(),
+        49,
+        "no coalescing delay"
+    );
 }
 
 #[test]
 fn reserve_budget_accounts_for_the_earlier_lease() {
     let peer = remote(1_024.0, 2_000.0);
     let size = |units| take(&peer, &mut priced(64, PRICE), units);
-    assert_eq!(size(0.0), 20, "five seconds after allowing for RTT");
+    assert_eq!(size(0.0), 16, "one full portion after allowing for RTT");
     assert_eq!(size(5_242_880.0), 10, "five seconds of prior work queued");
 }
 
-#[test]
-fn repeated_pull_does_not_refill_a_completed_slot() {
-    let mut runtime = app();
-    runtime.online(remote(32_768.0, 0.0));
-    runtime.view.phase = Phase::Running;
-    runtime.job = Some(priced(8, PRICE));
-    pull(&mut runtime, 2);
-    pull(&mut runtime, 2);
-    let first = assign_peer(&mut runtime, deadline());
-    pull(&mut runtime, 2);
-    let _second = assign_peer(&mut runtime, deadline());
-    let _ = runtime.deadlines.remove("worker", (&first).into());
-    assert_eq!(runtime.ready_pool(1).workers, 0, "both grants spent once");
-    pull(&mut runtime, 2);
-    assert_eq!(runtime.ready_pool(1).workers, 1, "fresh demand");
+#[tokio::test]
+async fn only_a_pull_after_the_reply_can_replace_a_spent_grant() {
+    let (mut runtime, first) = active_peer(&remote(32_768.0, 0.0), 8);
+    for _ in 1..4 {
+        let _sibling = assign_peer(&mut runtime, deadline());
+    }
+    pull(&mut runtime, 4);
+    runtime.receive_results(Some("worker"), &[first]);
+    assert_eq!(runtime.ready_pool(3).workers, 0, "no early grant");
+    pull(&mut runtime, 4);
+    pull(&mut runtime, 4);
+    assert_eq!(runtime.ready_pool(3).workers, 1, "immediate refill");
+    let next = assign_peer(&mut runtime, deadline());
+    runtime.receive_results(Some("worker"), &[first]);
+    let leased = runtime.job.as_ref().expect("job").leased();
+    assert_eq!(leased, 4, "stale reply keeps the replacement");
+    runtime.receive_results(Some("worker"), &[next]);
+    assert_eq!(runtime.ready_pool(3).workers, 0, "no doubled credit");
+    pull(&mut runtime, 4);
     pull(&mut runtime, 0);
-    assert_eq!(runtime.ready_pool(1).workers, 0, "withdrawal");
+    assert_eq!(runtime.ready_pool(3).workers, 0, "withdrawal");
 }
 
 #[test]
@@ -921,29 +912,34 @@ async fn dispatch_reserves_return_capacity_across_successive_offers() {
 fn reserve_uses_active_units_not_wall_clock_hashes() {
     let mut node = remote(1_024.0, 0.0);
     node.cpu_hps = 0.0;
-    let load = Load::new(524_288.0, 1.0, 131_072.0);
-    assert_eq!(load.millis(&node), 375, "measured work is deducted once");
+    let mut flights = Flights::default();
+    let batch = priced(2, PRICE).assign("worker", 2);
+    let flight = Flight::new(&batch, deadline()).expect("two slices");
+    assert!(flights.reserve(&mut node, flight), "available slot");
+    let reserve = |peer: &Node| flights.reserve_ms(peer, |_| 1 << 17);
+    assert_eq!(reserve(&node), 375, "measured work is deducted once");
     node.active_rate = 0.0;
     node.profile.cpu_hps = 512.0;
-    assert_eq!(load.millis(&node), 750, "calibrated fallback");
+    assert_eq!(reserve(&node), 750, "calibrated fallback");
     node.profile.cpu_hps = 1.0;
-    assert_eq!(load.millis(&node), 12_000, "wire-safe estimate");
+    assert_eq!(reserve(&node), 12_000, "wire-safe estimate");
 }
 
 #[test]
 fn worker_retries_only_after_timeout_or_a_real_transition() {
     let mut flights = Flights::default();
     let now = Instant::now();
-    assert!(flights.request_due(2, now), "first request");
-    flights.request_sent(2, now);
-    assert!(!flights.request_due(2, now), "no duplicate");
-    assert!(flights.request_due(0, now), "immediate withdrawal");
+    assert!(flights.request_due(4, 0, now), "first request");
+    flights.request_sent(4, now);
+    assert!(!flights.request_due(4, 1, now), "no duplicate on receipt");
+    assert!(flights.request_due(0, 4, now), "immediate withdrawal");
     let later = now.checked_add(Duration::from_secs(1)).expect("retry");
-    assert!(flights.request_due(2, later), "bounded retry");
+    assert!(flights.request_due(4, 3, later), "bounded retry");
+    assert!(!flights.request_due(4, 4, later), "no pull when full");
     flights.renew();
-    assert!(flights.request_due(2, now), "freshly released slot");
+    assert!(flights.request_due(4, 3, now), "freshly released slot");
     flights.request_sent(0, now);
-    assert!(!flights.request_due(0, later), "no withdrawal heartbeat");
+    assert!(!flights.request_due(0, 0, later), "no withdrawal heartbeat");
 }
 
 fn short_reply(flights: &mut Flights, node: &mut Node, job: &mut Job) {
@@ -970,13 +966,10 @@ fn early_returns_reduce_soft_forecast_but_not_the_cost_reserved_for_deadlines() 
     short_reply(&mut flights, &mut node, &mut job);
     let next = Flight::new(&job.assign("worker", 1), deadline()).expect("next");
     assert!(flights.reserve(&mut node, next), "second slot");
-    let load = flights.local_load(&node.id, |_| 0);
-    assert!(load.millis(&node) < 180, "measured shorter completion");
+    assert!(flights.reserve_ms(&node, |_| 0) < 180, "shorter forecast");
     node.rtt_ms = 11_520.0;
-    assert!(
-        load.budget(&node, &priced(1, PRICE)).is_none(),
-        "deadline still needs two full slices"
-    );
+    let size = take(&node, &mut priced(1, PRICE), flights.committed(&node.id));
+    assert_eq!(size, 0, "deadline still needs two full slices");
 }
 
 #[test]
@@ -991,32 +984,20 @@ fn progress_beyond_a_forecast_never_consumes_an_untouched_sibling() {
     assert!(flights.reserve(&mut node, head), "first slot");
     assert!(flights.reserve(&mut node, tail), "second slot");
     let measured = |key| if key == head.key { 1 << 20 } else { 0 };
-    let before = flights.local_load(&node.id, measured).millis(&node);
+    let before = flights.reserve_ms(&node, measured);
     let _finished = flights.remove(&node.id, head.key);
-    let after = flights.local_load(&node.id, measured).millis(&node);
+    let after = flights.reserve_ms(&node, measured);
     assert!(after > 0, "untouched work has a cost");
     assert_eq!(before, after, "no fictitious drop then jump on completion");
 }
 
 #[test]
-fn faster_progress_refills_an_open_window_before_the_first_reply() {
-    let mut node = remote(1_024.0, 0.0);
-    node.inflight = 1;
-    let load = Load::new(524_288.0, 1.0, 0.0);
-    assert_eq!(load.depth(&node, 0.0), 0, "half a second is plenty");
-    let almost_done = Load::new(524_288.0, 1.0, 458_752.0);
-    assert_eq!(almost_done.depth(&node, 0.0), 4, "short queue");
-    node.inflight = 4;
-    assert_eq!(almost_done.depth(&node, 0.0), 0, "hard window cap");
-}
-
-#[test]
-fn another_expensive_slice_cannot_overfill_a_short_reserve() {
+fn a_high_reserve_does_not_block_another_portion_inside_the_lease() {
     let peer = remote(512.0, 0.0);
-    let mut job = priced(1, PRICE);
-    let size = take(&peer, &mut job, 8_192.0);
-    assert_eq!(size, 0, "consider the actual price of the next point");
-    assert_eq!(job.available(), 1, "a free executor can take the point");
+    let mut job = priced(17, PRICE);
+    let size = take(&peer, &mut job, 1_048_576.0);
+    assert_eq!(size, 10, "two seconds queued, five seconds safe to offer");
+    assert_eq!(job.available(), 7, "unassigned points stay in the pool");
 }
 
 #[test]

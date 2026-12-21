@@ -6,39 +6,33 @@ use anyhow::{Error, Result};
 use cluster::{Event, Link};
 use compute::Execution;
 pub(crate) use demand::bandwidth;
-use demand::{Load, weight};
 use engine::Job;
 use flights::Flight;
 pub(crate) use flights::Flights;
 use model::{BatchKey, Node, Outcome, Phase, WINDOW, Work};
-use num_traits::ToPrimitive as _;
 use std::time::{Duration, Instant};
 
 const LEASE: Duration = Duration::from_secs(12);
 const MAX_PEERS: usize = 64;
+// Keep the LAN v3 receive limit independent of the scheduler's smaller takes.
 pub(crate) const MAX_BATCH: u32 = 64;
+pub(crate) const PORTION: usize = 16;
 
-fn allocate(node: &Node, job: &mut Job, limit: usize, load: Load) -> Vec<Work> {
-    let Some(units) = load.budget(node, job) else {
+fn allocate(node: &Node, job: &mut Job, share: usize, committed: f64) -> Vec<Work> {
+    let Some(units) = demand::budget(node, job, committed) else {
         return Vec::new();
     };
-    job.assign_within(&node.id, limit, units)
+    let capacity = usize::try_from(node.capacity).unwrap_or_default();
+    job.assign_within(&node.id, share.min(capacity).min(PORTION), units)
 }
 
-#[derive(Default)]
 struct Ready {
     slot: usize,
     workers: usize,
-    weight: f64,
     first: Option<usize>,
 }
 
 impl Ready {
-    fn include(&mut self, node: &Node) {
-        self.workers = self.workers.saturating_add(1);
-        self.weight += weight(node);
-    }
-
     fn cursor(&mut self, index: usize) -> usize {
         let next = index.saturating_add(1);
         let after_first = *self.first.get_or_insert(next);
@@ -46,24 +40,12 @@ impl Ready {
         if self.workers == 0 { after_first } else { next }
     }
 
-    fn share(&mut self, node: &Node, available: usize) -> usize {
-        let speed = weight(node);
-        let share = match self.workers {
-            1 => available,
-            _ if self.weight > 0.0 => (available.to_f64().unwrap_or_default() * speed
-                / self.weight)
-                .round()
-                .to_usize()
-                .unwrap_or_default(),
-            _ => available.div_ceil(self.workers),
-        };
-        self.weight -= speed;
+    // Divide scarce points among workers at the same depth. A short take
+    // leaves more for the next worker, without waiting for another price.
+    const fn share(&mut self, available: usize) -> usize {
+        let share = available.div_ceil(self.workers);
         self.workers = self.workers.saturating_sub(1);
-        // Reserve one item per later worker. For smaller bursts the rotating
-        // cursor chooses who gets the next item, regardless of speed.
-        let capacity = usize::try_from(node.capacity.min(MAX_BATCH)).unwrap_or_default();
-        let limit = share.min(available.saturating_sub(self.workers)).max(1);
-        capacity.min(limit)
+        share
     }
 }
 
@@ -231,19 +213,19 @@ impl Runtime {
         self.log(format!("Node {identity} offline"));
     }
 
-    fn leader(&self) -> Option<&Node> {
-        self.view
-            .nodes
-            .iter()
-            .find(|peer| peer.connected && peer.id != self.local_node.id)
-    }
-
     fn ready_for_work(&self) -> bool {
+        if self.blocked() || self.executor.calibrating() || self.local_node.capacity == 0 {
+            return false;
+        }
+        if self.view.coordinator {
+            return self.view.phase == Phase::Running && self.job.is_some();
+        }
         matches!(self.view.phase, Phase::Idle | Phase::Running)
-            && !self.blocked()
-            && !self.executor.calibrating()
-            && self.local_node.capacity > 0
-            && self.leader().is_some()
+            && self
+                .view
+                .nodes
+                .iter()
+                .any(|peer| peer.connected && peer.id != self.local_node.id)
     }
 
     fn accept_request(&mut self, identity: &str, slots: u32) {
@@ -261,49 +243,32 @@ impl Runtime {
         }
     }
 
-    fn local_load(&self) -> Load {
-        self.deadlines.local_load(&self.local_node.id, |key| {
-            self.executor.processed_units(key)
-        })
-    }
-
-    fn desired_depth(&self, load: Load) -> u32 {
-        let node = &self.local_node;
-        if node.capacity == 0 || self.executor.calibrating() || self.blocked() {
-            return 0;
+    fn desired_depth(&self) -> u32 {
+        if self.ready_for_work() {
+            u32::try_from(WINDOW).unwrap_or_default()
+        } else {
+            0
         }
-        if self.view.coordinator {
-            if self.view.phase != Phase::Running || self.job.is_none() {
-                return 0;
-            }
-            return load.depth(node, 0.0);
-        }
-        if !self.ready_for_work() {
-            return 0;
-        }
-        let latency = self.leader().map_or(0.0, |peer| peer.rtt_ms / 1_000.0);
-        let depth = load.depth(node, latency);
-        if node.job_active { depth } else { depth.min(1) }
     }
 
     pub(crate) fn refresh_demand(&mut self) {
-        let load = self.local_load();
-        self.local_node.reserve_ms = load.millis(&self.local_node);
-        let depth = self.desired_depth(load);
+        self.local_node.reserve_ms = self
+            .deadlines
+            .reserve_ms(&self.local_node, |key| self.executor.processed_units(key));
+        let depth = self.desired_depth();
+        let active = self.local_node.inflight;
         let now = Instant::now();
-        if !self.deadlines.request_due(depth, now) {
+        if !self.deadlines.request_due(depth, active, now) {
             return;
         }
-        if self.view.coordinator {
-            if let Some(job) = &self.job {
-                self.deadlines
-                    .request(&self.local_node.id, depth, job.generation());
-            }
+        if self.view.coordinator
+            && let Some(job) = &self.job
+        {
+            self.deadlines
+                .request(&self.local_node.id, depth, job.generation());
+        }
+        if self.view.coordinator || self.link.as_ref().is_some_and(|link| link.pull(depth)) {
             self.deadlines.request_sent(depth, now);
-        } else if self.link.as_ref().is_some_and(|link| link.pull(depth)) {
-            self.deadlines.request_sent(depth, now);
-        } else {
-            self.deadlines.renew();
         }
     }
 
@@ -422,6 +387,8 @@ impl Runtime {
     }
 
     fn refill(&mut self) {
+        // Queue the result/decline first. Its replacement needs a fresh
+        // absolute request even though our desired depth is still WINDOW.
         self.deadlines.renew();
         self.refresh_demand();
         self.advertise();
@@ -555,16 +522,17 @@ impl Runtime {
     }
 
     fn ready_pool(&self, slot: usize) -> Ready {
-        let mut ready = Ready {
+        let workers = self
+            .view
+            .nodes
+            .iter()
+            .filter(|node| self.eligible(node, slot))
+            .count();
+        Ready {
             slot,
-            ..Ready::default()
-        };
-        for node in &self.view.nodes {
-            if self.eligible(node, slot) {
-                ready.include(node);
-            }
+            workers,
+            first: None,
         }
-        ready
     }
 
     fn dispatch_room(&self) -> usize {
@@ -588,30 +556,14 @@ impl Runtime {
         }
         self.refresh_demand();
         let start = self.next_node.min(self.view.nodes.len());
-        let mut collected = false;
+        // Serve idle executors first, then fill one more slot per round.
         for slot in 0..WINDOW {
             if self.job.as_ref().is_none_or(|job| job.available() == 0) {
                 break;
             }
             let mut ready = self.ready_pool(slot);
-            let reserve = slot != 0 && ready.workers != 0;
-            // A burst incurs at most one coalescing delay across all depths.
-            if reserve && !collected && self.collecting(ready.workers) {
-                return;
-            }
-            collected |= reserve;
             self.serve(start, &mut ready);
         }
-        self.deadlines.stop_collecting();
-    }
-
-    fn collecting(&mut self, waiting: usize) -> bool {
-        self.pipeline
-            .as_ref()
-            .is_some_and(|pipe| pipe.pricing() > 0)
-            && self
-                .deadlines
-                .collecting(Instant::now(), self.dispatch_room(), waiting)
     }
 
     fn serve(&mut self, start: usize, remaining: &mut Ready) {
@@ -629,7 +581,7 @@ impl Runtime {
             if room == 0 {
                 break;
             }
-            let limit = remaining.share(node, room);
+            let limit = remaining.share(room);
             if self.offer_batch(index, limit).is_some() {
                 self.next_node = remaining.cursor(index);
             }
@@ -639,13 +591,9 @@ impl Runtime {
     fn offer_batch(&mut self, index: usize, limit: usize) -> Option<()> {
         let node = self.view.nodes.get(index)?;
         let local = node.id == self.local_node.id;
-        let load = if local {
-            self.local_load()
-        } else {
-            self.deadlines.remote_load(node)
-        };
+        let committed = self.deadlines.committed(&node.id);
         let until = Instant::now().checked_add(LEASE)?;
-        let batch = allocate(node, self.job.as_mut()?, limit, load);
+        let batch = allocate(node, self.job.as_mut()?, limit, committed);
         let flight = Flight::new(&batch, until)?;
         if local {
             self.assign_local(flight, batch);

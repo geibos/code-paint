@@ -808,6 +808,17 @@ fn compact_live_review_names_the_choice_and_defaults_to_no() -> Result<()> {
 }
 
 #[test]
+fn periodic_read_is_visible_without_reporting_a_stale_board() -> Result<()> {
+    let mut view = running();
+    view.synced = true;
+    view.sync_detail = "timer: read".into();
+    let screen = Operator::new(view).screen(160, 46)?;
+    ensure!(screen.text.contains("Synced · timer: read"), "background");
+    ensure!(!screen.text.contains("On board 30% stale"), "live board");
+    Ok(())
+}
+
+#[test]
 fn board_refresh_names_the_trigger_and_stage() -> Result<()> {
     let mut view = live();
     view.preview = None;

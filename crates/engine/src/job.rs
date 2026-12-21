@@ -564,7 +564,7 @@ impl Job {
             work.start = next;
             self.ready.push_back(portion);
         } else {
-            // A final slice may complete during a board read, before WS replay.
+            // A final slice may complete before a snapshot and its WS edits are merged.
             self.exhausted_slices.push(index);
             self.transition(index, Mark::Unresolved);
         }
@@ -586,8 +586,8 @@ impl Job {
         self.transition(index, Mark::Open);
     }
 
-    /// After applying a fresh snapshot and replaying updates, reprice only misses.
-    pub fn release_deferred(&mut self) {
+    /// Retire final slices matching the merged board without releasing HTTP 409 conflicts.
+    pub fn reconcile_exhausted(&mut self) {
         for index in mem::take(&mut self.exhausted_slices) {
             if self
                 .points
@@ -597,6 +597,11 @@ impl Job {
                 self.transition(index, Mark::Matched);
             }
         }
+    }
+
+    /// After applying a fresh snapshot and replaying updates, reprice only misses.
+    pub fn release_deferred(&mut self) {
+        self.reconcile_exhausted();
         for index in mem::take(&mut self.deferred) {
             if !self.skip_matching(index) {
                 self.fetch_queue.push_back(index);

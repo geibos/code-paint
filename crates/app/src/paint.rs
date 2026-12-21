@@ -1,12 +1,12 @@
 //! Bounded asynchronous work. Only this coordinator module can publish a pixel.
 use crate::runtime::Runtime;
 use anyhow::{Context as _, Error, Result, ensure};
-use canvas::{Client, Config, Reply, forbidden, retry_after};
+use canvas::{Client, Refresh, Reply, forbidden, retry_after};
 use cluster::Link;
 use core::time::Duration;
 use engine::{Job, Solution};
 use feed::{Action, Feed};
-use gate::{BlockFlag, Denied};
+use gate::{BlockFlag, Denied, Gate};
 use journal::Done;
 pub(crate) use journal::{Journal, Saved};
 use model::{Board, Challenge, Phase, Queues, Snapshot as View, Stage, WaitReason};
@@ -38,14 +38,13 @@ const CONFLICT_WINDOW: Duration = Duration::from_secs(1);
 const MAX_RETRIES: u32 = 4;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-type Snapshot = (Config, Board);
-
 #[expect(
     clippy::partial_pub_fields,
     reason = "Manual retry reuses the client's dry board but never the previous pass's queues"
 )]
 pub(crate) struct Pipeline {
     feed: Feed,
+    reads: Gate,
     pub client: Client,
     requests: JoinSet<Report>,
     writes: JoinSet<Receipt>,
@@ -63,7 +62,9 @@ pub(crate) struct Pipeline {
 enum Report {
     Quote(usize, Duration, Result<Challenge>),
     Verified(Solution, bool),
-    Refresh(Result<Snapshot>),
+    Configured(Result<Refresh>),
+    Colors(Result<Board>),
+    Cancelled,
 }
 
 enum Receipt {
@@ -86,6 +87,7 @@ impl Pipeline {
     pub(crate) fn new(client: Client) -> Self {
         Self {
             feed: Feed::new(client.listen()),
+            reads: Gate::default(),
             client,
             requests: JoinSet::new(),
             writes: JoinSet::new(),
@@ -127,19 +129,18 @@ impl Pipeline {
             self.feed.request_refresh();
         }
         let action = self.feed.poll(job);
-        if action != Action::Ready {
+        if !matches!(action, Action::Ready | Action::Background) {
             return action;
         }
         let confirmed = self.feed.confirm_ready();
-        if confirmed == Action::Ready && self.feed.take_refreshed() {
+        if confirmed != Action::Ready {
+            return confirmed;
+        }
+        if self.feed.take_refreshed() {
             job.release_deferred();
             self.conflict_since = None;
         }
-        confirmed
-    }
-
-    pub(crate) const fn pricing(&self) -> usize {
-        self.pricing
+        action
     }
 
     pub(crate) fn verify(&mut self, candidate: Solution) {
@@ -275,7 +276,16 @@ impl Pipeline {
         let client = self.client.clone();
         let _task = self
             .requests
-            .spawn(async move { Report::Refresh(client.snapshot().await) });
+            .spawn(async move { Report::Configured(client.refresh().await) });
+    }
+
+    fn read_board(&mut self, plan: Refresh, blocked: Option<BlockFlag>) {
+        let gate = self.reads.clone();
+        let _task = self.requests.spawn(async move {
+            gate.start(blocked, plan.read())
+                .await
+                .map_or(Report::Cancelled, Report::Colors)
+        });
     }
 
     fn submit(&mut self, solution: Solution, author: String, blocked: Option<BlockFlag>) {
@@ -465,7 +475,7 @@ impl Runtime {
             .as_mut()
             .context("Missing Canvas connection")?;
         let action = pipe.synchronize(job);
-        self.view.synced = action == Action::Ready;
+        self.view.synced = matches!(action, Action::Ready | Action::Background);
         self.view.deferred = job.deferred();
         pipe.feed
             .sync_detail()
@@ -481,7 +491,7 @@ impl Runtime {
             }
             Action::Forbidden => self.stop_canvas("Canvas WebSocket forbidden (HTTP 403)")?,
             Action::Limited(wait) => self.backoff("Canvas WebSocket rate limit", Some(wait))?,
-            Action::Refresh => {
+            Action::Refresh | Action::Background => {
                 self.view.refreshes = self.view.refreshes.saturating_add(1);
                 self.pipeline
                     .as_mut()
@@ -548,7 +558,16 @@ impl Runtime {
             Report::Quote(index, duration, quote) => self.quote(index, duration, quote),
             Report::Verified(solution, true) => self.verified(solution),
             Report::Verified(solution, false) => self.reject_proof(solution),
-            Report::Refresh(snapshot) => self.reload(snapshot),
+            Report::Configured(Ok(plan)) => self.request_board(plan),
+            Report::Colors(Ok(board)) => {
+                let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
+                pipe.feed.install(board);
+                Ok(())
+            }
+            Report::Configured(Err(error)) | Report::Colors(Err(error)) => {
+                self.request_failed(&error)
+            }
+            Report::Cancelled => Ok(()),
         }
     }
 
@@ -602,25 +621,22 @@ impl Runtime {
         Ok(())
     }
 
-    fn reload(&mut self, snapshot: Result<Snapshot>) -> Result<()> {
-        let (config, board) = match snapshot {
-            Ok(pair) => pair,
-            Err(error) => return self.request_failed(&error),
-        };
+    fn request_board(&mut self, plan: Refresh) -> Result<()> {
+        if self.view.phase != Phase::Running || self.blocked() {
+            return Ok(());
+        }
+        let config = plan.config();
         let job = self.job.as_ref().context("Missing job")?;
         if config.read_only
             || config.ends_at != job.saved().ends_at
-            || (board.width, board.height) != job.saved().board_size
+            || plan.size() != job.saved().board_size
         {
             return self.stop_canvas("Canvas closed or changed · review placement");
         }
         self.view.bits = config.base_bits;
         self.view.kib = config.pow_kib;
-        let pipe = self
-            .pipeline
-            .as_mut()
-            .context("Missing Canvas connection")?;
-        pipe.feed.install(board);
+        let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
+        pipe.read_board(plan, self.link.as_ref().map(Link::block_flag));
         Ok(())
     }
 
@@ -648,6 +664,7 @@ impl Runtime {
     pub(crate) fn cancel_publications(&mut self) {
         if let Some(pipe) = &mut self.pipeline {
             pipe.feed.gate().stop();
+            pipe.reads.stop();
             if let Some(job) = &mut self.job {
                 pipe.withdraw(job);
             }
@@ -682,19 +699,25 @@ impl Runtime {
         Ok(())
     }
 
-    fn finish_pause(&mut self) -> Result<()> {
+    fn retire_report(&mut self, report: Report) -> Result<()> {
         // Concurrent GETs may carry a longer Retry-After than the request that paused us.
+        match report {
+            Report::Quote(index, duration, quote) => self.quote(index, duration, quote),
+            Report::Configured(Err(error)) | Report::Colors(Err(error)) => {
+                self.request_failed(&error)
+            }
+            Report::Verified(..) => self.check_finished(),
+            Report::Configured(Ok(_)) | Report::Colors(Ok(_)) | Report::Cancelled => Ok(()),
+        }
+    }
+
+    fn finish_pause(&mut self) -> Result<()> {
         while let Some(done) = self
             .pipeline
             .as_mut()
             .and_then(|pipe| pipe.requests.try_join_next())
         {
-            match done? {
-                Report::Quote(index, duration, quote) => self.quote(index, duration, quote)?,
-                Report::Refresh(Err(error)) => self.request_failed(&error)?,
-                Report::Verified(..) => self.check_finished()?,
-                Report::Refresh(Ok(_)) => {}
-            }
+            self.retire_report(done?)?;
         }
         self.flush()?;
         if !self.drain_writes() {
@@ -807,9 +830,7 @@ impl Runtime {
             .as_mut()
             .context("Missing Canvas connection")?;
         job.transition(solution.index, Mark::Accepted);
-        if pipe.feed.take_unobserved(solution.work.pixel) {
-            job.observe(solution.work.pixel);
-        }
+        pipe.feed.accepted(job, solution.work.pixel);
         if self.view.phase == Phase::Running {
             self.retries = 0;
         }
@@ -892,7 +913,13 @@ impl Runtime {
 
     fn complete_pass(&mut self) -> Result<()> {
         self.flush()?;
-        if self.store.busy() {
+        // A background read can still carry a refusal or reconcile an exhausted point.
+        if self.drain_writes()
+            || self
+                .pipeline
+                .as_ref()
+                .is_some_and(|pipe| pipe.feed.background_active())
+        {
             return Ok(());
         }
         if self.job.as_ref().context("Missing job")?.unresolved() > 0 {

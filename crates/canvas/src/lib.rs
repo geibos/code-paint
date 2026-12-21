@@ -79,6 +79,52 @@ enum Backend {
     Dry(Arc<Simulation>),
 }
 
+/// An in-pass RGB read, split at the point where the coordinator must
+/// recheck the event and any limits received while loading the configuration.
+pub struct Refresh {
+    config: Config,
+    size: (u32, u32),
+    source: Source,
+}
+
+enum Source {
+    Remote(Arc<Remote>, usize),
+    Local(Board),
+}
+
+impl Refresh {
+    /// Latest event metadata, available before requesting the board.
+    #[must_use]
+    pub const fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Width and height of the board advertised by the configuration.
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Fetch colors only. Heat is used at placement, never during a pass.
+    ///
+    /// # Errors
+    /// Propagates transport errors, invalid lengths and server refusals.
+    pub async fn read(self) -> Result<Board> {
+        let (remote, count) = match self.source {
+            Source::Local(board) => return Ok(board),
+            Source::Remote(remote, count) => (remote, count),
+        };
+        let mut rgb = vec![[0; 3]; count];
+        remote.read_colors(&mut rgb).await?;
+        Ok(Board {
+            width: self.size.0,
+            height: self.size.1,
+            rgb,
+            heat: None,
+        })
+    }
+}
+
 impl Client {
     /// Prepare the official HTTPS/WSS client without opening a connection.
     ///
@@ -121,6 +167,24 @@ impl Client {
         match &self.0 {
             Backend::Http(remote) => remote.snapshot().await,
             Backend::Dry(board) => Ok(board.snapshot().await),
+        }
+    }
+
+    /// Prepare a refresh without starting any follow-up HTTP requests.
+    ///
+    /// # Errors
+    /// Returns server refusals, invalid configurations and transport errors.
+    pub async fn refresh(&self) -> Result<Refresh> {
+        match &self.0 {
+            Backend::Http(remote) => remote.prepare_refresh().await,
+            Backend::Dry(simulation) => {
+                let (config, board) = simulation.snapshot().await;
+                Ok(Refresh {
+                    config,
+                    size: (board.width, board.height),
+                    source: Source::Local(board),
+                })
+            }
         }
     }
 

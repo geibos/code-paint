@@ -1,6 +1,6 @@
 use super::PRICE_WINDOW;
-use crate::network::bandwidth;
-use model::{Challenge, Snapshot};
+use crate::network::{PORTION, bandwidth};
+use model::{Challenge, Snapshot, WINDOW};
 use num_traits::ToPrimitive;
 
 const HORIZON_SECONDS: f64 = 2.0;
@@ -28,13 +28,7 @@ impl Supply {
         self.measured = self.measured || settled(history).is_some();
     }
 
-    fn compute_rate(&self, view: &Snapshot) -> f64 {
-        let rate: f64 = view
-            .nodes
-            .iter()
-            .filter(|node| node.connected && node.capacity > 0)
-            .map(bandwidth)
-            .sum();
+    fn compute_rate(&self, view: &Snapshot, rate: f64) -> f64 {
         let cost = self
             .cost
             .unwrap_or_else(|| expected_cost(view.bits, view.kib));
@@ -47,7 +41,8 @@ impl Supply {
     }
 
     pub(super) fn target(&self, view: &Snapshot) -> usize {
-        let compute = self.compute_rate(view);
+        let (rate, reserve) = cluster_capacity(view);
+        let compute = self.compute_rate(view, rate);
         let throughput = self
             .acceptance(&view.accepted_history)
             .map_or(compute, |api| api.min(compute));
@@ -55,6 +50,7 @@ impl Supply {
             .ceil()
             .to_usize()
             .unwrap_or(MAX_READY)
+            .max(reserve)
             .clamp(1, MAX_READY)
     }
 
@@ -70,6 +66,20 @@ impl Supply {
         let total: f64 = recent.iter().filter_map(ToPrimitive::to_f64).sum();
         Some(total / recent.len().to_f64()?)
     }
+}
+
+// Keep a complete refill ready even after a quiet interval on the receiving API.
+fn cluster_capacity(view: &Snapshot) -> (f64, usize) {
+    let mut rate = 0.0;
+    let mut reserve = 0_usize;
+    for node in &view.nodes {
+        if node.connected && node.capacity > 0 {
+            rate += bandwidth(node);
+            let capacity = usize::try_from(node.capacity).unwrap_or(PORTION);
+            reserve = reserve.saturating_add(capacity.min(PORTION).saturating_mul(WINDOW));
+        }
+    }
+    (rate, reserve)
 }
 
 fn settled(history: &[u64]) -> Option<usize> {

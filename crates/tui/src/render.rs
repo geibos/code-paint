@@ -483,14 +483,23 @@ fn sync_status(snapshot: &Snapshot) -> &str {
     }
 }
 
-fn canvas(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+fn canvas_rate(snapshot: &Snapshot) -> String {
     let sync = sync_status(snapshot);
     let kind = if snapshot.dry_run || snapshot.dry_only {
         "Simulated"
     } else {
         "Accepted"
     };
-    let speed = format!("{kind} {:.2} px/s  {sync}", snapshot.accepted_ps);
+    let mut speed = format!("{kind} {:.2} px/s  {sync}", snapshot.accepted_ps);
+    if snapshot.synced && snapshot.phase == Phase::Running && !snapshot.sync_detail.is_empty() {
+        speed.push_str(" · ");
+        speed.push_str(&snapshot.sync_detail);
+    }
+    speed
+}
+
+fn canvas(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let speed = canvas_rate(snapshot);
     let (width, height, bits) = (snapshot.width, snapshot.height, snapshot.bits);
     let board = format!("{width}×{height}  {bits} bits  {} KiB", snapshot.kib);
     let reads = format!(

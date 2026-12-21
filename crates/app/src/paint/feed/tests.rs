@@ -1,8 +1,8 @@
-use super::{Action, Feed, State, UPDATE_BUDGET};
+use super::{Action, Feed, UPDATE_BUDGET};
 use canvas::Update;
 use core::time::Duration;
 use engine::Job;
-use model::{Board, Pixel};
+use model::{Board, Challenge, Outcome, Pixel};
 use storage::{Checkpoint, Mark};
 use tokio::sync::mpsc;
 
@@ -10,6 +10,12 @@ const TARGET: Pixel = Pixel {
     x: 0,
     y: 0,
     rgb: [7; 3],
+};
+
+const CHALLENGE: Challenge = Challenge {
+    epoch: [7; 16],
+    bits: 8,
+    kib: 1024,
 };
 
 fn blank() -> Board {
@@ -198,14 +204,265 @@ async fn soft_refresh_revokes_old_publication_permits() {
 
 fn timed_read(job: &mut Job) -> (Sender, Feed) {
     let (sender, mut feed) = live(job);
-    let State::Live(started) = &mut feed.state else {
-        panic!("expected live session");
-    };
-    *started = started.checked_sub(Duration::from_secs(30)).expect("timer");
-    assert_eq!(feed.poll(job), Action::Refresh, "periodic snapshot");
+    feed.schedule_timer();
+    assert_eq!(feed.poll(job), Action::Background, "periodic snapshot");
+    assert!(
+        feed.background_active(),
+        "read must finish before pass ends"
+    );
     assert!(feed.can_compute(), "timer does not stop priced work");
     assert_eq!(feed.sync_detail(), "timer: read", "periodic read");
     (sender, feed)
+}
+
+fn painted() -> Board {
+    let mut board = blank();
+    board.rgb.fill(TARGET.rgb);
+    board
+}
+
+fn spend_last_slice(job: &mut Job) {
+    assert_eq!(job.fetch(1), [0], "missing target");
+    job.offer(0, CHALLENGE);
+    for _ in 0..4 {
+        let work = job.assign("one", 1).pop().expect("next slice");
+        let miss = Outcome {
+            generation: work.generation,
+            id: work.id,
+            hashes: work.attempts,
+            nonce: None,
+        };
+        assert!(
+            job.resolve_batch("one", &[miss], |_| panic!("proof")),
+            "miss"
+        );
+    }
+    assert_eq!(job.unresolved(), 1, "exhausted");
+}
+
+#[test]
+fn timer_reconciles_final_empty_slice_with_the_merged_color() {
+    for (snapshot, edit, unresolved) in [
+        (painted(), None, 0),
+        (blank(), Some(TARGET), 0),
+        (painted(), Some(Pixel::default()), 1),
+    ] {
+        let mut job = job();
+        let (sender, mut feed) = timed_read(&mut job);
+        spend_last_slice(&mut job);
+        feed.install(snapshot);
+        assert!(feed.background_active(), "must still apply the board");
+        if let Some(pixel) = edit {
+            sender.try_send(Update::Pixel(pixel)).expect("latest edit");
+        }
+        assert_eq!(feed.poll(&mut job), Action::Ready, "merged");
+        assert_eq!(job.unresolved(), unresolved, "final color determines retry");
+        assert!(!feed.background_active(), "pass can finish");
+        assert!(!feed.take_refreshed(), "not a 409 release");
+    }
+}
+
+#[test]
+fn timer_does_not_start_after_the_final_slice() {
+    let mut job = job();
+    let (_sender, mut feed) = live(&mut job);
+    spend_last_slice(&mut job);
+    feed.schedule_timer();
+    assert_eq!(feed.poll(&mut job), Action::Ready, "no extra GET");
+    assert!(!feed.background_active(), "no new work on completion");
+}
+
+#[tokio::test]
+async fn timer_neither_drains_writes_nor_loses_a_receipt_during_read() {
+    let mut job = job();
+    let (_sender, mut feed) = live(&mut job);
+    let gate = feed.gate().clone();
+    job.intent_logged(0);
+    feed.submitted(TARGET);
+    feed.schedule_timer();
+    assert_eq!(feed.poll(&mut job), Action::Background, "no drain");
+    assert!(gate.start(None, async {}).await.is_ok(), "old permit valid");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "only one GET");
+    job.transition(0, Mark::Accepted);
+    feed.accepted(&mut job, TARGET);
+    assert_eq!(job.on_board(), 1, "apply receipt immediately");
+    feed.install(blank());
+    assert!(gate.start(None, async {}).await.is_ok(), "no apply barrier");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "keep publishing");
+    assert_eq!(job.on_board(), 1, "stale GET cannot undo success");
+    assert!(!feed.take_refreshed(), "no conflict release");
+    assert_eq!(feed.sync_detail(), "", "ordinary live session");
+}
+
+#[test]
+fn timer_observes_ws_immediately_and_protects_only_the_current_read() {
+    let mut job = job();
+    let (sender, mut feed) = timed_read(&mut job);
+    sender.try_send(Update::Pixel(TARGET)).expect("edited");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "live while reading");
+    assert_eq!(job.on_board(), 1, "no delayed replay");
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "merged");
+    assert_eq!(job.on_board(), 1, "WS wins over snapshot");
+    feed.schedule_timer();
+    assert_eq!(feed.poll(&mut job), Action::Background, "next read");
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "next merge");
+    assert_eq!(job.on_board(), 0, "untouched since second GET");
+}
+
+#[test]
+fn same_color_ws_edit_beats_both_a_late_receipt_and_an_older_timer() {
+    let mut job = job();
+    let (sender, mut feed) = timed_read(&mut job);
+    job.intent_logged(0);
+    feed.submitted(TARGET);
+    sender
+        .try_send(Update::Pixel(Pixel::default()))
+        .expect("erase");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "observed erase");
+    job.transition(0, Mark::Accepted);
+    feed.accepted(&mut job, TARGET);
+    assert_eq!(job.on_board(), 0, "no resurrection by receipt");
+    feed.install(painted());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "merged");
+    assert_eq!(job.on_board(), 0, "no resurrection by timer");
+}
+
+#[test]
+fn late_receipt_protects_an_already_observed_coordinate_across_timer_start() {
+    let mut job = job();
+    let (sender, mut feed) = live(&mut job);
+    job.intent_logged(0);
+    feed.submitted(TARGET);
+    sender
+        .try_send(Update::Pixel(Pixel::default()))
+        .expect("erase");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "WS before timer");
+    feed.schedule_timer();
+    assert_eq!(feed.poll(&mut job), Action::Background, "timer started");
+    job.transition(0, Mark::Accepted);
+    feed.accepted(&mut job, TARGET);
+    feed.install(painted());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "timer complete");
+    assert_eq!(job.on_board(), 0, "receipt protects the newer WS color");
+}
+
+#[test]
+fn ws_after_receipt_wins_without_replaying_the_receipt() {
+    let mut job = job();
+    let (sender, mut feed) = timed_read(&mut job);
+    job.intent_logged(0);
+    feed.submitted(TARGET);
+    job.transition(0, Mark::Accepted);
+    feed.accepted(&mut job, TARGET);
+    feed.install(painted());
+    sender
+        .try_send(Update::Pixel(Pixel::default()))
+        .expect("erase");
+    assert_eq!(
+        feed.poll(&mut job),
+        Action::Ready,
+        "process WS before merge"
+    );
+    assert_eq!(job.on_board(), 0, "latest edit wins");
+    assert_eq!(job.accepted(), 1, "accepted pass remains final");
+}
+
+#[tokio::test]
+async fn conflict_retires_timer_before_starting_one_authoritative_read() {
+    let mut job = job();
+    let (_sender, mut feed) = timed_read(&mut job);
+    let gate = feed.gate().clone();
+    assert_eq!(job.fetch(1), [0], "price while reading");
+    job.intent_logged(0);
+    job.conflict(0);
+    feed.request_refresh();
+    assert!(gate.start(None, async {}).await.is_err(), "409 barrier");
+    assert!(feed.can_compute(), "soft barrier");
+    assert_eq!(feed.poll(&mut job), Action::Wait, "GET in flight");
+    feed.request_refresh();
+    feed.install(painted());
+    assert_eq!(feed.poll(&mut job), Action::Refresh, "fresh GET after 409");
+    assert_eq!(job.on_board(), 0, "discard pre-conflict response");
+    assert!(!feed.take_refreshed(), "no premature release");
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "reconciled");
+    assert!(feed.take_refreshed(), "fresh conflict snapshot");
+    job.release_deferred();
+    assert_eq!(job.fetch(2), [0], "reprice once");
+}
+
+#[test]
+fn conflict_in_coalescing_window_is_not_released_by_timer_completion() {
+    let mut job = job();
+    let (_sender, mut feed) = timed_read(&mut job);
+    job.intent_logged(0);
+    job.conflict(0);
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "timer merged");
+    assert!(!feed.take_refreshed(), "409 still needs a fresh GET");
+    assert!(job.fetch(1).is_empty(), "deferred point stays quarantined");
+    feed.request_refresh();
+    assert_eq!(feed.poll(&mut job), Action::Refresh, "409 reconciliation");
+}
+
+#[test]
+fn reload_supersedes_a_conflict_while_retiring_the_timer() {
+    let mut job = job();
+    let (sender, mut feed) = timed_read(&mut job);
+    feed.request_refresh();
+    sender.try_send(Update::Reload).expect("hard refresh");
+    assert_eq!(feed.poll(&mut job), Action::Wait, "no overlapping GETs");
+    assert!(!feed.can_compute(), "no soft work after reload");
+    feed.install(painted());
+    feed.request_refresh();
+    assert_eq!(feed.poll(&mut job), Action::Refresh, "one hard replacement");
+    assert_eq!(feed.sync_detail(), "reload: read", "cannot downgrade");
+    assert_eq!(job.on_board(), 0, "obsolete response ignored");
+}
+
+#[test]
+fn timer_does_not_need_a_replay_queue_for_repeated_edits() {
+    let mut job = job();
+    let (sender, receiver) = mpsc::channel(UPDATE_BUDGET);
+    let mut feed = Feed::new(receiver);
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "live");
+    feed.schedule_timer();
+    assert_eq!(feed.poll(&mut job), Action::Background, "read");
+    for _ in 0..5 {
+        for _ in 0..UPDATE_BUDGET {
+            sender.try_send(Update::Pixel(TARGET)).expect("edit");
+        }
+        assert_eq!(feed.poll(&mut job), Action::Ready, "no replay barrier");
+    }
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "no overflow reload");
+    assert_eq!(job.on_board(), 1, "repeated edit wins");
+}
+
+#[test]
+fn timer_cannot_apply_past_uninspected_controls() {
+    let mut job = job();
+    let (sender, receiver) = mpsc::channel(UPDATE_BUDGET + 1);
+    let mut feed = Feed::new(receiver);
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "live");
+    feed.schedule_timer();
+    assert_eq!(feed.poll(&mut job), Action::Background, "read");
+    feed.install(painted());
+    for _ in 0..UPDATE_BUDGET {
+        let other = Pixel { x: 1, ..TARGET };
+        sender
+            .try_send(Update::Pixel(other))
+            .expect("unrelated edit");
+    }
+    sender.try_send(Update::Reload).expect("queued reload");
+    assert_eq!(feed.poll(&mut job), Action::Wait, "inspect controls first");
+    assert!(!feed.can_compute(), "unknown control");
+    assert_eq!(feed.poll(&mut job), Action::Refresh, "replacement GET");
+    assert_eq!(job.on_board(), 0, "never observe the stale snapshot");
 }
 
 #[test]
@@ -253,6 +510,74 @@ fn two_chunks() -> (Job, Board) {
     };
     let job = Job::restore(saved, marks, &board).expect("two chunks");
     (job, board)
+}
+
+fn timer_chunks(job: &mut Job, mut board: Board) -> (Sender, Feed) {
+    let (sender, mut feed) = connected(job);
+    feed.install(board.clone());
+    assert_eq!(feed.poll(job), Action::Wait, "mandatory first chunk");
+    assert_eq!(feed.poll(job), Action::Ready, "live");
+    feed.schedule_timer();
+    assert_eq!(feed.poll(job), Action::Background, "read");
+    *board.rgb.first_mut().expect("first") = TARGET.rgb;
+    *board.rgb.get_mut(65_789).expect("untouched neighbor") = TARGET.rgb;
+    *board.rgb.last_mut().expect("last") = TARGET.rgb;
+    feed.install(board);
+    assert_eq!(feed.poll(job), Action::Ready, "first chunk live");
+    assert_eq!(job.on_board(), 1, "tail not applied yet");
+    assert_eq!(feed.sync_detail(), "timer: apply", "still applying");
+    (sender, feed)
+}
+
+#[tokio::test]
+async fn timer_applies_untouched_neighbors_while_accepting_edits_between_chunks() {
+    let (mut job, board) = two_chunks();
+    let (sender, mut feed) = timer_chunks(&mut job, board);
+    assert!(feed.gate().start(None, async {}).await.is_ok(), "can POST");
+    let mut erase = job.pixel(65_791).expect("last");
+    erase.rgb = [0; 3];
+    sender
+        .try_send(Update::Pixel(erase))
+        .expect("no-op WS erase");
+    let other = job.pixel(65_790).expect("penultimate");
+    job.intent_logged(65_790);
+    feed.submitted(other);
+    job.transition(65_790, Mark::Accepted);
+    feed.accepted(&mut job, other);
+    assert_eq!(feed.poll(&mut job), Action::Ready, "second chunk live");
+    assert_eq!(job.on_board(), 3, "first, neighbor and receipt");
+    assert!(!job.skip_matching(65_791), "tail WS erase wins");
+    assert_eq!(feed.sync_detail(), "", "finished merging");
+}
+
+#[test]
+fn conflict_during_timer_apply_drops_the_tail_and_drains_remaining_posts() {
+    let (mut job, board) = two_chunks();
+    let (_sender, mut feed) = timer_chunks(&mut job, board);
+    job.intent_logged(65_791);
+    job.intent_logged(65_790);
+    job.conflict(65_791);
+    feed.request_refresh();
+    assert_eq!(feed.poll(&mut job), Action::Wait, "drain other POST");
+    job.conflict(65_790);
+    feed.request_refresh();
+    assert_eq!(feed.poll(&mut job), Action::Refresh, "one group read");
+    assert_eq!(job.on_board(), 1, "no stale tail");
+    assert_eq!(job.deferred(), 2, "keep both conflicts deferred");
+    assert!(!feed.take_refreshed(), "no release before group read");
+}
+
+#[tokio::test]
+async fn reload_revokes_permits_and_drops_the_unapplied_timer_tail() {
+    let (mut job, board) = two_chunks();
+    let (_sender, mut feed) = timer_chunks(&mut job, board);
+    let gate = feed.gate().clone();
+    feed.invalidate();
+    assert!(gate.start(None, async {}).await.is_err(), "immediate stop");
+    assert_eq!(feed.poll(&mut job), Action::Refresh, "new hard GET");
+    assert!(!feed.can_compute(), "mandatory resync");
+    assert_eq!(job.on_board(), 1, "stale tail not applied");
+    assert!(!feed.take_refreshed(), "not a completed refresh");
 }
 
 #[test]

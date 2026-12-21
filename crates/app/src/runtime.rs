@@ -20,6 +20,9 @@ use std::{
 use storage::{Mark, Store};
 
 #[cfg(test)]
+#[path = "scenario.rs"]
+mod scenario;
+#[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
 use tokio::{

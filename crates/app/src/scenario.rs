@@ -43,7 +43,6 @@ impl Operator {
                 replace: false,
             })
             .await?;
-        let _running = self.wait(Phase::Running).await?;
         Ok(())
     }
     async fn exercise(&mut self, path: &Path) -> Result<()> {
@@ -59,12 +58,10 @@ impl Operator {
     }
 
     async fn pause_after_receipts(&mut self, path: &Path) -> Result<()> {
-        let _progress = time::timeout(
-            Duration::from_secs(8),
-            self.screen.wait_for(|view| view.accepted > 0),
-        )
-        .await??
-        .clone();
+        let progress = self.screen.wait_for(|view| {
+            view.phase == Phase::Running && view.accepted > 0 && view.passed < view.total
+        });
+        drop(time::timeout(Duration::from_secs(8), progress).await??);
         self.actions.send(Action::Pause).await?;
         let stopped = self.wait(Phase::Paused).await?;
         ensure!(stopped.resumable, "pause lost the checkpoint");
@@ -93,6 +90,28 @@ fn isolated_runtime(directory: &Path) -> Result<Runtime> {
     Ok(app)
 }
 
+// Release builds can finish the whole tile between two terminal frames.
+async fn pause_on_first_receipt(
+    app: &mut Runtime,
+    mut input: mpsc::Receiver<Action>,
+    sender: watch::Sender<Snapshot>,
+) -> Result<()> {
+    let frame = time::interval(Duration::from_millis(250));
+    let clock = time::interval(Duration::from_millis(15));
+    let mut timers = (frame, clock);
+    while app.job.as_ref().is_none_or(|job| job.accepted() == 0) {
+        ensure!(
+            app.cycle(&mut input, &sender, &mut timers).await?,
+            "early quit"
+        );
+    }
+    app.publish(&sender);
+    let command = time::timeout(Duration::from_secs(8), input.recv()).await?;
+    ensure!(matches!(command, Some(Action::Pause)), "expected pause");
+    ensure!(app.input(command, &sender).await, "pause ended session");
+    app.run(input, sender).await
+}
+
 #[tokio::test]
 async fn offline_pass_restores_without_the_source_file() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -105,8 +124,8 @@ async fn offline_pass_restores_without_the_source_file() -> Result<()> {
         actions,
         screen: receiver,
     };
-    let _finished =
-        tokio::try_join!(app.run(input, sender), operator.exercise(&path)).context("dry run")?;
+    let run = pause_on_first_receipt(&mut app, input, sender);
+    let _finished = tokio::try_join!(run, operator.exercise(&path)).context("dry run")?;
     ensure!(
         !app.store.idle()?.unfinished()?,
         "finished jobs must not remain resumable"

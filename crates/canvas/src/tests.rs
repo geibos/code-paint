@@ -664,6 +664,28 @@ async fn forbidden_gets_are_not_transient_even_for_heat() -> Result<()> {
 }
 
 #[tokio::test]
+async fn in_pass_refresh_reads_rgb_without_waiting_for_placement_heat() -> Result<()> {
+    use std::future::pending;
+    let app = board_fixture(vec![9; 6]).route("/api/heat", get(pending::<StatusCode>));
+    let server = Server::start(Some(app)).await?;
+    let plan = server.client.refresh().await?;
+    ensure!(plan.size() == (2, 1), "validated dimensions");
+    let board = timeout(DEADLINE, plan.read()).await??;
+    ensure!(board.rgb == [[9; 3]; 2] && board.heat.is_none(), "RGB only");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_surfaces_a_board_limit_before_any_other_fetch() -> Result<()> {
+    let app = denied("/api/board", StatusCode::TOO_MANY_REQUESTS);
+    let server = Server::start(Some(app)).await?;
+    let plan = server.client.refresh().await?;
+    let error = plan.read().await.err().context("ignored 429")?;
+    ensure!(retry_after(&error) == Some(Duration::from_secs(123)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn forbidden_overrides_concurrent_rate_limit() -> Result<()> {
     for (board, heat) in [
         (StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS),

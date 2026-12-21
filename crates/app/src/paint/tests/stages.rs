@@ -129,15 +129,15 @@ async fn publication_bounds_pricing_without_chasing_one_tick() -> Result<()> {
         app.queue_snapshot().ready.limit == 4096,
         "ignore one sample"
     );
-    app.view.accepted_history = vec![0, 20, 20, 20];
-    ensure!(app.queue_snapshot().ready.limit == 40, "limited by Canvas");
+    app.view.accepted_history = vec![0, 80, 80, 80];
+    ensure!(app.queue_snapshot().ready.limit == 160, "limited by Canvas");
     app.view.accepted_history.push(0);
     let reduced = app.queue_snapshot().ready.limit;
-    ensure!((2..=40).contains(&reduced), "avoid one-tick collapse");
+    ensure!(reduced == 120, "include quiet seconds without collapsing");
     app.view.accepted_history.extend([0; 6]);
-    ensure!(app.queue_snapshot().ready.limit == 1, "keep a probe");
+    ensure!(app.queue_snapshot().ready.limit == 64, "one full window");
     app.advance()?;
-    ensure!(app.queue_snapshot().pricing.used == 1, "throttle GETs");
+    ensure!(app.queue_snapshot().pricing.used == 16, "fill GET slots");
     Ok(())
 }
 
@@ -165,9 +165,30 @@ async fn a_quiet_minute_does_not_reset_established_publication_throttling() -> R
     app.advance()?;
     ensure!(app.queue_snapshot().ready.limit == 96, "stable rate");
     app.view.accepted_history = vec![0; 60];
-    ensure!(app.queue_snapshot().ready.limit == 1, "keep a probe");
-    app.view.accepted_history.fill(30);
-    ensure!(app.queue_snapshot().ready.limit == 60, "recover");
+    ensure!(app.queue_snapshot().ready.limit == 64, "one worker window");
+    app.view.accepted_history.fill(70);
+    ensure!(app.queue_snapshot().ready.limit == 140, "recover");
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_receipts_do_not_reduce_four_hosts_to_a_single_pixel() -> Result<()> {
+    let mut app = row(5000)?;
+    app.view.accepted_history = vec![1; 5];
+    let host = app.view.nodes.first().context("node")?.clone();
+    app.view.nodes = (0..5)
+        .map(|number| Node {
+            id: number.to_string(),
+            connected: number < 4,
+            ..host.clone()
+        })
+        .collect();
+    ensure!(app.queue_snapshot().ready.limit == 256, "four full windows");
+    app.view.nodes[0].capacity = 0;
+    ensure!(
+        app.queue_snapshot().ready.limit == 192,
+        "omit calibrating devices"
+    );
     Ok(())
 }
 

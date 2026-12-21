@@ -1,4 +1,4 @@
-//! Keep inspecting WS controls during a snapshot, but replay pixel edits only after it.
+//! Merge periodic reads into the live feed. Mandatory snapshots drain writes and replay WS edits.
 use super::gate::Gate;
 use canvas::Update;
 use core::time::Duration;
@@ -23,6 +23,7 @@ const TARGET_BUDGET: usize = 64 * 1024;
 pub(super) enum Action {
     Wait,
     Refresh,
+    Background,
     Ready,
     Forbidden,
     Limited(Duration),
@@ -33,24 +34,62 @@ pub(super) enum Action {
 enum Trigger {
     Connect,
     Reload,
-    Timer,
     Conflict,
 }
 
 enum Stage {
+    // A superseded HTTP request still owns the only snapshot slot.
+    Discard,
     Drain,
     Reading,
-    Applying(Board, usize),
+    Applying(Merge),
     Replay,
 }
 
 enum State {
     Connecting(Instant),
     Sync(Trigger, Stage),
-    // A hard invalidation superseded the only outstanding HTTP request.
-    Discarding,
     Live(Instant),
+    Background(Touched, Option<Merge>),
     Terminal,
+}
+
+struct Merge {
+    board: Board,
+    cursor: usize,
+}
+
+// One bit per validated canvas coordinate, allocated only on the first concurrent edit.
+// Repeated edits, including no-ops, cost no additional space and need no replay.
+#[derive(Default)]
+struct Touched(Vec<u8>);
+
+impl Touched {
+    fn record(&mut self, job: &Job, pixel: Pixel) {
+        let (width, height) = job.saved().board_size;
+        if u32::from(pixel.x) >= width || u32::from(pixel.y) >= height {
+            return;
+        }
+        if self.0.is_empty()
+            && let Ok(bytes) = usize::try_from(width.saturating_mul(height).div_ceil(8))
+        {
+            self.0.resize(bytes, 0);
+        }
+        let offset = u32::from(pixel.y)
+            .saturating_mul(width)
+            .saturating_add(u32::from(pixel.x));
+        if let Ok(index) = usize::try_from(offset)
+            && let Some(byte) = self.0.get_mut(index >> 3)
+        {
+            *byte |= 1 << (index & 7);
+        }
+    }
+
+    fn contains(&self, offset: usize) -> bool {
+        self.0
+            .get(offset >> 3)
+            .is_some_and(|byte| byte & (1 << (offset & 7)) != 0)
+    }
 }
 
 pub(super) struct Feed {
@@ -64,12 +103,22 @@ pub(super) struct Feed {
 }
 
 impl Trigger {
-    const fn replay_label(self) -> &'static str {
-        match self {
-            Self::Connect => "connect: replay",
-            Self::Reload => "reload: replay",
-            Self::Timer => "timer: replay",
-            Self::Conflict => "409: replay",
+    const fn detail(self, stage: &Stage) -> &'static str {
+        match (self, stage) {
+            (Self::Connect, Stage::Drain) => "connect: drain",
+            (Self::Connect, Stage::Reading) => "connect: read",
+            (Self::Connect, Stage::Applying(_)) => "connect: apply",
+            (Self::Connect, Stage::Replay) => "connect: replay",
+            (Self::Connect | Self::Reload, Stage::Discard) => "reload: discard",
+            (Self::Reload, Stage::Drain) => "reload: drain",
+            (Self::Reload, Stage::Reading) => "reload: read",
+            (Self::Reload, Stage::Applying(_)) => "reload: apply",
+            (Self::Reload, Stage::Replay) => "reload: replay",
+            (Self::Conflict, Stage::Discard) => "409: discard",
+            (Self::Conflict, Stage::Drain) => "409: drain",
+            (Self::Conflict, Stage::Reading) => "409: read",
+            (Self::Conflict, Stage::Applying(_)) => "409: apply",
+            (Self::Conflict, Stage::Replay) => "409: replay",
         }
     }
 }
@@ -93,17 +142,26 @@ impl Feed {
         &self.gate
     }
 
+    pub(super) const fn background_active(&self) -> bool {
+        matches!(self.state, State::Background(..))
+    }
+
     // A notification not inspected yet could be a reload, even behind a burst of pixels.
     pub(super) fn can_compute(&self) -> bool {
-        matches!(
-            self.state,
-            State::Sync(Trigger::Timer | Trigger::Conflict, _)
-        ) && self.stream.is_empty()
+        (self.background_active() || matches!(self.state, State::Sync(Trigger::Conflict, _)))
+            && self.stream.is_empty()
             && !self.stream.is_closed()
     }
 
+    #[cfg(test)]
+    pub(super) fn schedule_timer(&mut self) {
+        if let State::Live(started) = &mut self.state {
+            *started = started.checked_sub(REFRESH_INTERVAL).expect("timer");
+        }
+    }
+
     pub(super) fn request_refresh(&mut self) {
-        if matches!(self.state, State::Live(_)) {
+        if matches!(self.state, State::Live(_)) || self.background_active() {
             self.begin(Trigger::Conflict);
         }
     }
@@ -124,22 +182,11 @@ impl Feed {
     }
 
     pub(super) fn sync_detail(&self) -> &'static str {
-        match self.state {
+        match &self.state {
             State::Connecting(_) => "connect: ws",
-            State::Sync(Trigger::Connect, Stage::Drain) => "connect: drain",
-            State::Sync(Trigger::Connect, Stage::Reading) => "connect: read",
-            State::Sync(Trigger::Connect, Stage::Applying(..)) => "connect: apply",
-            State::Sync(Trigger::Reload, Stage::Drain) => "reload: drain",
-            State::Sync(Trigger::Reload, Stage::Reading) => "reload: read",
-            State::Sync(Trigger::Reload, Stage::Applying(..)) => "reload: apply",
-            State::Sync(Trigger::Timer, Stage::Drain) => "timer: drain",
-            State::Sync(Trigger::Timer, Stage::Reading) => "timer: read",
-            State::Sync(Trigger::Timer, Stage::Applying(..)) => "timer: apply",
-            State::Sync(Trigger::Conflict, Stage::Drain) => "409: drain",
-            State::Sync(Trigger::Conflict, Stage::Reading) => "409: read",
-            State::Sync(Trigger::Conflict, Stage::Applying(..)) => "409: apply",
-            State::Sync(trigger, Stage::Replay) => trigger.replay_label(),
-            State::Discarding => "reload: discard",
+            State::Sync(trigger, stage) => trigger.detail(stage),
+            State::Background(_, None) => "timer: read",
+            State::Background(_, Some(_)) => "timer: apply",
             State::Live(_) if !self.stream.is_empty() => "replay",
             State::Live(_) => "",
             State::Terminal => "stopped",
@@ -150,34 +197,43 @@ impl Feed {
         self.gate.suspend();
         self.refreshed = false;
         self.buffered.clear();
-        self.state = State::Sync(trigger, Stage::Drain);
+        let stage = if matches!(
+            self.state,
+            State::Background(_, None) | State::Sync(_, Stage::Reading | Stage::Discard)
+        ) {
+            Stage::Discard
+        } else {
+            Stage::Drain
+        };
+        self.state = State::Sync(trigger, stage);
     }
 
     pub(super) fn invalidate(&mut self) {
         match self.state {
-            State::Sync(_, Stage::Reading) => {
-                self.buffered.clear();
-                self.state = State::Discarding;
-            }
-            State::Sync(..) | State::Live(_) => self.begin(Trigger::Reload),
-            State::Connecting(_) | State::Discarding | State::Terminal => {}
+            State::Sync(..) | State::Live(_) | State::Background(..) => self.begin(Trigger::Reload),
+            State::Connecting(_) | State::Terminal => {}
         }
     }
 
     pub(super) fn install(&mut self, board: Board) {
-        let trigger = match self.state {
-            State::Discarding => {
-                self.begin(Trigger::Reload);
+        let merge = Merge { board, cursor: 0 };
+        let trigger = match &mut self.state {
+            State::Sync(_, stage @ Stage::Discard) => {
+                *stage = Stage::Drain;
+                return;
+            }
+            State::Background(_, snapshot) => {
+                *snapshot = Some(merge);
                 return;
             }
             State::Terminal => return,
             State::Connecting(_) => Trigger::Connect,
             State::Live(_) => Trigger::Reload,
-            State::Sync(trigger, _) => trigger,
+            State::Sync(trigger, _) => *trigger,
         };
         self.gate.suspend();
         self.refreshed = false;
-        self.state = State::Sync(trigger, Stage::Applying(board, 0));
+        self.state = State::Sync(trigger, Stage::Applying(merge));
     }
 
     pub(super) fn submitted(&mut self, pixel: Pixel) {
@@ -185,6 +241,19 @@ impl Feed {
     }
 
     // A delayed HTTP receipt must not overwrite a later WS edit to the same pixel.
+    pub(super) fn accepted(&mut self, job: &mut Job, pixel: Pixel) {
+        self.touch(job, pixel);
+        if self.take_unobserved(pixel) {
+            job.observe(pixel);
+        }
+    }
+
+    fn touch(&mut self, job: &Job, pixel: Pixel) {
+        if let State::Background(touched, _) = &mut self.state {
+            touched.record(job, pixel);
+        }
+    }
+
     pub(super) fn take_unobserved(&mut self, pixel: Pixel) -> bool {
         let position = self
             .unobserved
@@ -201,7 +270,7 @@ impl Feed {
         self.refreshed = false;
         let action = self.update(job);
         match action {
-            Action::Ready => self.gate.resume(),
+            Action::Background | Action::Ready => self.gate.resume(),
             Action::Refresh | Action::Wait => self.gate.suspend(),
             Action::Forbidden | Action::Limited(_) | Action::Disconnected => {
                 self.gate.suspend();
@@ -217,11 +286,6 @@ impl Feed {
             || (!matches!(self.state, State::Connecting(_)) && self.stream.is_closed())
         {
             return Action::Disconnected;
-        }
-        if let State::Live(started) = self.state
-            && started.elapsed() >= REFRESH_INTERVAL
-        {
-            self.begin(Trigger::Timer);
         }
         if let Some(terminal) = self.receive(job) {
             return terminal;
@@ -248,9 +312,10 @@ impl Feed {
     }
 
     fn pixel(&mut self, job: &mut Job, pixel: Pixel) {
+        self.touch(job, pixel);
         let _observed = self.take_unobserved(pixel);
         match self.state {
-            State::Sync(_, Stage::Reading | Stage::Applying(..) | Stage::Replay) => {
+            State::Sync(_, Stage::Reading | Stage::Applying(_) | Stage::Replay) => {
                 // Once ordering cannot be preserved, require a new authoritative snapshot.
                 if self.buffered.len() == REPLAY_LIMIT {
                     self.invalidate();
@@ -258,14 +323,22 @@ impl Feed {
                     self.buffered.push_back(pixel);
                 }
             }
-            State::Live(_) | State::Sync(_, Stage::Drain) => job.observe(pixel),
-            State::Connecting(_) | State::Discarding | State::Terminal => {}
+            State::Live(_) | State::Background(..) | State::Sync(_, Stage::Drain) => {
+                job.observe(pixel);
+            }
+            State::Connecting(_) | State::Sync(_, Stage::Discard) | State::Terminal => {}
         }
     }
 
     fn apply(&mut self, job: &mut Job) {
-        if let State::Sync(trigger, Stage::Applying(board, cursor)) = &mut self.state
-            && apply_chunk(job, board, cursor)
+        if let State::Background(touched, Some(merge)) = &mut self.state
+            && self.stream.is_empty()
+            && merge.apply_chunk(job, Some(touched))
+        {
+            self.finish_timer(job);
+        }
+        if let State::Sync(trigger, Stage::Applying(merge)) = &mut self.state
+            && merge.apply_chunk(job, None)
         {
             self.state = State::Sync(*trigger, Stage::Replay);
         }
@@ -289,11 +362,30 @@ impl Feed {
                 Action::Disconnected
             }
             State::Sync(_, Stage::Replay) => self.finish_refresh(),
-            State::Live(_) => Action::Ready,
+            State::Live(started) if !job.complete() && started.elapsed() >= REFRESH_INTERVAL => {
+                self.start_timer()
+            }
+            State::Live(_) | State::Background(..) => Action::Ready,
             State::Sync(trigger, Stage::Drain) => self.start_read(trigger, job),
-            State::Connecting(_) | State::Sync(..) | State::Discarding => Action::Wait,
+            State::Connecting(_) | State::Sync(..) => Action::Wait,
             State::Terminal => Action::Disconnected,
         }
+    }
+
+    fn start_timer(&mut self) -> Action {
+        self.consecutive_reads = 1;
+        self.state = State::Background(Touched::default(), None);
+        Action::Background
+    }
+
+    fn finish_timer(&mut self, job: &mut Job) {
+        // Controls or edits may have arrived while applying the last chunk.
+        if !self.stream.is_empty() || self.stream.is_closed() {
+            return;
+        }
+        job.reconcile_exhausted();
+        self.consecutive_reads = 0;
+        self.state = State::Live(Instant::now());
     }
 
     fn start_read(&mut self, trigger: Trigger, job: &Job) -> Action {
@@ -316,21 +408,20 @@ impl Feed {
     }
 }
 
-fn apply_chunk(job: &mut Job, board: &Board, cursor: &mut usize) -> bool {
-    let count = job.saved().pixels.len();
-    let end = cursor.saturating_add(TARGET_BUDGET).min(count);
-    for index in *cursor..end {
-        if let Some(target) = job.pixel(index)
-            && let Some(rgb) = board
-                .index(target.x, target.y)
-                .and_then(|offset| board.rgb.get(offset))
-        {
-            job.observe(Pixel {
-                rgb: *rgb,
-                ..target
-            });
+impl Merge {
+    fn apply_chunk(&mut self, job: &mut Job, touched: Option<&Touched>) -> bool {
+        let count = job.saved().pixels.len();
+        let end = self.cursor.saturating_add(TARGET_BUDGET).min(count);
+        for index in self.cursor..end {
+            if let Some(target) = job.pixel(index)
+                && let Some(offset) = self.board.index(target.x, target.y)
+                && !touched.is_some_and(|edits| edits.contains(offset))
+                && let Some(&rgb) = self.board.rgb.get(offset)
+            {
+                job.observe(Pixel { rgb, ..target });
+            }
         }
+        self.cursor = end;
+        end == count
     }
-    *cursor = end;
-    end == count
 }
