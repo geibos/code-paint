@@ -3,6 +3,7 @@ use crate::{
     cpu, execute,
     gpu::dispatch,
     limits::Limits,
+    sample::{self, Rates},
     search::run,
     verify,
 };
@@ -292,6 +293,24 @@ fn failed_gpu_preserves_previous_dispatch_and_replays_the_rest() -> Result<()> {
 }
 
 #[test]
+fn hybrid_replays_only_failed_work_with_a_single_cpu_lane() -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    let report = run(&accelerated(1), &[difficulty(34)], &cancel, |_, _| {
+        bail!("lost device")
+    })?;
+    ensure!(report.warning.is_some(), "failure must be visible");
+    ensure!(
+        report.outcomes == [exhaustion(16)],
+        "nonces lost or duplicated"
+    );
+    ensure!(
+        (report.cpu_hashes, report.gpu_hashes) == (16, 0),
+        "false GPU credit"
+    );
+    Ok(())
+}
+
+#[test]
 fn mixed_execution_accounts_for_disjoint_attempts_on_both_devices() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let report = run(&accelerated(2), &[difficulty(34)], &cancel, cpu::hash_batch)?;
@@ -385,6 +404,12 @@ fn cpu_only_calibration_measures_only_requested_worker_count() -> Result<()> {
     let profile = calibrate(Some(1), false)?;
     ensure!(!profile.gpu && profile.threads == 1, "CPU thread cap");
     ensure!(
+        !profile
+            .fingerprint
+            .starts_with(concat!("compute-", env!("CARGO_PKG_VERSION"), "-v1/")),
+        "old single-device calibration is still reusable"
+    );
+    ensure!(
         profile.gpu_hps == 0.0 && profile.cpu_hps.is_finite() && profile.cpu_hps > 0.0,
         "CPU rates"
     );
@@ -404,18 +429,86 @@ fn native_calibration_respects_caps_and_identifies_the_measured_device() -> Resu
         selected.fingerprint == crate::fingerprint(),
         "profile reuse"
     );
-    ensure!(selected.threads <= 2, "CPU cap");
     ensure!(
-        selected.cpu_hps.is_finite() && selected.gpu_hps.is_finite(),
-        "invalid sample"
+        selected.gpu && (1..=2).contains(&selected.threads),
+        "hybrid CPU cap"
+    );
+    for rate in [selected.cpu_hps, selected.gpu_hps] {
+        ensure!(rate.is_finite() && rate > 0.0, "missing throughput");
+    }
+    let report = execute(&selected, &[difficulty(34)], &AtomicBool::new(false))?;
+    ensure!(
+        report.cpu_hashes > 0 && report.gpu_hashes > 0 && report.outcomes == [exhaustion(16)],
+        "calibrated profile did not share real work"
+    );
+    Ok(())
+}
+
+fn synthetic(threads: usize, batch: usize, cpu_only: f64, gpu_only: f64) -> Result<Rates> {
+    let (cpu, gpu) = match (threads, batch) {
+        (_, 0) => (cpu_only, 0.0),
+        (0, _) => (0.0, gpu_only),
+        (1, _) => (100.0, 550.0),
+        (2, _) => (200.0, 410.0),
+        _ => bail!("CPU limit exceeded"),
+    };
+    Ok(Rates { threads, cpu, gpu })
+}
+
+#[test]
+fn only_mixed_rates_compete_but_benchmark_prints_both_baselines() -> Result<()> {
+    let limits = Limits::new(2, sample::COST, 8 * sample::COST)?;
+    for (cpu_only, gpu_only) in [(900.0, 800.0), (800.0, 900.0)] {
+        let mut output = Vec::new();
+        let rates = |threads, batch| synthetic(threads, batch, cpu_only, gpu_only);
+        let selected = compare(limits, Some(|| Ok("GPU".to_owned())), &mut output, rates)?;
+        ensure!(selected.gpu && selected.threads == 1, "wrong hybrid winner");
+        ensure!(
+            (selected.cpu_hps, selected.gpu_hps) == (100.0, 550.0),
+            "rates must come from the same trial"
+        );
+        let text = String::from_utf8(output)?;
+        for rate in [cpu_only, gpu_only] {
+            ensure!(text.contains(&format!("{rate:.1} H/s")), "missing baseline");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_mixed_sample_cannot_win_by_reporting_one_device() -> Result<()> {
+    let limits = Limits::new(2, sample::COST, 8 * sample::COST)?;
+    for (cpu, gpu) in [(0.0, 900.0), (900.0, 0.0)] {
+        let rates = |threads, batch| {
+            if threads == 1 && batch > 0 {
+                return Ok(Rates { threads, cpu, gpu });
+            }
+            synthetic(threads, batch, 100.0, 500.0)
+        };
+        let selected = compare(limits, Some(|| Ok("GPU".to_owned())), &mut sink(), rates)?;
+        ensure!(selected.gpu && selected.threads == 2, "incomplete trial");
+    }
+    Ok(())
+}
+
+#[test]
+fn failure_during_mixed_sampling_restores_measured_cpu_profile() -> Result<()> {
+    let limits = Limits::new(1, sample::COST, sample::COST)?;
+    let rates = |threads, batch| {
+        ensure!(threads == 0 || batch == 0, "device lost");
+        synthetic(threads, batch, 100.0, 500.0)
+    };
+    let selected = compare(limits, Some(|| Ok("GPU".to_owned())), &mut sink(), rates)?;
+    ensure!(!selected.gpu && selected.threads == 1, "CPU fallback");
+    ensure!(
+        (selected.cpu_hps, selected.gpu_hps) == (100.0, 0.0),
+        "fallback rates"
     );
     ensure!(
-        (selected.cpu_hps > 0.0) == (selected.threads > 0),
-        "unexpected CPU throughput"
-    );
-    ensure!(
-        (selected.gpu_hps > 0.0) == selected.gpu,
-        "unexpected GPU throughput"
+        selected
+            .warning
+            .is_some_and(|note| note.contains("device lost")),
+        "GPU warning"
     );
     Ok(())
 }
@@ -423,7 +516,8 @@ fn native_calibration_respects_caps_and_identifies_the_measured_device() -> Resu
 #[test]
 fn device_failure_is_visible_and_safe_to_send_over_lan() -> Result<()> {
     let broken = || bail!("EGL initialization:\n{}", "причина".repeat(600));
-    let profile = compare(Some(1), Some(broken), &mut sink())?;
+    let limits = Limits::new(1, sample::COST, sample::COST)?;
+    let profile = compare(limits, Some(broken), &mut sink(), sample::measure)?;
     ensure!(profile.cpu_hps > 0.0 && !profile.gpu, "no CPU fallback");
     let note = profile.warning.unwrap_or_default();
     ensure!(

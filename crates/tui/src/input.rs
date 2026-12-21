@@ -40,7 +40,6 @@ pub(crate) struct State {
     pub browser: Browser,
     pub request: Request,
     pub candidate: usize,
-    pub background: bool,
     pub notice: String,
     pub focus: usize,
     pub expanded: bool,
@@ -265,7 +264,6 @@ impl State {
         self.preview = Some(Arc::clone(preview));
         self.request = preview.request.clone();
         self.candidate = 0;
-        self.background = false;
         self.notice.clear();
         self.edit = None;
         self.page = Page::Preview;
@@ -656,7 +654,6 @@ impl State {
         match (code, recovery(snapshot)) {
             (Key::Left | Key::Up, _) => self.candidate = previous.saturating_sub(1),
             (Key::Right | Key::Down | Key::Tab, _) => self.candidate = increment(previous, count),
-            (Key::Char('b'), _) => self.background = !self.background,
             (Key::Char('n'), false) => self.edit_field(Field::Name, snapshot),
             (Key::Char('e') | Key::Esc, _) => return Some(self.cancel(code)),
             (Key::Char('s'), _) => return self.start(snapshot),
@@ -747,7 +744,7 @@ pub(crate) const HELP: &[&str] = &[
     "a   Show all             ↑↓  Nodes / log",
     "?   Help                 q   Quit",
     "Settings: w/h scale, p position, a Auto",
-    "r changes order. Enter prepares a preview.",
-    "Preview: ←→ place, b compare, s start",
+    "r changes order. Enter finds placements.",
+    "Placements: ↑↓ select, s start, y confirm",
     "Esc cancels. Ctrl+C quits from any view.",
 ];

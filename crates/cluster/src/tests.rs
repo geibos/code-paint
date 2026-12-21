@@ -4,7 +4,7 @@ use model::{Challenge, Pixel};
 use protocol::{Frame, frame::Payload};
 use tokio::{
     task::yield_now,
-    time::{Instant, timeout},
+    time::{Instant, advance, pause, timeout},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Streaming};
@@ -54,13 +54,13 @@ fn outcome(number: u64) -> Outcome {
     }
 }
 
-fn harness(identity: &str, listener: Option<TcpListener>) -> (Link, Announcements) {
+pub(super) fn harness(identity: &str, listener: Option<TcpListener>) -> (Link, Announcements) {
     let (sender, receiver) = mpsc::channel(8);
     let (link, _) = launch(node(identity), LOCAL, listener, receiver);
     (link, sender)
 }
 
-async fn leader(identity: &str) -> Result<(Link, Leader)> {
+pub(super) async fn leader(identity: &str) -> Result<(Link, Leader)> {
     let listener = TcpListener::bind((LOCAL.address, 0)).await?;
     let address = Leader {
         identity: identity.into(),
@@ -83,7 +83,7 @@ async fn next(link: &mut Link) -> Result<Event> {
     .await?
 }
 
-async fn online(link: &mut Link, identity: &str) -> Result<()> {
+pub(super) async fn online(link: &mut Link, identity: &str) -> Result<()> {
     let Event::Online(peer) = next(link).await? else {
         anyhow::bail!("expected connection to {identity}");
     };
@@ -115,7 +115,7 @@ fn queue(link: &Link, number: u64, duration: Duration) -> Result<bool> {
     Ok(link.assign("worker".into(), vec![work(number)], until))
 }
 
-async fn assign(coordinator: &Link, worker: &mut Link, number: u64) -> Result<()> {
+pub(super) async fn assign(coordinator: &Link, worker: &mut Link, number: u64) -> Result<()> {
     ensure!(queue(coordinator, number, LIMIT)?, "assignment declined");
     let event = next(worker).await?;
     ensure!(
@@ -335,7 +335,7 @@ async fn same_names_late_join_cancel_reconnect_and_return() -> Result<()> {
     returns(&mut coordinator, replacement).await
 }
 
-async fn returns(coordinator: &mut Link, worker: Link) -> Result<()> {
+pub(super) async fn returns(coordinator: &mut Link, worker: Link) -> Result<()> {
     for number in [1, 2, 3, 3] {
         let batch = vec![outcome(number)];
         worker.commands.send(Command::Return(batch)).await?;
@@ -349,6 +349,137 @@ async fn returns(coordinator: &mut Link, worker: Link) -> Result<()> {
     offline(coordinator).await
 }
 
+async fn observed(discover: &Announcements, leaders: Vec<Leader>) -> Result<()> {
+    discover.send(leaders).await?;
+    // Wait for the actor to consume this snapshot, not an arbitrary sleep.
+    drop(timeout(LIMIT, discover.reserve_many(discover.max_capacity())).await??);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mdns_refresh_and_loss_keep_the_original_lease() -> Result<()> {
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let (mut worker, discover) = harness("worker", None);
+    discover.send(vec![address.clone()]).await?;
+    online(&mut coordinator, "worker").await?;
+    online(&mut worker, "coordinator").await?;
+    assign(&coordinator, &mut worker, 3).await?;
+    for change in [vec![address.clone()], vec![], vec![address]] {
+        observed(&discover, change).await?;
+    }
+    drop(discover);
+    returns(&mut coordinator, worker).await
+}
+
+async fn disconnected(worker: &mut Link, expected: &str) -> Result<()> {
+    let event = next(worker).await?;
+    ensure!(
+        matches!(event, Event::Offline(identity) if identity == expected),
+        "did not retire {expected}"
+    );
+    reason(worker, "gRPC").await
+}
+
+#[tokio::test]
+async fn latest_address_is_used_after_losing_a_healthy_session() -> Result<()> {
+    let (mut first, address) = leader("coordinator").await?;
+    let (mut second, replacement) = leader("coordinator").await?;
+    let (mut worker, discover) = harness("worker", None);
+    discover.send(vec![address]).await?;
+    online(&mut first, "worker").await?;
+    online(&mut worker, "coordinator").await?;
+    observed(&discover, vec![replacement]).await?;
+    assign(&first, &mut worker, 1).await?;
+    drop(first);
+    disconnected(&mut worker, "coordinator").await?;
+    online(&mut second, "worker").await?;
+    online(&mut worker, "coordinator").await?;
+    assign(&second, &mut worker, 3).await?;
+    returns(&mut second, worker).await
+}
+
+async fn split(link: &mut Link) -> Result<()> {
+    ensure!(
+        matches!(next(link).await?, Event::Conflict(true)) && link.blocked(),
+        "silently elected a coordinator despite a live split"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_grpc_and_another_id_still_form_a_split_after_mdns_loss() -> Result<()> {
+    let (mut first, address) = leader("first").await?;
+    let (mut second, replacement) = leader("second").await?;
+    let (mut worker, discover) = harness("worker", None);
+    discover.send(vec![address]).await?;
+    online(&mut first, "worker").await?;
+    online(&mut worker, "first").await?;
+    observed(&discover, vec![]).await?;
+    observed(&discover, vec![replacement]).await?;
+    for link in [&mut worker, &mut first, &mut second] {
+        split(link).await?;
+    }
+    drop(first);
+    disconnected(&mut worker, "first").await?;
+    ensure!(
+        matches!(next(&mut worker).await?, Event::Conflict(false)),
+        "split not cleared"
+    );
+    ensure!(worker.acknowledge_clear(), "missing clear latch");
+    online(&mut worker, "second").await
+}
+
+async fn reason(link: &mut Link, expected: &str) -> Result<()> {
+    let event = timeout(LIMIT, link.events.recv()).await?;
+    ensure!(
+        matches!(event, Some(Event::Notice(message)) if message.contains(expected)),
+        "missing disconnect reason: {expected}"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_failures_emit_a_single_join_notice() -> Result<()> {
+    let (mut worker, discover) = harness("worker", None);
+    let unavailable = Leader {
+        identity: "missing".into(),
+        addr: (LOCAL.address, 0).into(),
+        version: VERSION,
+    };
+    discover.send(vec![unavailable.clone()]).await?;
+    reason(&mut worker, "join failed").await?;
+    observed(&discover, vec![unavailable]).await?;
+    ensure!(
+        timeout(LIMIT, worker.events.recv()).await.is_err(),
+        "retry spammed the operator"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn silent_grpc_peer_is_removed_with_heartbeat_diagnostic() -> Result<()> {
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let mut peer = raw(&address).await?;
+    online(&mut coordinator, "worker").await?;
+    let ping = timeout(LIMIT, peer.stream.message()).await??;
+    ensure!(
+        matches!(
+            ping,
+            Some(Frame {
+                payload: Some(Payload::Ping(_)),
+                ..
+            })
+        ),
+        "missing heartbeat"
+    );
+    pause();
+    advance(DEAD).await;
+    offline(&mut coordinator).await?;
+    reason(&mut coordinator, "heartbeat").await?;
+    ensure!(!queue(&coordinator, 3, LIMIT)?, "retained dead session");
+    Ok(())
+}
+
 #[tokio::test]
 async fn worker_reports_split_to_both_coordinators_and_stops() -> Result<()> {
     let (mut left, first) = leader("first").await?;
@@ -356,10 +487,7 @@ async fn worker_reports_split_to_both_coordinators_and_stops() -> Result<()> {
     let (mut worker, discover) = harness("worker", None);
     discover.send(vec![first.clone(), second]).await?;
     for link in [&mut worker, &mut left, &mut right] {
-        ensure!(
-            matches!(next(link).await?, Event::Conflict(true)),
-            "missed indirect conflict or chose a leader"
-        );
+        split(link).await?;
     }
     discover.send(vec![first]).await?;
     ensure!(

@@ -4,6 +4,7 @@ mod control;
 mod executor;
 mod network;
 mod paint;
+mod power;
 mod prepare;
 mod runtime;
 #[cfg(test)]
@@ -21,7 +22,7 @@ use tokio::task;
 async fn main() -> Result<()> {
     let options = Options::parse();
     if options.benchmark {
-        return compute::benchmark(options.threads, !options.no_gpu);
+        return benchmark(&options).await;
     }
     if let Some(addr) = options.simulator {
         ensure!(addr.ip().is_loopback(), "Simulator requires loopback");
@@ -36,6 +37,15 @@ async fn main() -> Result<()> {
     let local_node = options.node(&store)?;
     let app = Runtime::new(options, store, local_node, interface).await?;
     interact(app).await
+}
+
+async fn benchmark(options: &Options) -> Result<()> {
+    use std::io::Write as _;
+    let guard = power::acquire().await;
+    if let Err(reason) = &guard {
+        writeln!(io::stderr(), "Idle sleep protection unavailable: {reason}")?;
+    }
+    compute::benchmark(options.threads, !options.no_gpu)
 }
 
 async fn interact(mut app: Runtime) -> Result<()> {

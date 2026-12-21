@@ -2,7 +2,7 @@ use crate::limits::{MAX_BATCH, memory_kib};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use model::{Challenge, Pixel, Work};
-use std::sync::Mutex;
+use parking_lot::FairMutex;
 
 pub(super) type Digests = Vec<[u8; 32]>;
 
@@ -74,11 +74,11 @@ pub fn verify(work: &Work, nonce: u64) -> bool {
         .is_ok_and(|digest| matches(&digest, work.challenge.bits))
 }
 
-// CPU search lane zero lends its workspace to the GPU verifier between hashes.
-// All other search lanes are private. With GPU-only profiles there is no CPU
-// searcher, just the one mandatory verifier.
+// Search and verification share lane zero to stay within the CPU and RAM caps.
+// Hand it directly to a waiting verifier: repeatedly reacquiring an unfair lock
+// can stall the next GPU submission for an entire calibration window on macOS.
 #[derive(Default)]
-pub(super) struct Team(Mutex<Cpu>);
+pub(super) struct Team(FairMutex<Cpu>);
 
 impl Team {
     pub(super) fn lane(&self, index: usize) -> Lane<'_> {
@@ -90,17 +90,14 @@ impl Team {
 }
 
 pub(super) struct Lane<'team> {
-    shared: Option<&'team Mutex<Cpu>>,
+    shared: Option<&'team FairMutex<Cpu>>,
     private: Cpu,
 }
 
 impl Lane<'_> {
     pub(super) fn hash(&mut self, challenge: &Challenge, input: &[u8; 15]) -> Result<[u8; 32]> {
         if let Some(shared) = self.shared {
-            let mut cpu = shared
-                .lock()
-                .map_err(|_poison| anyhow!("CPU verifier failed"))?;
-            cpu.hash(challenge, input)
+            shared.lock().hash(challenge, input)
         } else {
             self.private.hash(challenge, input)
         }

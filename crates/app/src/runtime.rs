@@ -3,6 +3,7 @@ use crate::{
     control::{describe, destination},
     executor::{Completion, Executor},
     paint::Pipeline,
+    power::{self, Demand, Inhibitor},
     prepare::Prepared,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -74,6 +75,7 @@ pub(crate) struct Runtime {
     pub executor: Executor,
     pub metrics: Metrics,
     pub meter: Throughput,
+    pub power: Inhibitor,
     pub conflict: bool,
     pub pending: JoinSet<Result<Prepared>>,
     pub prepared: Option<Prepared>,
@@ -140,6 +142,7 @@ impl Runtime {
             executor: Executor::new()?,
             metrics: Metrics::new()?,
             meter: Throughput::new(Instant::now()),
+            power: Inhibitor::default(),
             conflict: false,
             pending: JoinSet::new(),
             prepared: None,
@@ -266,11 +269,7 @@ impl Runtime {
             self.store.set("profile", &profile)?;
         }
         self.local_node.profile = profile;
-        self.local_node.capacity = if self.local_node.profile.gpu {
-            32
-        } else {
-            u32::try_from(self.local_node.profile.threads.clamp(1, 32))?
-        };
+        self.local_node.capacity = capacity(&self.local_node.profile);
         if let Some(warning) = self.local_node.profile.warning.clone() {
             self.log(warning);
         }
@@ -374,10 +373,24 @@ impl Runtime {
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
         self.publish(&snapshots);
         let mut timers = (frame, clock);
-        while self.cycle(&mut commands, &snapshots, &mut timers).await? {}
+        self.power_state();
+        while self.cycle(&mut commands, &snapshots, &mut timers).await? {
+            self.power_state();
+        }
         self.cancel_publications();
         self.cancel_leases();
         self.shutdown_writes().await
+    }
+
+    fn power_state(&mut self) {
+        let demand = if !self.view.coordinator && self.view.phase == Phase::Idle {
+            Demand::BetweenBatches
+        } else {
+            power::hold(self.view.phase)
+        };
+        if let Some(problem) = self.power.update(demand) {
+            self.log(problem);
+        }
     }
 
     async fn input(
@@ -433,6 +446,34 @@ impl Runtime {
         Ok(())
     }
 
+    fn after_compute(&mut self, event: Completion) -> Result<()> {
+        self.completed(event)?;
+        if self.view.coordinator && self.view.phase == Phase::Running {
+            self.advance_clock()?;
+        }
+        Ok(())
+    }
+
+    fn after_network(&mut self, event: Event) -> Result<()> {
+        let changed = matches!(
+            event,
+            Event::Results { .. } | Event::Declined { .. } | Event::Offline(_) | Event::Online(_)
+        );
+        self.network(event)?;
+        if changed && self.view.coordinator && self.view.phase == Phase::Running {
+            self.advance_clock()?;
+        }
+        Ok(())
+    }
+
+    fn needs_tick(&self) -> bool {
+        self.view.phase == Phase::Running
+            || self.pause_until.is_some()
+            || self.pending_resume.is_some()
+            || self.drain_writes()
+            || !self.deadlines.is_empty()
+    }
+
     async fn cycle(
         &mut self,
         commands: &mut mpsc::Receiver<Action>,
@@ -440,18 +481,28 @@ impl Runtime {
         timers: &mut (time::Interval, time::Interval),
     ) -> Result<bool> {
         let (frame, clock) = timers;
+        let active = self.needs_tick();
         let link = self.link.as_mut();
         tokio::select! {
             biased;
             _ = signal::ctrl_c() => return Ok(false),
             request = commands.recv() => return Ok(self.input(request,snapshots).await),
             _ = frame.tick() => self.publish(snapshots),
-            done = self.executor.events.recv() => self.completed(done.context("Compute thread stopped")?)?,
+            done = self.executor.events.recv() => self.after_compute(done.context("Compute thread stopped")?)?,
             Some(prepared) = self.pending.join_next() => self.preparation_done(prepared?)?,
-            _ = clock.tick() => self.advance_clock()?,
-            message = receive(link) => self.network(message.context("Cluster channel closed")?)?,
+            _ = clock.tick(), if active => self.advance_clock()?,
+            message = receive(link) => self.after_network(message.context("Cluster channel closed")?)?,
+            ready = Pipeline::next(self.pipeline.as_mut()), if self.view.phase==Phase::Running => self.progress(ready?)?,
         }
         Ok(true)
+    }
+}
+
+pub(crate) fn capacity(profile: &Profile) -> u32 {
+    if profile.gpu {
+        64
+    } else {
+        u32::try_from(profile.threads.saturating_mul(4).clamp(1, 64)).unwrap_or(64)
     }
 }
 

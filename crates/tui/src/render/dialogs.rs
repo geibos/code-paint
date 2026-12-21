@@ -1,15 +1,15 @@
-use model::{Board, Candidate, Order, Preview, Request, Snapshot};
+use catppuccin::Color;
+use model::{Candidate, Order, Preview, Request, Snapshot};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
-    style::{Color, Style, Stylize as _},
-    text::Line,
-    widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    layout::Rect,
+    style::{Style, Stylize as _},
+    widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use tui_input::Input;
 
 use super::{
-    CORAL, GOLD, INK, IRIS, MINT, MUTED, RULE, SKY, TEXT, clean, clock, line, middle, panel,
+    CORAL, FIELD, GOLD, INK, IRIS, MINT, MUTED, SKY, TEXT, clean, clock, line, middle, panel,
     percent, row,
 };
 use crate::files::{Browser, Entry};
@@ -29,8 +29,10 @@ fn centered(area: Rect, size: (u16, u16)) -> Rect {
 fn popup(frame: &mut Frame, title: &str, size: (u16, u16), color: Color) -> Rect {
     let bounds = centered(frame.area(), size);
     frame.render_widget(Clear, bounds);
-    frame.render_widget(Block::default().bg(INK).fg(TEXT), bounds);
-    panel(frame, bounds, title, (color, color))
+    let block = panel(title, color, color).bg(INK).fg(TEXT);
+    let area = block.inner(bounds);
+    frame.render_widget(block, bounds);
+    area
 }
 
 pub(super) fn draw(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
@@ -153,7 +155,7 @@ fn input_line(frame: &mut Frame, area: Rect, input: &Input) {
     let offset = u16::try_from(scroll).unwrap_or_default();
     let column = u16::try_from(input.visual_cursor().saturating_sub(scroll)).unwrap_or_default();
     let widget = Paragraph::new(clean(input.value()))
-        .bg(RULE)
+        .bg(FIELD)
         .scroll((0, offset));
     frame.render_widget(widget, area);
     frame.set_cursor_position((area.x.saturating_add(column.min(last)), area.y));
@@ -189,12 +191,22 @@ fn count(picker: &Browser) -> String {
 }
 
 fn files(frame: &mut Frame, area: Rect, picker: &Browser) {
+    let rows = picker.entries.iter().map(file_row);
+    selectable(frame, area, rows, picker.selected);
+}
+
+fn selectable(
+    frame: &mut Frame,
+    area: Rect,
+    choices: impl Iterator<Item = ListItem<'static>>,
+    selected: usize,
+) {
     let height = usize::from(area.height);
-    let skip = picker.selected.saturating_add(1).saturating_sub(height);
-    let rows = picker.entries.iter().skip(skip).take(height).map(file_row);
-    let index = picker.selected.saturating_sub(skip);
+    let skip = selected.saturating_add(1).saturating_sub(height);
+    let rows = choices.skip(skip).take(height);
+    let index = selected.saturating_sub(skip);
     let mut selection = ListState::default().with_selected(Some(index));
-    let highlight = Style::new().bg(MINT).fg(INK).bold();
+    let highlight = Style::new().bg(MINT.into()).fg(INK.into()).bold();
     let list = List::new(rows)
         .highlight_symbol("› ")
         .highlight_style(highlight);
@@ -222,13 +234,13 @@ fn settings(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
         let color = if offset == 7 { GOLD } else { TEXT };
         line(frame, row(area, offset), text, color);
     }
-    let safety = "Preview never publishes pixels.";
+    let safety = "Reviewing placements never publishes pixels.";
     line(frame, row(area, 9), safety, MUTED);
     if snapshot.resumable {
         let warning = "Starting a new job replaces the checkpoint.";
         line(frame, row(area, 10), warning, CORAL);
     }
-    hint(frame, area, state, "Enter Prepare preview    Esc Back");
+    hint(frame, area, state, "Enter Review placements    Esc Back");
 }
 
 fn options(snapshot: &Snapshot, draft: &Request) -> [String; 5] {
@@ -276,7 +288,7 @@ const fn mode_name(snapshot: &Snapshot, draft: &Request) -> &'static str {
     } else if draft.dry_run {
         "Dry Run · simulation"
     } else {
-        "Live · preview first"
+        "Live · review first"
     }
 }
 
@@ -284,10 +296,12 @@ fn placement(frame: &mut Frame, snapshot: &Snapshot, state: &State, preview: &Pr
     let (mode, color) = if preview.request.dry_run {
         ("Dry Run", SKY)
     } else {
-        ("Live", GOLD)
+        ("Live", CORAL)
     };
-    let title = preview_title(state, mode, preview.candidates.len());
-    let area = popup(frame, &title, (128, 48), color);
+    let count = preview.candidates.len();
+    let title = preview_title(state, mode, count);
+    let rows = u16::try_from(count).unwrap_or(u16::MAX).clamp(1, 8);
+    let area = popup(frame, &title, (76, rows.saturating_add(11)), color);
     let Some(candidate) = preview.candidates.get(state.candidate) else {
         let warning = "No placements. Set X,Y manually.";
         line(frame, row(area, 0), warning, GOLD);
@@ -296,7 +310,7 @@ fn placement(frame: &mut Frame, snapshot: &Snapshot, state: &State, preview: &Pr
     };
     target(frame, area, snapshot, (preview, candidate));
     estimate(frame, area, candidate, snapshot.estimated_ps);
-    compare(frame, middle(area, 5, 3), candidate, state);
+    placements(frame, area, preview, state.candidate);
     decision(frame, area, state, (snapshot, mode));
 }
 
@@ -304,9 +318,9 @@ fn preview_title(state: &State, mode: &str, count: usize) -> String {
     let action = if state.page == Page::Confirm {
         "Confirm"
     } else {
-        "Preview"
+        "Placements"
     };
-    let number = state.candidate.saturating_add(1);
+    let number = state.candidate.saturating_add(1).min(count);
     format!("{action} · {mode} · {number}/{count}")
 }
 
@@ -358,19 +372,19 @@ fn estimate(frame: &mut Frame, area: Rect, candidate: &Candidate, capacity: f64)
     line(frame, row(area, 3), label, GOLD);
 }
 
-fn compare(frame: &mut Frame, area: Rect, candidate: &Candidate, state: &State) {
-    if state.background {
-        thumbnail(frame, area, "Background", &candidate.background);
-        return;
-    }
-    if area.width < 74 {
-        thumbnail(frame, area, "Composite", &candidate.preview);
-        return;
-    }
-    let [before, after] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(area);
-    thumbnail(frame, before, "Background", &candidate.background);
-    thumbnail(frame, after, "Composite", &candidate.preview);
+fn placements(frame: &mut Frame, area: Rect, preview: &Preview, selected: usize) {
+    let file = preview
+        .request
+        .path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    line(frame, row(area, 5), clean(&file), SKY);
+    let rows = preview.candidates.iter().map(|choice| {
+        let position = format!("{},{}", choice.x, choice.y);
+        ListItem::new(format!("{position:<12} Cost ≈ {:.1} base px", choice.cost))
+    });
+    selectable(frame, middle(area, 6, 3), rows, selected);
 }
 
 fn decision(frame: &mut Frame, area: Rect, state: &State, context: (&Snapshot, &str)) {
@@ -402,73 +416,9 @@ fn commands(state: &State, snapshot: &Snapshot, command: &str) -> (&'static str,
         return (warning, CORAL, format!("Enter / Esc No     y {command}"));
     }
     let keys = if recovery(snapshot) {
-        "b Compare  e Settings"
+        "e Settings"
     } else {
-        "←→ Place  b Compare  e Settings  n Name"
+        "↑↓ Select  e Settings  n Name"
     };
     (keys, SKY, format!("s {command}    Esc Cancel"))
-}
-
-// Two vertically adjacent RGB samples per character cell. Fit without stretching.
-fn fit(area: Rect, board: &Board) -> (u16, u16) {
-    let max_width = u64::from(area.width);
-    let max_height = u64::from(area.height).saturating_mul(2);
-    let cols = u64::from(board.width);
-    let rows = u64::from(board.height);
-    let width = max_width
-        .min(max_height.saturating_mul(cols).div_euclid(rows))
-        .max(1);
-    let height = max_height
-        .min(max_width.saturating_mul(rows).div_euclid(cols))
-        .max(1);
-    (
-        u16::try_from(width).unwrap_or_default(),
-        u16::try_from(height).unwrap_or_default(),
-    )
-}
-
-fn sample(board: &Board, size: (u16, u16), column: u16, vertical: u16) -> Color {
-    let cols = u64::from(board.width);
-    let rows = u64::from(board.height);
-    let source_x = u64::from(column)
-        .saturating_mul(cols)
-        .div_euclid(u64::from(size.0));
-    let source_y = u64::from(vertical)
-        .saturating_mul(rows)
-        .div_euclid(u64::from(size.1));
-    let offset = source_y.saturating_mul(cols).saturating_add(source_x);
-    usize::try_from(offset)
-        .ok()
-        .and_then(|index| board.rgb.get(index))
-        .map_or(INK, |&[red, green, blue]| Color::Rgb(red, green, blue))
-}
-
-fn thumbnail(frame: &mut Frame, area: Rect, title: &str, board: &Board) {
-    frame.render_widget(Line::from(title).centered().fg(SKY), row(area, 0));
-    if board.width == 0 || board.height == 0 || area.height <= 1 {
-        return;
-    }
-    let body = middle(area, 1, 0);
-    let size = fit(body, board);
-    let image = centered(body, (size.0, size.1.div_ceil(2)));
-    pixels(frame, image, size, board);
-}
-
-fn pixels(frame: &mut Frame, image: Rect, size: (u16, u16), board: &Board) {
-    let buffer = frame.buffer_mut();
-    for vertical in 0..image.height {
-        let upper = vertical.saturating_mul(2);
-        for column in 0..image.width {
-            let pos = (
-                image.x.saturating_add(column),
-                image.y.saturating_add(vertical),
-            );
-            let Some(cell) = buffer.cell_mut(pos) else {
-                continue;
-            };
-            let top = sample(board, size, column, upper);
-            let bottom = sample(board, size, column, upper.saturating_add(1));
-            let _ = cell.set_char('▀').set_fg(top).set_bg(bottom);
-        }
-    }
 }

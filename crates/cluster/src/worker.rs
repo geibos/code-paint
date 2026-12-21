@@ -1,12 +1,12 @@
 use crate::{
     CONNECT, Command, Engine, Event, HEARTBEAT, Lan, Leader, MAX_PEERS, Signal, Updates, VERSION,
     protocol::{self, frame::Payload},
-    transport::{self, Heartbeat},
+    transport::{self, Disconnect, Heartbeat},
     wire::{self, Lease},
 };
 use anyhow::{Context as _, Result, ensure};
 use model::Node;
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::atomic::Ordering};
 use tokio::{
     sync::mpsc,
     task::JoinSet,
@@ -72,7 +72,9 @@ impl Session {
     }
 
     fn send(&self, payload: Payload) -> Result<()> {
-        self.output.try_send(wire::frame(&self.token, payload))?;
+        self.output
+            .try_send(wire::frame(&self.token, payload))
+            .context(Disconnect::Closed)?;
         Ok(())
     }
 
@@ -105,7 +107,9 @@ impl Session {
                 node.rtt_ms = self.heartbeat.rtt_ms();
                 return Ok(Some(Event::Stats(node)));
             }
-            Payload::Ping(token) => self.send(Payload::Pong(token))?,
+            Payload::Ping(token) => self.heartbeat.respond(&self.output, token, |payload| {
+                wire::frame(&self.token, payload)
+            })?,
             Payload::Pong(token) => self.heartbeat.pong(token)?,
             Payload::Results(_) | Payload::Hello(_) | Payload::Cancel(false) => {
                 anyhow::bail!("unexpected coordinator message")
@@ -139,30 +143,63 @@ impl Session {
     }
 
     fn tick(&mut self, engine: &Engine) -> Result<()> {
-        if let Some(ping) = self.heartbeat.tick()? {
-            self.send(ping)?;
-        }
-        self.send(Payload::Stats(wire::peer(&engine.local)))
+        self.heartbeat.tick(&self.output, &engine.local, |payload| {
+            wire::frame(&self.token, payload)
+        })
     }
 
-    /// Cancel-safe on topology change: callers drop the entire session and emit Offline.
-    async fn pump(&mut self, engine: &mut Engine, leader: &str) -> Result<()> {
+    async fn deliver(
+        &mut self,
+        engine: &Engine,
+        leader: &str,
+        frame: protocol::Frame,
+    ) -> Result<()> {
+        match self.receive(leader, frame)? {
+            Some(stats @ Event::Stats(_)) => {
+                let _ = engine.events.try_send(stats);
+            }
+            Some(_) if engine.shared.blocked.load(Ordering::Acquire) => self.active = None,
+            Some(event) => engine.events.send(event).await?,
+            None => (),
+        }
+        Ok(())
+    }
+
+    async fn pump(
+        &mut self,
+        engine: &mut Engine,
+        leader: &Leader,
+        search: &mut Search,
+    ) -> Result<()> {
         let mut beat = time::interval(HEARTBEAT);
         beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             let deadline = self.active.as_ref().map(|lease| lease.deadline);
             tokio::select! {
-                frame=self.input.next()=>match self.receive(leader,frame.context("stream closed")??)? {
-                    Some(stats @ Event::Stats(_))=>{let _=engine.events.try_send(stats);}
-                    Some(message)=>engine.events.send(message).await?,
-                    None=>(),
+                Some(next)=search.updates.recv()=>{
+                    search.leaders=next;
+                    search.refresh(engine,Some(leader)).await;
+                    if search.split { self.active=None; }
                 },
-                command=engine.commands.recv()=>self.command(engine,command.context("commands closed")?)?,
+                frame=self.input.next()=>self.deliver(engine,&leader.identity,frame.context(Disconnect::Closed)??).await?,
+                command=next_command(&self.output,&mut engine.commands)=>self.command(engine,command?)?,
                 ()=time::sleep_until(deadline.unwrap_or_else(Instant::now)),if deadline.is_some()=>engine.events.send(self.cancel()).await?,
-                _=beat.tick()=>self.tick(engine)?,
+                _=beat.tick()=>{self.tick(engine)?; search.warn(engine,Some(leader));},
             }
         }
     }
+}
+
+// Cancel-safe: wait for room before taking a result from the engine. This
+// session is the only producer, so the slot stays free until select resumes.
+async fn next_command(
+    output: &mpsc::Sender<protocol::Frame>,
+    commands: &mut mpsc::Receiver<Command>,
+) -> Result<Command> {
+    if output.capacity() == 0 {
+        drop(output.reserve().await.context(Disconnect::Closed)?);
+    }
+    commands.recv().await.context("commands closed")
 }
 
 /// Cancel-safe: the operation is a single idempotent notification with a short TTL.
@@ -172,13 +209,17 @@ async fn report(lan: Lan, addr: SocketAddr, split: protocol::Split) {
     }
 }
 
-fn warn_leaders(reports: &mut JoinSet<()>, lan: Lan, identity: &str, leaders: &[Leader]) {
+fn warn_leaders(
+    reports: &mut JoinSet<()>,
+    lan: Lan,
+    identity: &str,
+    targets: impl Iterator<Item = SocketAddr>,
+) {
     while reports.try_join_next().is_some() {}
     if !reports.is_empty() {
         return;
     }
-    for leader in leaders.iter().take(MAX_PEERS) {
-        let addr = leader.addr;
+    for addr in targets.take(MAX_PEERS) {
         let split = protocol::Split {
             version: VERSION,
             reporter: identity.into(),
@@ -195,6 +236,7 @@ struct Search {
     leaders: Vec<Leader>,
     reports: JoinSet<()>,
     split: bool,
+    join_failure: Option<&'static str>,
 }
 
 impl Search {
@@ -205,76 +247,112 @@ impl Search {
             leaders: Vec::new(),
             reports: JoinSet::new(),
             split: false,
+            join_failure: None,
         }
     }
 
-    async fn attempt(&mut self, engine: &mut Engine) -> Option<Vec<Leader>> {
-        let leader = self
-            .leaders
-            .first()
-            .filter(|peer| peer.version == VERSION)?;
-        let attempt = tokio::select! {
-            biased;
-            Some(next)=self.updates.recv()=>return Some(next),
-            response=timeout(CONNECT,Session::join(self.lan,leader,&engine.local))=>response,
+    fn warn(&mut self, engine: &Engine, connected: Option<&Leader>) {
+        if !self.split {
+            return;
+        }
+        let targets = connected.into_iter().map(|peer| peer.addr).chain(
+            self.leaders
+                .iter()
+                .filter(|peer| connected.is_none_or(|live| live.identity != peer.identity))
+                .map(|peer| peer.addr),
+        );
+        warn_leaders(&mut self.reports, self.lan, &engine.local.id, targets);
+    }
+
+    // A working stream is evidence of a coordinator even when multicast is lost.
+    // Keep heartbeats running during a split, but accept no work until it clears.
+    async fn refresh(&mut self, engine: &Engine, connected: Option<&Leader>) {
+        let blocked = connected.map_or_else(
+            || self.leaders.len() > 1,
+            |live| {
+                self.leaders
+                    .iter()
+                    .any(|peer| peer.identity != live.identity)
+            },
+        );
+        if self.split != blocked {
+            self.split = blocked;
+            engine.shared.signal(Signal::Changed(blocked));
+            let _ = engine.events.send(Event::Conflict(blocked)).await;
+        }
+        self.warn(engine, connected);
+    }
+
+    fn failed(&mut self, engine: &Engine, reason: &'static str) {
+        if self.join_failure.replace(reason) != Some(reason) {
+            engine.notice(reason);
+        }
+    }
+
+    async fn join(&mut self, engine: &Engine, leader: &Leader) -> Option<(Session, Node)> {
+        let attempt = timeout(CONNECT, Session::join(self.lan, leader, &engine.local));
+        tokio::pin!(attempt);
+        let failure = loop {
+            tokio::select! {
+                Some(next)=self.updates.recv()=>{
+                    self.leaders=next;
+                    if self.leaders.iter().any(|peer| peer != leader) { return None; }
+                },
+                response=&mut attempt=>match response {
+                    Ok(Ok(joined))=>return Some(joined),
+                    Ok(Err(_))=>break "LAN join failed; check coordinator, node ID and protocol version",
+                    Err(_)=>break "LAN join timed out; check Wi-Fi and coordinator firewall",
+                }
+            }
         };
-        let Ok(Ok((session, remote))) = attempt else {
-            engine.notice("LAN join failed; check coordinator, node ID and protocol version");
-            return None;
+        self.failed(engine, failure);
+        None
+    }
+
+    async fn attempt(&mut self, engine: &mut Engine, leader: Leader) {
+        let Some((mut session, remote)) = self.join(engine, &leader).await else {
+            return;
         };
+        self.join_failure = None;
         let _ = engine.events.send(Event::Online(remote)).await;
-        let change = connected(session, engine, &leader.identity, &mut self.updates).await;
-        let offline = Event::Offline(leader.identity.clone());
-        let _ = engine.events.send(offline).await;
-        change
-    }
-
-    async fn update(&mut self, engine: &mut Engine) {
-        loop {
-            let blocked = self.leaders.len() > 1;
-            if self.split != blocked {
-                self.split = blocked;
-                engine.shared.signal(Signal::Changed(blocked));
-                let _ = engine.events.send(Event::Conflict(blocked)).await;
-            }
-            if blocked {
-                warn_leaders(&mut self.reports, self.lan, &engine.local.id, &self.leaders);
-                return;
-            }
-            let Some(next) = self.attempt(engine).await else {
-                return;
-            };
-            self.leaders = next;
+        let stopped = session.pump(engine, &leader, self).await;
+        drop(session);
+        if let Err(error) = stopped {
+            engine.offline(leader.identity, error.into()).await;
         }
     }
-}
 
-async fn connected(
-    mut session: Session,
-    engine: &mut Engine,
-    leader: &str,
-    updates: &mut Updates,
-) -> Option<Vec<Leader>> {
-    tokio::select! {
-        biased;
-        Some(next)=updates.recv()=>Some(next),
-        _=session.pump(engine,leader)=>None,
+    async fn changed(&mut self, engine: &mut Engine) -> bool {
+        let retry = time::sleep(HEARTBEAT);
+        tokio::pin!(retry);
+        loop {
+            tokio::select! {
+                Some(next)=self.updates.recv()=>{
+                    if self.leaders != next {
+                        self.leaders=next;
+                        return true;
+                    }
+                },
+                command=engine.commands.recv()=>match command {
+                    Some(Command::Stats(node))=>engine.stats(node),
+                    Some(Command::Return(_) | Command::Cancel | Command::Assign(_))=>(),
+                    None=>return false,
+                },
+                ()=&mut retry,if !self.leaders.is_empty()=>return true,
+            }
+        }
     }
 }
 
 pub(crate) async fn run(mut engine: Engine, lan: Lan, updates: Updates) {
     let mut search = Search::new(lan, updates);
-    let mut retry = time::interval(HEARTBEAT);
-    retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            Some(next)=search.updates.recv()=>search.leaders=next,
-            Some(command)=engine.commands.recv()=>{
-                if let Command::Stats(node)=command {engine.stats(node);}
-                continue;
-            }
-            _=retry.tick()=>(),
+    while search.changed(&mut engine).await {
+        search.refresh(&engine, None).await;
+        if let [leader] = search.leaders.as_slice()
+            && leader.version == VERSION
+        {
+            search.attempt(&mut engine, leader.clone()).await;
+            search.refresh(&engine, None).await;
         }
-        search.update(&mut engine).await;
     }
 }

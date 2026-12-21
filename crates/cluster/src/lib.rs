@@ -27,7 +27,8 @@ pub use discovery::interfaces;
 const VERSION: u32 = 1;
 const MAX_PEERS: usize = 64;
 const HEARTBEAT: Duration = Duration::from_secs(1);
-const DEAD: Duration = Duration::from_secs(6);
+// Tolerate a brief Wi-Fi outage without exceeding a normal 12 s work lease.
+const DEAD: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(2);
 
 /// Messages delivered in order to the local engine.
@@ -188,6 +189,12 @@ impl Engine {
 
     fn notice(&self, message: &str) {
         let _ = self.events.try_send(Event::Notice(message.into()));
+    }
+
+    async fn offline(&self, identity: String, reason: transport::Disconnect) {
+        let detail = Event::Notice(format!("LAN {identity}: {reason}"));
+        let _ = self.events.send(Event::Offline(identity)).await;
+        let _ = self.events.send(detail).await;
     }
 }
 

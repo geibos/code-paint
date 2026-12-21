@@ -32,14 +32,16 @@ fn identity(cpu: &str, device: Option<&str>) -> String {
         "release"
     };
     format!(
-        "compute-{}-v1/{build}/{OS}/{ARCH}/{cpu}/{}/{}",
+        "compute-{}-v2/{build}/{OS}/{ARCH}/{cpu}/{}/{}",
         env!("CARGO_PKG_VERSION"),
         limits::parallelism(),
         device.unwrap_or("CPU")
     )
 }
 
-/// Select the fastest measured local profile, with an optional CPU thread cap.
+/// Select the fastest measured CPU + GPU combination within the CPU thread cap.
+///
+/// CPU-only and GPU-only measurements are baselines, not competing hybrid profiles.
 /// Disabling the GPU avoids initializing its drivers. The caller persists the profile.
 ///
 /// # Errors
@@ -50,7 +52,12 @@ fn identity(cpu: &str, device: Option<&str>) -> String {
     reason = "Shared CLI API takes the GPU flag"
 )]
 pub fn calibrate(threads: Option<usize>, allow_gpu: bool) -> Result<Profile> {
-    compare(threads, allow_gpu.then_some(gpu::name), &mut io::sink())
+    compare(
+        resources(threads)?,
+        allow_gpu.then_some(gpu::name),
+        &mut io::sink(),
+        sample::measure,
+    )
 }
 
 /// Print local synthetic measurements and the winning configuration to stdout.
@@ -68,7 +75,8 @@ pub fn benchmark(threads: Option<usize>, allow_gpu: bool) -> Result<()> {
         "Canvas Argon2id, {} KiB per hash, t=1 p=1 (local only)",
         sample::COST
     )?;
-    let best = compare(threads, allow_gpu.then_some(gpu::name), &mut output)?;
+    let probe: Option<Probe> = allow_gpu.then_some(gpu::name);
+    let best = compare(resources(threads)?, probe, &mut output, sample::measure)?;
     if let Some(warning) = best.warning {
         writeln!(output, "{warning}")?;
     }
@@ -95,11 +103,16 @@ fn candidates(maximum: usize) -> Vec<usize> {
     counts
 }
 
-fn trials(counts: &[usize], batch: usize, output: &mut impl Write) -> Result<Rates> {
+fn trials(
+    counts: &[usize],
+    batch: usize,
+    output: &mut impl Write,
+    measure: &impl Fn(usize, usize) -> Result<Rates>,
+) -> Result<Rates> {
     let mut best = Rates::default();
     let gpu_only = (batch > 0).then_some(0);
     for threads in gpu_only.into_iter().chain(counts.iter().copied()) {
-        let rate = sample::measure(threads, batch)?;
+        let rate = measure(threads, batch)?;
         writeln!(
             output,
             "CPU {threads:>3}: {:>9.1} H/s  GPU: {:>9.1} H/s  total: {:>9.1} H/s",
@@ -107,10 +120,12 @@ fn trials(counts: &[usize], batch: usize, output: &mut impl Write) -> Result<Rat
             rate.gpu,
             rate.total()
         )?;
-        if rate.total() > best.total() {
+        let complete = threads > 0 && rate.cpu > 0.0 && (batch == 0 || rate.gpu > 0.0);
+        if complete && rate.total() > best.total() {
             best = rate;
         }
     }
+    ensure!(best.threads > 0, "No complete calibration sample");
     Ok(best)
 }
 
@@ -128,61 +143,55 @@ fn resources(threads: Option<usize>) -> Result<Limits> {
 type Probe = fn() -> Result<String>;
 
 pub(super) fn compare(
-    threads: Option<usize>,
+    limits: Limits,
     probe: Option<Probe>,
     output: &mut impl Write,
+    measure: impl Fn(usize, usize) -> Result<Rates>,
 ) -> Result<Profile> {
-    let limits = resources(threads)?;
     let counts = candidates(limits.threads);
     let processor_name = processor();
     writeln!(output, "CPU: {processor_name} (self-check passed)")?;
-    let best = trials(&counts, 0, output)?;
-    let mut profile = cpu_profile(best, processor_name);
-    if let Some(detect) = probe {
-        match detect() {
-            Ok(name) => compare_accelerated(&mut profile, name, limits, output)?,
-            Err(err) => profile.warning = Some(gpu::fallback(&err)),
+    let cpu_only = trials(&counts, 0, output, &measure)?;
+    let warning = match probe.map(|detect| detect()) {
+        Some(Ok(name)) => {
+            let batch = device_batch(&name, limits, output)?;
+            match trials(&counts, batch, output, &measure) {
+                Ok(best) => return Ok(profile(best, processor_name, Some(name), None)),
+                Err(err) if err.is::<io::Error>() => return Err(err),
+                Err(err) => Some(gpu::fallback(&err)),
+            }
         }
-    }
-    if !profile.gpu {
-        gpu::release();
-    }
-    Ok(profile)
+        Some(Err(err)) => Some(gpu::fallback(&err)),
+        None => {
+            gpu::release();
+            None
+        }
+    };
+    Ok(profile(cpu_only, processor_name, None, warning))
 }
 
-fn cpu_profile(best: Rates, processor_name: String) -> Profile {
-    Profile {
-        threads: best.threads,
-        cpu_hps: best.cpu,
-        fingerprint: identity(&processor_name, None),
-        device: processor_name,
-        ..Profile::default()
-    }
-}
-
-fn compare_accelerated(
-    profile: &mut Profile,
-    name: String,
-    limits: Limits,
-    output: &mut impl Write,
-) -> Result<()> {
+fn device_batch(name: &str, limits: Limits, output: &mut impl Write) -> io::Result<usize> {
     let batch = limits.batch(sample::COST);
-    profile.fingerprint = identity(&profile.device, Some(&name));
     writeln!(
         output,
         "GPU: {name} (full digest self-check passed, batch {batch})"
     )?;
-    match trials(&candidates(limits.threads), batch, output) {
-        Ok(best) if best.total() > profile.cpu_hps => {
-            profile.device = name;
-            profile.gpu = true;
-            profile.threads = best.threads;
-            profile.cpu_hps = best.cpu;
-            profile.gpu_hps = best.gpu;
-        }
-        Ok(_) => (),
-        Err(err) if err.is::<io::Error>() => return Err(err),
-        Err(err) => profile.warning = Some(gpu::fallback(&err)),
+    Ok(batch)
+}
+
+fn profile(
+    best: Rates,
+    processor_name: String,
+    device: Option<String>,
+    warning: Option<String>,
+) -> Profile {
+    Profile {
+        threads: best.threads,
+        gpu: device.is_some(),
+        cpu_hps: best.cpu,
+        gpu_hps: best.gpu,
+        fingerprint: identity(&processor_name, device.as_deref()),
+        device: device.unwrap_or(processor_name),
+        warning,
     }
-    Ok(())
 }

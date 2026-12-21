@@ -31,7 +31,6 @@ pub(crate) struct Prepared {
 }
 
 const DRY: &str = "Offline simulation";
-const SIDE: u32 = 128;
 
 // Dropping the pending task cannot stop an image decoder already on a blocking thread.
 static RENDER: Mutex<()> = Mutex::new(());
@@ -39,97 +38,7 @@ static RENDER: Mutex<()> = Mutex::new(());
 fn render_guard() -> Result<MutexGuard<'static, ()>> {
     RENDER
         .try_lock()
-        .map_err(|error| Error::msg(format!("Cannot start another preview: {error}")))
-}
-
-#[derive(Clone, Default)]
-struct Sample {
-    channels: [u64; 3],
-    count: u64,
-}
-
-impl Sample {
-    fn replace(&mut self, before: [u8; 3], after: [u8; 3]) {
-        for ((sum, old), new) in self.channels.iter_mut().zip(before).zip(after) {
-            *sum = sum
-                .saturating_sub(u64::from(old))
-                .saturating_add(u64::from(new));
-        }
-    }
-
-    fn color(&self) -> [u8; 3] {
-        self.channels.map(|sum| {
-            let mean = sum
-                .saturating_add(self.count >> 1)
-                .div_euclid(self.count.max(1));
-            u8::try_from(mean).unwrap_or(u8::MAX)
-        })
-    }
-}
-
-// Accumulate cells instead of allocating two full-size crops of the saved image.
-struct Thumbnail {
-    stride: u32,
-    width: u32,
-    height: u32,
-    cells: Vec<Sample>,
-}
-
-impl Thumbnail {
-    fn new(width: u32, height: u32) -> Result<Self> {
-        let stride = width.max(height).div_ceil(SIDE);
-        let cols = width.div_ceil(stride);
-        let rows = height.div_ceil(stride);
-        Ok(Self {
-            stride,
-            width: cols,
-            height: rows,
-            cells: vec![Sample::default(); usize::try_from(cols.saturating_mul(rows))?],
-        })
-    }
-
-    fn cell(&mut self, col: u32, row: u32) -> Result<&mut Sample> {
-        let index = row
-            .div_euclid(self.stride)
-            .saturating_mul(self.width)
-            .saturating_add(col.div_euclid(self.stride));
-        self.cells
-            .get_mut(usize::try_from(index)?)
-            .context("Invalid thumbnail offset")
-    }
-
-    fn image(&self) -> Board {
-        Board {
-            width: self.width,
-            height: self.height,
-            rgb: self.cells.iter().map(Sample::color).collect(),
-            heat: None,
-        }
-    }
-
-    fn fill(
-        &mut self,
-        board: &Board,
-        (left, top): (u16, u16),
-        (width, height): (u32, u32),
-    ) -> Result<()> {
-        for row in 0..height {
-            let absolute = top
-                .checked_add(u16::try_from(row)?)
-                .context("Invalid row")?;
-            let first = board.index(left, absolute).context("Missing row")?;
-            let end = first
-                .checked_add(usize::try_from(width)?)
-                .context("Row overflow")?;
-            let pixels = board.rgb.get(first..end).context("Missing background")?;
-            for (col, color) in (0..width).zip(pixels) {
-                let sample = self.cell(col, row)?;
-                sample.count = sample.count.saturating_add(1);
-                sample.replace([0; 3], *color);
-            }
-        }
-        Ok(())
-    }
+        .map_err(|error| Error::msg(format!("Cannot prepare another placement: {error}")))
 }
 
 fn placement(saved: &Checkpoint, board: &Board) -> Result<Position> {
@@ -138,17 +47,20 @@ fn placement(saved: &Checkpoint, board: &Board) -> Result<Position> {
         .position
         .context("Missing selected position")?;
     let (width, height) = saved.size;
+    // The last cell covers the entire row-major rectangle, including transparent margins.
+    let last =
+        |start: u16, length: u32| start.checked_add(u16::try_from(length.checked_sub(1)?).ok()?);
+    let corner = last(left, width).zip(last(top, height));
     ensure!(
-        width > 0
-            && height > 0
-            && width <= board.width.saturating_sub(u32::from(left))
-            && height <= board.height.saturating_sub(u32::from(top)),
+        corner
+            .and_then(|(right, bottom)| board.index(right, bottom))
+            .is_some(),
         "Saved placement no longer fits"
     );
     Ok((left, top))
 }
 
-fn relative(pixel: Pixel, (left, top): Position, (width, height): Size) -> Result<Size> {
+fn validate_target(pixel: Pixel, (left, top): Position, (width, height): Size) -> Result<()> {
     let col = u32::from(
         pixel
             .x
@@ -160,15 +72,10 @@ fn relative(pixel: Pixel, (left, top): Position, (width, height): Size) -> Resul
         col < width && row < height,
         "Checkpoint pixel out of bounds"
     );
-    Ok((col, row))
+    Ok(())
 }
 
-fn overlay(
-    board: &Board,
-    pixel: Pixel,
-    sample: &mut Sample,
-    candidate: &mut Candidate,
-) -> Result<()> {
+fn tally_target(board: &Board, pixel: Pixel, candidate: &mut Candidate) -> Result<()> {
     let index = board
         .index(pixel.x, pixel.y)
         .context("Missing checkpoint pixel")?;
@@ -176,7 +83,6 @@ fn overlay(
     if current == pixel.rgb {
         candidate.matched = candidate.matched.saturating_add(1);
     } else {
-        sample.replace(current, pixel.rgb);
         let heat = board
             .heat
             .as_ref()
@@ -190,21 +96,16 @@ fn overlay(
 
 fn restore_candidate(saved: &Checkpoint, board: &Board) -> Result<Candidate> {
     let origin = placement(saved, board)?;
-    let (left, top) = origin;
-    let mut thumbnail = Thumbnail::new(saved.size.0, saved.size.1)?;
-    thumbnail.fill(board, origin, saved.size)?;
     let mut candidate = Candidate {
-        x: left,
-        y: top,
+        x: origin.0,
+        y: origin.1,
         total: saved.pixels.len(),
-        background: thumbnail.image(),
         ..Candidate::default()
     };
-    for pixel in &saved.pixels {
-        let (col, row) = relative(*pixel, origin, saved.size)?;
-        overlay(board, *pixel, thumbnail.cell(col, row)?, &mut candidate)?;
+    for &pixel in &saved.pixels {
+        validate_target(pixel, origin, saved.size)?;
+        tally_target(board, pixel, &mut candidate)?;
     }
-    candidate.preview = thumbnail.image();
     Ok(candidate)
 }
 
@@ -466,7 +367,7 @@ impl Runtime {
         if let Some(wait) = delay {
             self.limit(wait);
         }
-        self.status(format!("Preview failed: {error:#}"));
+        self.status(format!("Placement failed: {error:#}"));
         Ok(())
     }
 
@@ -495,20 +396,23 @@ impl Runtime {
         self.view.synced = true;
         self.view.preview = Some(Arc::clone(&next.preview));
         if let Some((saved, _)) = &next.resume {
-            self.status(format!("Resume: review board · author {}", saved.author));
+            self.status(format!(
+                "Resume: review placement · author {}",
+                saved.author
+            ));
         } else if next.config.read_only {
-            self.status("Board is closed · preview only");
+            self.status("Board is closed · review only");
         } else {
-            self.status("Preview · select a placement");
+            self.status("Select a placement");
         }
     }
 
     fn authorize(&self, choice: &Selection) -> Result<()> {
         ensure!(
             self.view.coordinator && self.view.phase == Phase::Ready && !self.conflict,
-            "Prepare a preview first"
+            "Prepare a placement first"
         );
-        let ready = self.prepared.as_ref().context("Missing preview")?;
+        let ready = self.prepared.as_ref().context("Missing placement")?;
         let dry = ready.preview.request.dry_run;
         ensure!(!ready.config.read_only, "Canvas is closed");
         if !dry {
@@ -584,9 +488,12 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{Board, Checkpoint, Client, Mark, Pixel, Request, Runtime, restore_preview};
+    use super::{
+        Board, Checkpoint, Client, Mark, Pixel, Prepared, Request, Runtime, restore_preview,
+    };
     use anyhow::{Context as _, Result, ensure};
-    use model::{Action, Phase};
+    use image::{Rgba, RgbaImage};
+    use model::{Action, Order, Phase};
     use std::path::Path;
     use storage::Store;
 
@@ -638,8 +545,12 @@ mod tests {
         app.view.yes = true;
         app.action(Action::Resume).await?;
         let joined = app.pending.join_next().await;
-        app.preparation_done(joined.context("missing preview")??)?;
+        app.preparation_done(joined.context("missing placement")??)?;
         ensure!(app.view.phase == Phase::Ready, "manual resume auto-started");
+        ensure!(
+            app.view.status.starts_with("Resume:") && app.view.status.contains("Original"),
+            "manual review must identify the saved author and resume mode"
+        );
         ensure!(app.start(0, false, false).is_err(), "resume reused --yes");
         app.start(0, true, false)?;
         let stale = app.action(Action::CancelPreview).await;
@@ -671,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_target_in_partial_thumbnail_cell_is_rejected() {
+    fn rejects_target_inside_board_but_outside_saved_placement() {
         let mut saved = frozen_job();
         saved.size.0 = 255;
         let board = Board {
@@ -682,26 +593,104 @@ mod tests {
         };
         assert!(
             restore_preview(&saved, &board).is_err(),
-            "the last pixel fits the board and the thumbnail but not the saved placement"
+            "the last pixel fits the board but not the saved placement"
         );
     }
 
     #[test]
-    fn frozen_preview_uses_bounded_thumbnails_and_full_resolution_counts() {
+    fn rejects_truncated_board_even_under_transparent_margin() {
+        let mut saved = frozen_job();
+        saved.pixels.truncate(1);
         let board = Board {
             width: 258,
             height: 1,
-            rgb: vec![[0; 3]; 258],
+            rgb: vec![[0; 3]; 257],
             heat: None,
         };
-        let restored = restore_preview(&frozen_job(), &board).expect("valid frozen placement");
-        let choice = &restored.candidates[0];
-        assert_eq!(choice.matched, 1, "count matches at original coordinates");
-        assert_eq!(choice.total, 2, "transparent margin is not a target");
-        assert_eq!(choice.preview.width, 128, "thumbnail width must be capped");
-        let before = choice.background.rgb.last();
-        let after = choice.preview.rgb.last();
-        assert_eq!(before, Some(&[0; 3]), "background stays unchanged");
-        assert_eq!(after, Some(&[100; 3]), "average the rightmost pair");
+        assert!(
+            restore_preview(&saved, &board).is_err(),
+            "the full saved placement must fit the snapshot"
+        );
+    }
+
+    fn blend_request(dir: &Path) -> Result<Request> {
+        let path = dir.join("blend.png");
+        let mut image = RgbaImage::new(3, 1);
+        image.put_pixel(0, 0, Rgba([200, 0, 0, 128]));
+        image.put_pixel(2, 0, Rgba([0, 0, 0, 255]));
+        image.save(&path)?;
+        Ok(Request {
+            path,
+            position: Some((0, 0)),
+            order: Order::Scanline,
+            dry_run: true,
+            ..Request::default()
+        })
+    }
+
+    fn check_estimate(preview: &super::Preview, expected: (usize, usize, f64)) -> Result<()> {
+        let choice = preview.candidates.first().context("missing placement")?;
+        let estimate = (choice.matched, choice.total, choice.cost);
+        ensure!(
+            estimate == expected,
+            "expected {expected:?}, got {estimate:?}"
+        );
+        Ok(())
+    }
+
+    fn blended_job(ends_at: String) -> Result<Checkpoint> {
+        let dir = tempfile::tempdir()?;
+        let request = blend_request(dir.path())?;
+        let board = Board {
+            width: 3,
+            height: 1,
+            rgb: vec![[0, 0, 255], [0; 3], [0; 3]],
+            heat: Some(vec![3, 0, 0]),
+        };
+        let (initial, mut lists) = paint_image::plan(&request, &board)?;
+        dir.close()?;
+        check_estimate(&initial, (1, 2, 8.0))?;
+        Ok(Checkpoint {
+            request,
+            board_size: (3, 1),
+            size: (initial.width, initial.height),
+            ends_at,
+            pixels: lists.pop().context("missing targets")?,
+            ..Checkpoint::default()
+        })
+    }
+
+    fn check_blend(pixels: &[Pixel]) {
+        let expected = [
+            Pixel {
+                x: 2,
+                y: 0,
+                rgb: [0; 3],
+            },
+            Pixel {
+                x: 0,
+                y: 0,
+                rgb: [100, 0, 127],
+            },
+        ];
+        assert_eq!(pixels, expected, "retain original order and blend");
+    }
+
+    #[tokio::test]
+    async fn resume_reprices_frozen_blend_without_reordering_targets() -> Result<()> {
+        let client = Client::dry();
+        let (config, _) = client.snapshot().await?;
+        let saved = blended_job(config.ends_at.clone())?;
+        let board = Board {
+            width: 3,
+            height: 1,
+            rgb: vec![[255; 3]; 3],
+            heat: Some(vec![0, 0, 2]),
+        };
+        let ready = Prepared::restored(client, config, board, (saved, vec![Mark::Open; 2]))?;
+        check_estimate(&ready.preview, (0, 2, 5.0))?;
+        let (job, _) = ready.into_job(0, "", String::new())?;
+        check_blend(&job.saved().pixels);
+        Ok(())
     }
 }

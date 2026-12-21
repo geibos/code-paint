@@ -205,13 +205,14 @@ fn remember(leaders: &mut BTreeMap<String, Leader>, name: &str, leader: Leader) 
     }
     // A crash leaves the previous DNS-SD instance cached until its TTL expires.
     // A newer announcement for this persistent node replaces that instance.
+    let unchanged = !leaders.contains_key(name) && leaders.values().any(|peer| peer == &leader);
     leaders.retain(|_, peer| peer.identity != leader.identity);
     ensure!(
         leaders.len() < MAX_PEERS || leaders.contains_key(name),
         "too many coordinators"
     );
     let _ = leaders.insert(name.into(), leader);
-    Ok(true)
+    Ok(!unchanged)
 }
 
 impl Browser {

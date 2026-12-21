@@ -15,10 +15,10 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use model::Node;
-use std::{net::SocketAddr, sync::Arc};
+use std::{error::Error, fmt, net::SocketAddr, sync::Arc};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::mpsc::{self, error::TrySendError},
     task::JoinSet,
     time::{Instant, timeout},
 };
@@ -30,10 +30,66 @@ use tonic::{
 
 const MAX_FRAME: usize = 16 * 1024;
 
+// Operator diagnostics must never render untrusted gRPC status text or frame data.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Disconnect {
+    Closed,
+    Transport,
+    Timeout,
+    Congested,
+    Protocol,
+}
+
+impl fmt::Display for Disconnect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Closed => "gRPC stream closed",
+            Self::Transport => "gRPC transport error",
+            Self::Timeout => "heartbeat timed out",
+            Self::Congested => "gRPC output queue stalled",
+            Self::Protocol => "invalid protocol frame or session",
+        })
+    }
+}
+
+impl Error for Disconnect {}
+
+impl From<anyhow::Error> for Disconnect {
+    fn from(error: anyhow::Error) -> Self {
+        if error.is::<Status>() {
+            return Self::Transport;
+        }
+        error.downcast().unwrap_or(Self::Protocol)
+    }
+}
+
+pub(crate) fn enqueue<Message>(
+    output: &mpsc::Sender<Message>,
+    encode: impl FnOnce() -> Message,
+) -> Result<bool> {
+    match output.try_reserve() {
+        Ok(slot) => {
+            slot.send(encode());
+            Ok(true)
+        }
+        Err(TrySendError::Full(())) => Ok(false),
+        Err(TrySendError::Closed(())) => anyhow::bail!(Disconnect::Closed),
+    }
+}
+
+#[derive(Default)]
+enum Probe {
+    #[default]
+    Idle,
+    Queued(Instant),
+    Blocked(Instant),
+}
+
 #[derive(Default)]
 pub(crate) struct Heartbeat {
     nonce: u64,
-    pending: Option<Instant>,
+    probe: Probe,
+    reply: Option<u64>,
     rtt_ms: f64,
 }
 
@@ -42,22 +98,67 @@ impl Heartbeat {
         self.rtt_ms
     }
 
-    pub(crate) fn tick(&mut self) -> Result<Option<Payload>> {
-        if let Some(sent) = self.pending {
-            ensure!(sent.elapsed() < DEAD, "heartbeat timed out");
-            return Ok(None);
+    pub(crate) fn respond<Message>(
+        &mut self,
+        output: &mpsc::Sender<Message>,
+        token: u64,
+        encode: impl FnOnce(Payload) -> Message,
+    ) -> Result<()> {
+        let sent = enqueue(output, || encode(Payload::Pong(token)))?;
+        self.reply = (!sent).then_some(token);
+        Ok(())
+    }
+
+    fn due(&self) -> Result<bool> {
+        match self.probe {
+            Probe::Idle => (),
+            Probe::Blocked(since) => ensure!(since.elapsed() < DEAD, Disconnect::Congested),
+            Probe::Queued(sent) => {
+                ensure!(sent.elapsed() < DEAD, Disconnect::Timeout);
+                return Ok(false);
+            }
         }
-        self.nonce = self.nonce.wrapping_add(1);
-        self.pending = Some(Instant::now());
-        Ok(Some(Payload::Ping(self.nonce)))
+        Ok(true)
+    }
+
+    pub(crate) fn tick<Message>(
+        &mut self,
+        output: &mpsc::Sender<Message>,
+        local: &Node,
+        encode: impl Fn(Payload) -> Message,
+    ) -> Result<()> {
+        ensure!(!output.is_closed(), Disconnect::Closed);
+        if let Some(token) = self.reply {
+            self.respond(output, token, &encode)?;
+        }
+        if !self.due()? {
+            return Ok(());
+        }
+        let nonce = self.nonce.wrapping_add(1);
+        if !enqueue(output, || encode(Payload::Ping(nonce)))? {
+            if matches!(self.probe, Probe::Idle) {
+                self.probe = Probe::Blocked(Instant::now());
+            }
+            return Ok(());
+        }
+        self.nonce = nonce;
+        self.probe = Probe::Queued(Instant::now());
+        // Leave room for a pong and a mandatory result or cancellation.
+        if output.capacity() > 2 {
+            let _ = enqueue(output, || encode(Payload::Stats(wire::peer(local))))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn pong(&mut self, token: u64) -> Result<()> {
         ensure!(token == self.nonce, "stale heartbeat");
-        let Some(sent) = self.pending.take() else {
+        let Probe::Queued(sent) = self.probe else {
             anyhow::bail!("unexpected heartbeat");
         };
-        self.rtt_ms = sent.elapsed().as_secs_f64() * 1000.0;
+        let elapsed = sent.elapsed();
+        ensure!(elapsed < DEAD, Disconnect::Timeout);
+        self.rtt_ms = elapsed.as_secs_f64() * 1000.0;
+        self.probe = Probe::Idle;
         Ok(())
     }
 }
@@ -162,7 +263,8 @@ async fn connection(socket: TcpStream, service: ClusterServer<Admission>) {
     let _ = http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .keep_alive_interval(CONNECT)
-        .keep_alive_timeout(DEAD)
+        // Give the application heartbeat time to report its own timeout first.
+        .keep_alive_timeout(DEAD.saturating_add(CONNECT))
         .max_concurrent_streams(1)
         .max_header_list_size(8192)
         .serve_connection(TokioIo::new(socket), adapter)

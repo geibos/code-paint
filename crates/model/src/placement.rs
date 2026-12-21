@@ -2,8 +2,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Board;
-
 type Position = (u16, u16);
 
 /// Traversal order for the frozen targets of a job.
@@ -38,7 +36,7 @@ pub struct Request {
 }
 
 /// One proposed placement with estimates based on the sampled canvas.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Candidate {
     /// Leftmost canvas column at full resolution.
     #[expect(
@@ -58,10 +56,6 @@ pub struct Candidate {
     pub total: usize,
     /// Estimated work for changed targets in units of one base-price pixel.
     pub cost: f64,
-    /// Thumbnail of the current canvas under the placement.
-    pub background: Board,
-    /// Thumbnail of the image composited over that background.
-    pub preview: Board,
 }
 
 /// Prepared image dimensions and placement choices for operator review.

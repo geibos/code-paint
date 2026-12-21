@@ -6,6 +6,22 @@ use std::{
 };
 use storage::{Checkpoint, Mark, Store};
 
+#[test]
+fn idle_runtime_does_not_poll_the_fast_timer() {
+    let store = Store::open(Path::new(":memory:")).expect("database");
+    let mut app = Runtime::isolated(store).expect("runtime");
+    assert!(!app.needs_tick(), "no high-rate polling without work");
+    app.view.phase = Phase::Running;
+    assert!(
+        app.needs_tick(),
+        "active job needs lease and feed maintenance"
+    );
+    app.view.phase = Phase::Paused;
+    assert!(!app.needs_tick(), "manual pause can sleep");
+    app.pause_until = Some(Instant::now());
+    assert!(app.needs_tick(), "backoff expiry must wake the job");
+}
+
 fn broken_range() -> Work {
     Work {
         generation: 1,

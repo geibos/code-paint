@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::{assign, harness, leader, online, returns};
 use anyhow::ensure;
 use mdns_sd::{InterfaceId, ScopedIpV4};
 
@@ -79,6 +80,63 @@ fn restart_replaces_stale_dns_instance_without_conflict() -> Result<()> {
         "stale incarnation caused a split"
     );
     Ok(())
+}
+
+#[test]
+fn renamed_instance_replaces_dns_key_without_republishing_same_endpoint() -> Result<()> {
+    let mut leaders = BTreeMap::new();
+    let endpoint = Leader {
+        identity: "machine".into(),
+        addr: SocketAddr::from((HOME.address, 3001)),
+        version: VERSION,
+    };
+    let _ = remember(&mut leaders, "old", endpoint.clone())?;
+    ensure!(
+        !remember(&mut leaders, "new", endpoint.clone())?,
+        "redundant topology update"
+    );
+    let _ = leaders.remove("old");
+    ensure!(
+        leaders.get("new") == Some(&endpoint),
+        "late goodbye removed new instance"
+    );
+    Ok(())
+}
+
+async fn changed(browser: &mut Browser, updates: &crate::Announcements) -> Result<()> {
+    loop {
+        let event = browser.changes.recv_async().await?;
+        if browser.observe(event)? {
+            updates.send(browser.snapshot()).await?;
+            drop(updates.reserve_many(updates.max_capacity()).await?);
+            return Ok(());
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires IPv4 multicast loopback"]
+async fn mdns_goodbye_does_not_revoke_live_grpc_lease() -> Result<()> {
+    let lan = select(Some(Ipv4Addr::LOCALHOST))?;
+    let service = format!("_cp-{:08x}._tcp.local.", Uuid::new_v4().as_fields().0);
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let (mut worker, updates) = harness("worker", None);
+    let mut browser = Browser::open(lan, "worker", None, &service).await?;
+    let mut advert = Browser::create(lan, "coordinator", Some(address.addr.port()), &service)?;
+    advert.register()?;
+    let limit = Duration::from_secs(5);
+    time::timeout(limit, changed(&mut browser, &updates)).await??;
+    online(&mut coordinator, "worker").await?;
+    online(&mut worker, "coordinator").await?;
+    assign(&coordinator, &mut worker, 3).await?;
+    let name = advert
+        .registered
+        .take()
+        .context("missing DNS-SD instance")?;
+    let _ = advert.daemon.0.unregister(&name)?;
+    time::timeout(limit, changed(&mut browser, &updates)).await??;
+    ensure!(browser.leaders.is_empty(), "missing mDNS goodbye");
+    returns(&mut coordinator, worker).await
 }
 
 #[test]

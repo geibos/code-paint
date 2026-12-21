@@ -8,7 +8,7 @@ use engine::{Job, Solution};
 use feed::{Action, Feed};
 use gate::{BlockFlag, Gate};
 use model::{Board, Challenge, Phase};
-use std::{collections::VecDeque, time::Instant};
+use std::{collections::VecDeque, future::pending, time::Instant};
 use storage::Mark;
 use tokio::{task::JoinSet, time::timeout};
 
@@ -57,6 +57,13 @@ enum Receipt {
     },
 }
 
+pub(crate) struct Ready(Completion);
+
+enum Completion {
+    Write(Receipt),
+    Work(Report),
+}
+
 impl Pipeline {
     pub(crate) fn new(client: Client) -> Self {
         Self {
@@ -69,6 +76,19 @@ impl Pipeline {
             verified: VecDeque::new(),
             pricing: 0,
             verifying: 0,
+        }
+    }
+
+    // JoinSet::join_next is cancel safe: pause and conflict handling can preempt this wait.
+    pub(crate) async fn next(source: Option<&mut Self>) -> Result<Ready> {
+        let Some(pipeline) = source else {
+            return pending().await;
+        };
+        tokio::select! {
+            biased;
+            Some(write)=pipeline.writes.join_next()=>Ok(Ready(Completion::Write(write?))),
+            Some(report)=pipeline.requests.join_next()=>Ok(Ready(Completion::Work(report?))),
+            else=>pending().await,
         }
     }
 
@@ -163,6 +183,14 @@ impl Pipeline {
     reason = "Runtime's coordinator pipeline is separate from UI and LAN lifecycle methods"
 )]
 impl Runtime {
+    pub(crate) fn progress(&mut self, ready: Ready) -> Result<()> {
+        match ready.0 {
+            Completion::Write(receipt) => self.record_receipt(receipt)?,
+            Completion::Work(report) => self.handle_report(report)?,
+        }
+        self.tick()
+    }
+
     pub(crate) fn tick(&mut self) -> Result<()> {
         self.expire();
         if !self.view.coordinator {
@@ -237,7 +265,9 @@ impl Runtime {
             .context("Missing Canvas connection")?;
         let batch = pipe.batch(job);
         // No POST is spawned until the entire batch's pending intents are durable.
-        self.store.record(&job.changes())?;
+        if !batch.is_empty() {
+            self.store.record(&job.changes())?;
+        }
         for solution in batch {
             let blocked = self.link.as_ref().map(Link::block_flag);
             pipe.submit(solution, job.saved().author.clone(), blocked);
@@ -254,17 +284,21 @@ impl Runtime {
             .as_mut()
             .and_then(|pipe| pipe.requests.try_join_next())
         {
-            match response? {
-                Report::Quote(index, duration, quote) => self.quote(index, duration, quote)?,
-                Report::Verified(solution, true) => self.verified(solution)?,
-                Report::Verified(solution, false) => self.reject_proof(solution)?,
-                Report::Refresh(snapshot) => self.reload(snapshot)?,
-            }
+            self.handle_report(response?)?;
             if self.view.phase != Phase::Running {
                 break;
             }
         }
         Ok(())
+    }
+
+    fn handle_report(&mut self, report: Report) -> Result<()> {
+        match report {
+            Report::Quote(index, duration, quote) => self.quote(index, duration, quote),
+            Report::Verified(solution, true) => self.verified(solution),
+            Report::Verified(solution, false) => self.reject_proof(solution),
+            Report::Refresh(snapshot) => self.reload(snapshot),
+        }
     }
 
     fn quote(&mut self, index: usize, duration: Duration, quote: Result<Challenge>) -> Result<()> {

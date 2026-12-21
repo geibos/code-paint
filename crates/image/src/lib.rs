@@ -5,15 +5,14 @@ mod ordering;
 mod placement;
 
 use anyhow::{Context as _, Result};
-use image::{Rgb, RgbImage, imageops};
 use model::{Board, Candidate, Order, Pixel, Preview, Request};
 
-use placement::{Placement, placements};
+use placement::placements;
 
 type Origin = (u16, u16);
 type Size = (u32, u32);
 type Targets = Vec<Pixel>;
-type Thumbnails = (Board, Board);
+type Proposal = (Preview, Artwork);
 type Plan = (Preview, Vec<Targets>);
 
 struct Artwork {
@@ -84,13 +83,14 @@ fn heat(board: &Board, index: usize) -> u8 {
         .unwrap_or_default()
 }
 
-/// Preview local placements without allocating full target lists.
+/// Estimate local placements without allocating full target lists.
 /// Auto ranks a bounded sample; without heat, only matches guide selection.
 ///
 /// # Errors
 /// Returns an error for invalid input, unreasonable sizes or an out-of-bounds placement.
 pub fn prepare(req: &Request, board: &Board) -> Result<Preview> {
-    render(req, board, None)
+    let (preview, _) = propose(req, board)?;
+    Ok(preview)
 }
 
 /// Freeze the full ordered target list for an explicit origin, overriding `req.position`.
@@ -102,126 +102,54 @@ pub fn targets(req: &Request, board: &Board, left: u16, top: u16) -> Result<Vec<
     let origin = (left, top);
     let mut image = decode::load(req, board, Some(origin))?;
     ordering::arrange(&mut image);
-    let mut pixels = Vec::with_capacity(image.dots.len());
-    for dot in &image.dots {
-        pixels.push(dot.over(board, origin)?.pixel);
-    }
-    ordering::prefer_cheap(&image, board, &mut pixels, origin);
-    Ok(pixels)
+    image.freeze(board, origin)
 }
 
-/// Decode once, returning up to five previews and their corresponding frozen RGB lists.
-/// Starting a job from a preview should use its paired list, not reopen the source.
+/// Decode once, returning up to five placements and their corresponding frozen RGB lists.
+/// Starting a job should use the selected list, not reopen the source.
 ///
 /// # Errors
 /// Returns the same validation and decoding errors as [`prepare`].
 pub fn plan(req: &Request, board: &Board) -> Result<Plan> {
-    let mut lists = Vec::new();
-    let preview = render(req, board, Some(&mut lists))?;
+    let (preview, mut image) = propose(req, board)?;
+    ordering::arrange(&mut image);
+    let mut lists = Vec::with_capacity(preview.candidates.len());
+    for candidate in &preview.candidates {
+        lists.push(image.freeze(board, (candidate.x, candidate.y))?);
+    }
     Ok((preview, lists))
 }
 
-fn render(req: &Request, board: &Board, mut lists: Option<&mut Vec<Targets>>) -> Result<Preview> {
-    let mut image = decode::load(req, board, req.position)?;
-    let ranked = placements(&image, board, req.position)?;
-    if lists.is_some() {
-        ordering::arrange(&mut image);
-    }
-    let mut candidates = Vec::with_capacity(ranked.len());
-    for place in ranked {
-        candidates.push(image.preview(board, place, lists.as_deref_mut())?);
-    }
-    Ok(Preview {
+fn propose(req: &Request, board: &Board) -> Result<Proposal> {
+    let image = decode::load(req, board, req.position)?;
+    let candidates = placements(&image, board, req.position)?
+        .into_iter()
+        .map(|place| Candidate {
+            x: place.origin.0,
+            y: place.origin.1,
+            total: image.dots.len(),
+            matched: place.matched,
+            cost: place.cost,
+        })
+        .collect();
+    let preview = Preview {
         request: req.clone(),
         width: image.width,
         height: image.height,
         candidates,
         heat_known: board.heat.is_some(),
-    })
+    };
+    Ok((preview, image))
 }
 
 impl Artwork {
-    fn preview(
-        &self,
-        board: &Board,
-        place: Placement,
-        lists: Option<&mut Vec<Targets>>,
-    ) -> Result<Candidate> {
-        let mut pixels = lists.as_ref().map(|_| Vec::with_capacity(self.dots.len()));
-        let (background, preview) = self.paint(board, place.origin, pixels.as_mut())?;
-        if let (Some(output), Some(mut frozen)) = (lists, pixels) {
-            ordering::prefer_cheap(self, board, &mut frozen, place.origin);
-            output.push(frozen);
-        }
-        Ok(Candidate {
-            x: place.origin.0,
-            y: place.origin.1,
-            total: self.dots.len(),
-            matched: place.matched,
-            cost: place.cost,
-            background,
-            preview,
-        })
-    }
-
-    fn crop(&self, board: &Board, (left, top): Origin) -> Result<RgbImage> {
-        let mut crop = RgbImage::new(self.width, self.height);
-        let stride = usize::try_from(board.width)?;
-        let rows = board.rgb.chunks_exact(stride).skip(usize::from(top));
-        for (dest, row) in crop.rows_mut().zip(rows) {
-            for (pixel, color) in dest.zip(row.iter().skip(usize::from(left))) {
-                pixel.0 = *color;
-            }
-        }
-        Ok(crop)
-    }
-
-    fn paint(
-        &self,
-        board: &Board,
-        origin: Origin,
-        mut pixels: Option<&mut Targets>,
-    ) -> Result<Thumbnails> {
-        let mut crop = self.crop(board, origin)?;
-        let background = thumbnail(&crop);
+    fn freeze(&self, board: &Board, origin: Origin) -> Result<Targets> {
+        let mut pixels = Vec::with_capacity(self.dots.len());
         for dot in &self.dots {
-            let pixel = dot.over(board, origin)?.pixel;
-            crop.put_pixel(u32::from(dot.col), u32::from(dot.row), Rgb(pixel.rgb));
-            if let Some(frozen) = &mut pixels {
-                frozen.push(pixel);
-            }
+            pixels.push(dot.over(board, origin)?.pixel);
         }
-        Ok((background, thumbnail(&crop)))
-    }
-}
-
-const SIDE: u32 = 128;
-
-fn thumb_size(axis: u32, extent: u32) -> u32 {
-    axis.saturating_mul(SIDE)
-        .saturating_add(extent >> 1)
-        .div_euclid(extent)
-        .max(1)
-}
-
-fn thumbnail(crop: &RgbImage) -> Board {
-    let extent = crop.width().max(crop.height());
-    let small;
-    let source = if extent > SIDE {
-        small = imageops::thumbnail(
-            crop,
-            thumb_size(crop.width(), extent),
-            thumb_size(crop.height(), extent),
-        );
-        &small
-    } else {
-        crop
-    };
-    Board {
-        width: source.width(),
-        height: source.height(),
-        rgb: source.pixels().map(|pixel| pixel.0).collect(),
-        heat: None,
+        ordering::prefer_cheap(self, board, &mut pixels, origin);
+        Ok(pixels)
     }
 }
 

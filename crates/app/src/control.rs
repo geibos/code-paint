@@ -187,10 +187,10 @@ impl Runtime {
         }
         ensure!(
             matches!(self.view.phase, Phase::Ready | Phase::Preparing),
-            "No open preview"
+            "No open placement"
         );
         self.abort_preview();
-        self.status("Preview cancelled");
+        self.status("Placement cancelled");
         Ok(())
     }
 

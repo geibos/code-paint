@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use crossterm::event::{Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers};
-use model::{Action, Board, Candidate, Phase, Preview, Request, Snapshot};
+use model::{Action, Candidate, Phase, Preview, Request, Snapshot};
 use ratatui::{Terminal, backend::TestBackend, buffer::Cell, style::Color};
 use tokio::sync::{mpsc, watch};
 
@@ -46,19 +46,15 @@ impl Operator {
         let mut terminal = Terminal::new(TestBackend::new(width, height))?;
         let _ = terminal.draw(|frame| render::draw(frame, &self.snapshot, &self.state))?;
         let cells = terminal.backend().buffer().content();
+        let mut text = String::new();
+        for row in cells.chunks(usize::from(width)) {
+            text.extend(row.iter().map(Cell::symbol));
+            text.push('\n');
+        }
         Ok(Screen {
-            text: cells.iter().map(Cell::symbol).collect(),
+            text,
             colors: cells.iter().map(|cell| cell.fg).collect(),
         })
-    }
-}
-
-fn tile(rgb: [u8; 3]) -> Board {
-    Board {
-        width: 1,
-        height: 1,
-        rgb: vec![rgb],
-        heat: None,
     }
 }
 
@@ -69,8 +65,6 @@ fn placement() -> Candidate {
         matched: 2,
         total: 7,
         cost: 8.0,
-        background: tile([0, 0, 255]),
-        preview: tile([255, 0, 0]),
     }
 }
 
@@ -83,6 +77,7 @@ fn preview() -> Preview {
         placement(),
         Candidate {
             x: 50,
+            cost: 11.5,
             ..placement()
         },
     ];
@@ -231,12 +226,26 @@ fn preview_cancel_and_dry_start_are_distinct() {
 }
 
 #[test]
-fn compares_two_real_thumbnails_and_marks_simulation() -> Result<()> {
-    let screen = Operator::new(dry()).screen(100, 30)?;
-    ensure!(screen.text.contains("Dry Run"));
-    ensure!(screen.text.contains("23,42") && screen.text.contains("5 left"));
-    ensure!(screen.colors.contains(&Color::Rgb(255, 0, 0)));
-    ensure!(screen.colors.contains(&Color::Rgb(0, 0, 255)));
+fn placements_show_both_costs_without_a_comparison_mode() -> Result<()> {
+    for (width, height) in [(50, 15), (140, 40)] {
+        let mut user = Operator::new(dry());
+        let screen = user.screen(width, height)?.text;
+        ensure!(screen.contains("Dry Run") && screen.contains("5 left"));
+        ensure!(screen.contains("tree.png") && screen.contains("Artist"));
+        for (position, cost) in [("23,42", "8.0"), ("50,42", "11.5")] {
+            ensure!(
+                screen
+                    .lines()
+                    .any(|row| row.contains(position) && row.contains(cost))
+            );
+        }
+        ensure!(!screen.contains('▀') && !screen.contains("Compare"));
+        ensure!(user.key('b').is_none());
+        ensure!(user.screen(width, height)?.text == screen);
+    }
+    let mut help = Operator::new(running());
+    ensure!(help.key('?').is_none());
+    ensure!(!help.screen(80, 24)?.text.contains("b compare"));
     Ok(())
 }
 
@@ -444,13 +453,86 @@ fn worker_hides_canvas_and_blocks_new_jobs() -> Result<()> {
 }
 
 #[test]
-fn compact_compare_switches_to_background_without_publishing() -> Result<()> {
-    let mut user = Operator::new(dry());
-    ensure!(user.screen(50, 15)?.colors.contains(&Color::Rgb(255, 0, 0)));
-    ensure!(user.key('b').is_none());
-    let comparison = user.screen(50, 15)?;
-    ensure!(comparison.colors.contains(&Color::Rgb(0, 0, 255)));
-    ensure!(!comparison.colors.contains(&Color::Rgb(255, 0, 0)));
+fn compact_live_review_names_the_choice_and_defaults_to_no() -> Result<()> {
+    let mut user = Operator::new(live());
+    ensure!(user.press(Key::Down).is_none());
+    for cancel in [Key::Enter, Key::Esc] {
+        ensure!(user.key('s').is_none());
+        let prompt = user.screen(50, 15)?;
+        ensure!(prompt.text.contains("Artist") && prompt.text.contains("localhost"));
+        ensure!(prompt.text.contains("› 50,42") && prompt.text.contains("11.5"));
+        ensure!(prompt.text.contains("y Start Live") && prompt.text.contains("Esc No"));
+        ensure!(prompt.colors.contains(&Color::Rgb(243, 139, 168)));
+        ensure!(user.press(cancel).is_none());
+        ensure!(user.key('y').is_none());
+    }
+    ensure!(user.key('s').is_none());
+    let start = user.key('y');
+    ensure!(matches!(start, Some(Action::Start { candidate: 1, .. })));
+    Ok(())
+}
+
+#[test]
+fn wide_dashboard_draws_both_minute_graphs_to_the_right_border() -> Result<()> {
+    let mut snapshot = running();
+    snapshot.compute_history = vec![3; 60];
+    snapshot.accepted_history = vec![1; 60];
+    let screen = Operator::new(snapshot).screen(280, 35)?;
+    let lines = screen.text.lines();
+    let plots = lines
+        .clone()
+        .zip(lines.skip(1))
+        .filter(|(_, axis)| axis.contains("-60s"));
+    ensure!(plots.clone().count() == 2);
+    for (bars, axis) in plots {
+        ensure!(axis.contains("-30s") && axis.contains("now"));
+        let (_, plot) = bars
+            .strip_suffix('│')
+            .and_then(|line| line.rsplit_once('│'))
+            .context("missing plot")?;
+        ensure!(plot.chars().count() > 120 && plot.chars().all(|symbol| symbol == '█'));
+    }
+    Ok(())
+}
+
+fn chart(user: &Operator, width: u16) -> Result<String> {
+    let text = user.screen(width, 15)?.text;
+    let bars = text
+        .lines()
+        .rev()
+        .find_map(|row| row.strip_prefix('│')?.strip_suffix('│'));
+    bars.map(str::to_owned).context("missing graph row")
+}
+
+#[test]
+fn minute_axis_keeps_partial_history_on_the_right_and_drops_old_samples() -> Result<()> {
+    let mut user = Operator::new(running());
+    ensure!(user.key('2').is_none());
+    ensure!(user.key('z').is_none());
+    ensure!(user.screen(122, 15)?.text.contains("Waiting for samples"));
+    user.snapshot.compute_history = vec![0; 60];
+    ensure!(chart(&user, 122)?.trim().is_empty());
+    user.snapshot.compute_history = vec![4, 0, 4];
+    ensure!(chart(&user, 122)? == format!("{}██  ██", " ".repeat(114)));
+    user.snapshot.compute_history = vec![u64::MAX];
+    user.snapshot.compute_history.extend([1; 60]);
+    ensure!(chart(&user, 122)? == "█".repeat(120));
+    Ok(())
+}
+
+#[test]
+fn narrow_minute_graph_keeps_peaks_and_small_nonzero_latest_sample() -> Result<()> {
+    let mut user = Operator::new(running());
+    ensure!(user.key('5').is_none());
+    // Forty-eight columns: seconds 3 and 4 share the fourth column.
+    user.snapshot.accepted_history = (0..60)
+        .map(|index| match index {
+            3 => u64::MAX,
+            59 => 1,
+            _ => 0,
+        })
+        .collect();
+    ensure!(chart(&user, 50)? == format!("   █{}▁", " ".repeat(43)));
     Ok(())
 }
 

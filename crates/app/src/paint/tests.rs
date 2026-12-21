@@ -129,6 +129,39 @@ fn enqueue(app: &mut Runtime, index: usize, reply: Reply) -> Result<()> {
 }
 
 #[tokio::test]
+async fn receipt_wakes_a_stalled_publisher_and_stops_on_limit() -> Result<()> {
+    use tokio::time::timeout;
+    let mut app = pending_pair()?;
+    enqueue(&mut app, 0, Reply::Limited(Duration::from_secs(60)))?;
+    let ready = timeout(
+        Duration::from_secs(2),
+        Pipeline::next(app.pipeline.as_mut()),
+    )
+    .await??;
+    app.progress(ready)?;
+    ensure!(
+        app.view.phase == Phase::Paused,
+        "do not wait for another scheduler tick before applying HTTP 429"
+    );
+    ensure!(
+        app.ensure_rate_limit().is_err(),
+        "the wakeup must preserve the backoff"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_wakeup_without_in_flight_work() {
+    let mut pipe = Pipeline::new(Client::dry());
+    let mut pending = pin!(Pipeline::next(Some(&mut pipe)));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(
+        pending.as_mut().poll(&mut context).is_pending(),
+        "an empty pipeline must not busy-loop"
+    );
+}
+
+#[tokio::test]
 async fn requested_resume_never_uses_an_expired_auto_retry() -> Result<()> {
     let mut app = pending_pair()?;
     app.pause(Phase::Paused)?;

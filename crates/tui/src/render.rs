@@ -3,26 +3,28 @@ mod dialogs;
 use core::time::Duration;
 use std::borrow::Cow;
 
+use catppuccin::{Color, PALETTE};
 use model::{Node, Phase, Snapshot};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style, Stylize as _},
+    style::{Style, Stylize as _},
     text::{Line, Span},
     widgets::{Block, BorderType, Gauge, Paragraph, Row, Sparkline, Table},
 };
 
 use crate::input::{Page, State, panels};
 
-const INK: Color = Color::Rgb(13, 22, 34);
-const RULE: Color = Color::Rgb(63, 93, 118);
-const TEXT: Color = Color::Rgb(203, 222, 234);
-const MUTED: Color = Color::Rgb(142, 170, 193);
-const MINT: Color = Color::Rgb(100, 236, 194);
-const SKY: Color = Color::Rgb(126, 205, 255);
-const IRIS: Color = Color::Rgb(197, 166, 255);
-const GOLD: Color = Color::Rgb(255, 203, 116);
-const CORAL: Color = Color::Rgb(255, 139, 131);
+const INK: Color = PALETTE.mocha.colors.base;
+const RULE: Color = PALETTE.mocha.colors.surface2;
+const FIELD: Color = PALETTE.mocha.colors.surface0;
+const TEXT: Color = PALETTE.mocha.colors.text;
+const MUTED: Color = PALETTE.mocha.colors.subtext0;
+const MINT: Color = PALETTE.mocha.colors.teal;
+const SKY: Color = PALETTE.mocha.colors.sky;
+const IRIS: Color = PALETTE.mocha.colors.mauve;
+const GOLD: Color = PALETTE.mocha.colors.yellow;
+const CORAL: Color = PALETTE.mocha.colors.red;
 
 pub(crate) const fn too_small(area: Rect) -> bool {
     area.width < 50 || area.height < 15
@@ -104,15 +106,11 @@ fn line<'text>(frame: &mut Frame, area: Rect, text: impl Into<Line<'text>>, colo
     }
 }
 
-fn panel(frame: &mut Frame, area: Rect, title: &str, colors: (Color, Color)) -> Rect {
-    let (tint, border) = colors;
-    let block = Block::bordered()
+fn panel(title: &str, tint: Color, border: Color) -> Block<'static> {
+    Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(border)
-        .title(format!(" {title} ").fg(tint).bold());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    inner
+        .border_style(Style::new().fg(border.into()))
+        .title(format!(" {title} ").fg(tint).bold())
 }
 
 fn mode(snapshot: &Snapshot, state: &State) -> (&'static str, Color) {
@@ -127,8 +125,6 @@ fn mode(snapshot: &Snapshot, state: &State) -> (&'static str, Color) {
     };
     if snapshot.dry_only || dry {
         ("Dry Run", GOLD)
-    } else if matches!(snapshot.phase, Phase::Idle | Phase::Ready) {
-        ("Preview", SKY)
     } else {
         ("Live", CORAL)
     }
@@ -206,7 +202,7 @@ const fn footer(snapshot: &Snapshot) -> &'static str {
             " ? Help  q Quit  p Pause  x Stop  Tab Focus  z Expand  n Next nickname"
         }
         (true, Phase::Paused) => " ? Help  q Quit  r Resume  x Stop  o New job  f Discard",
-        (true, Phase::Preparing) => " ? Help  q Quit  Esc Cancel preview",
+        (true, Phase::Preparing) => " ? Help  q Quit  Esc Cancel placement",
         (true, Phase::Calibrating) => " ? Help  q Quit  Tab Focus  z Expand",
         (true, Phase::Finished) if snapshot.unresolved > 0 => {
             " ? Help  q Quit  t Retry unresolved  f Finish  o Open"
@@ -264,19 +260,31 @@ const fn heading(snapshot: &Snapshot, number: usize) -> (&'static str, Color) {
     match number {
         1 if !snapshot.coordinator => ("1 Worker", MINT),
         1 => ("1 Job", MINT),
-        2 => ("2 Compute · 60s", SKY),
+        2 => ("2 Compute", SKY),
         3 => ("3 Nodes", IRIS),
         4 => ("4 Network · ms", SKY),
-        5 => ("5 Canvas · 60s", GOLD),
+        5 => ("5 Canvas", GOLD),
         _ => ("6 Event log", MINT),
     }
+}
+
+fn timeline(block: Block<'static>) -> Block<'static> {
+    block
+        .title_bottom(Line::from(" -60s ").fg(MUTED))
+        .title_bottom(Line::from(" -30s ").centered().fg(MUTED))
+        .title_bottom(Line::from(" now ").right_aligned().fg(MUTED))
 }
 
 fn paint(frame: &mut Frame, slot: (Rect, usize), snapshot: &Snapshot, state: &State) {
     let (area, number) = slot;
     let (name, color) = heading(snapshot, number);
     let border = if number == state.focus { color } else { RULE };
-    let inner = panel(frame, area, name, (color, border));
+    let mut block = panel(name, color, border);
+    if matches!(number, 2 | 5) {
+        block = timeline(block);
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     match number {
         1 if !snapshot.coordinator => worker(frame, inner, snapshot),
         1 => job(frame, inner, snapshot),
@@ -310,7 +318,7 @@ fn gauge(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     let progress = format!("Progress {done}  ETA {}", clock(snapshot.eta));
     let widget = Gauge::default()
         .percent(u16::try_from(ratio).unwrap_or_default())
-        .gauge_style(Style::new().fg(MINT).bg(INK))
+        .gauge_style(Style::new().fg(MINT.into()).bg(INK.into()))
         .label(progress);
     frame.render_widget(widget, row(area, 0));
 }
@@ -382,39 +390,38 @@ fn graph(frame: &mut Frame, area: Rect, history: &[u64], color: Color) {
         line(frame, row(area, 3), "Waiting for samples", MUTED);
         return;
     }
-    let mut buffer = [0_u64; 60];
-    let width = usize::from(plot.width).min(60);
-    let Some(bins) = buffer.get_mut(..width) else {
-        return;
-    };
-    peaks(bins, history, plot.height);
-    let maximum = bins.iter().copied().max().unwrap_or_default().max(1);
-    let chart = Sparkline::default()
-        .style(color)
-        .data(bins.iter().copied())
-        .max(maximum);
+    let width = usize::from(plot.width);
+    let samples = history
+        .get(history.len().saturating_sub(SECONDS)..)
+        .unwrap_or_default();
+    let maximum = samples.iter().copied().max().unwrap_or_default();
+    // Keep even a small nonzero sample visible at the chart's 1/8-cell resolution.
+    let tick = maximum.div_ceil(u64::from(plot.height).saturating_mul(8));
+    let bars = (0..width).map(|column| match peak(samples, column, width) {
+        0 => 0,
+        sample => sample.max(tick),
+    });
+    let chart = Sparkline::default().fg(color).data(bars).max(maximum);
     frame.render_widget(chart, plot);
 }
 
-// A narrow plot retains the full interval, newest on the right. Ratatui scales
-// by 8 × height before normalization, so cap untrusted samples before rendering.
-fn peaks(bins: &mut [u64], history: &[u64], height: u16) {
-    let width = bins.len();
-    let Some(samples) = history.get(history.len().saturating_sub(60)..) else {
-        return;
-    };
-    let pad = 60_usize.saturating_sub(samples.len());
-    let limit = u64::MAX.div_euclid(u64::from(height).saturating_mul(8));
-    for (index, bin) in bins.iter_mut().enumerate() {
-        let low = index.saturating_mul(60).div_euclid(width);
-        let high = index.saturating_add(1).saturating_mul(60).div_euclid(width);
-        *bin = samples
-            .get(low.saturating_sub(pad)..high.saturating_sub(pad))
-            .and_then(|slice| slice.iter().max())
-            .copied()
-            .unwrap_or_default()
-            .min(limit);
-    }
+const SECONDS: usize = 60;
+
+// Each column covers one or more whole seconds. Repeat a second on wide plots,
+// take the peak on narrow ones, and leave missing history blank on the left.
+fn peak(samples: &[u64], column: usize, width: usize) -> u64 {
+    let pad = SECONDS.saturating_sub(samples.len());
+    let start = column.saturating_mul(SECONDS).div_euclid(width);
+    let end = column
+        .saturating_add(1)
+        .saturating_mul(SECONDS)
+        .div_euclid(width);
+    let range = start.saturating_sub(pad)..end.max(start.saturating_add(1)).saturating_sub(pad);
+    samples
+        .get(range)
+        .and_then(|slice| slice.iter().max())
+        .copied()
+        .unwrap_or_default()
 }
 
 fn latency(samples: [f64; 3]) -> String {
@@ -487,7 +494,7 @@ fn nodes(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
     let skip = state.node.saturating_add(1).saturating_sub(visible);
     let reports = snapshot.nodes.iter().enumerate().skip(skip).take(visible);
     let rows = reports.map(|(index, node)| node_row(node, index, state));
-    let heading = Row::new(COLUMNS).style(Style::new().fg(IRIS).bold());
+    let heading = Row::new(COLUMNS).style(Style::new().fg(IRIS.into()).bold());
     frame.render_widget(Table::new(rows, WIDTHS).header(heading), area);
     if detailed && let Some(node) = snapshot.nodes.get(state.node) {
         details(frame, area, node);
@@ -504,13 +511,13 @@ const fn node_status(node: &Node) -> &'static str {
     }
 }
 
-const fn node_style(node: &Node, index: usize, state: &State) -> Style {
+fn node_style(node: &Node, index: usize, state: &State) -> Style {
     if state.node == index && state.focus == 3 {
-        Style::new().bg(RULE).bold()
+        Style::new().bg(FIELD.into()).fg(IRIS.into()).bold()
     } else if node.connected {
-        Style::new().fg(TEXT)
+        Style::new().fg(TEXT.into())
     } else {
-        Style::new().fg(MUTED)
+        Style::new().fg(MUTED.into())
     }
 }
 
@@ -566,7 +573,7 @@ fn logs(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
     }
     let lines: Vec<_> = messages
         .iter()
-        .map(|message| Line::from(vec![Span::styled("│ ", RULE), Span::raw(clean(message))]))
+        .map(|message| Line::from(vec!["│ ".fg(RULE), Span::raw(clean(message))]))
         .collect();
     frame.render_widget(Paragraph::new(lines), area);
 }

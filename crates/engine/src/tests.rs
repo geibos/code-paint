@@ -58,6 +58,29 @@ fn ambiguous_write_does_not_repeat() {
 }
 
 #[test]
+fn cost_limit_keeps_the_expensive_tail_unleased_and_uncharged() {
+    let mut canvas = board();
+    canvas.rgb.fill([0; 3]);
+    let mut job = Job::restore(checkpoint(), vec![Mark::Open; 2], &canvas).expect("open targets");
+    let _ = job.fetch(2);
+    job.offer(0, CHALLENGE);
+    let mut heavy = CHALLENGE;
+    heavy.kib = 4_096;
+    job.offer(1, heavy);
+    // Each slice fits by itself, but not both together.
+    let batch = job.assign_within("worker", 64, 256 * 4_096);
+    assert_eq!(batch.len(), 1, "stop at the cumulative cost bound");
+    assert_eq!(job.available(), 1, "tail available to another worker");
+    assert_eq!(job.changes().len(), 1, "no speculative charge for the tail");
+    let tail = job.assign_within("slow", 64, 1);
+    assert_eq!(
+        tail.first().expect("costly slice").pixel.x,
+        1,
+        "tail progress"
+    );
+}
+
+#[test]
 fn old_session_and_duplicate_lose_lease() {
     let mut job =
         Job::restore(checkpoint(), vec![Mark::Open; 2], &board()).expect("valid open checkpoint");

@@ -299,14 +299,17 @@ impl Job {
     }
     /// Give each new lease a fresh identity, including after disconnection.
     pub fn assign(&mut self, node: &str, limit: usize) -> Vec<Work> {
+        self.assign_within(node, limit, u64::MAX)
+    }
+
+    /// Limit a batch by the sum of attempts × KiB across its actual slices.
+    /// A single indivisible slice may exceed the estimate, never the lease deadline.
+    pub fn assign_within(&mut self, node: &str, limit: usize, mut budget: u64) -> Vec<Work> {
         let mut batch = Vec::new();
         while batch.len() < limit.min(64) {
-            let Some(mut portion) = self.ready.pop_front() else {
+            let Some(mut portion) = self.next_portion(&mut budget, batch.len()) else {
                 break;
             };
-            if self.skip_matching(portion.index) || !self.charge_slice(portion.index) {
-                continue;
-            }
             portion.work.id = rand::random();
             let _ = self.leased.insert(
                 portion.work.id,
@@ -318,6 +321,25 @@ impl Job {
             batch.push(portion.work);
         }
         batch
+    }
+
+    fn next_portion(&mut self, budget: &mut u64, assigned: usize) -> Option<Portion> {
+        while let Some(portion) = self.ready.pop_front() {
+            if self.skip_matching(portion.index) {
+                continue;
+            }
+            let cost = u64::from(portion.work.attempts)
+                .saturating_mul(u64::from(portion.work.challenge.kib));
+            if assigned > 0 && cost > *budget {
+                self.ready.push_front(portion);
+                break;
+            }
+            if self.charge_slice(portion.index) {
+                *budget = budget.saturating_sub(cost);
+                return Some(portion);
+            }
+        }
+        None
     }
 
     // Charge on dispatch: a pause or disconnect may prevent any reply.

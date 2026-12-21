@@ -1,7 +1,7 @@
 use crate::{
     Command, Engine, Event, HEARTBEAT, MAX_PEERS, Offer, Signal, Updates,
     protocol::{self, frame::Payload},
-    transport::{Heartbeat, Incoming, Join, ResponseTx},
+    transport::{Disconnect, Heartbeat, Incoming, Join, ResponseTx, enqueue},
     wire::{self, Lease},
 };
 use anyhow::{Result, ensure};
@@ -19,6 +19,9 @@ use tokio_stream::{StreamExt as _, StreamMap, StreamNotifyClose};
 use tonic::{Status, Streaming};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod tests;
+
 const REPORT_TTL: Duration = Duration::from_secs(5);
 type Input = StreamNotifyClose<Streaming<protocol::Frame>>;
 type Message = Option<Result<protocol::Frame, Status>>;
@@ -29,6 +32,7 @@ struct Worker {
     heartbeat: Heartbeat,
     number: u64,
     active: Option<Lease>,
+    cancel_pending: bool,
 }
 
 impl Worker {
@@ -39,20 +43,29 @@ impl Worker {
             heartbeat: Heartbeat::default(),
             number: 0,
             active: None,
+            cancel_pending: false,
         }
     }
 
-    fn send(&self, payload: Payload) -> Result<()> {
-        self.output
-            .try_send(Ok((wire::frame(&self.session, payload), None)))?;
+    fn send(&self, payload: Payload) -> Result<bool> {
+        enqueue(&self.output, || {
+            Ok((wire::frame(&self.session, payload), None))
+        })
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        self.active = None;
+        self.cancel_pending = !self.send(Payload::Cancel(true))?;
         Ok(())
     }
 
     fn tick(&mut self, local: &Node) -> Result<()> {
-        if let Some(ping) = self.heartbeat.tick()? {
-            self.send(ping)?;
+        if self.cancel_pending {
+            self.cancel()?;
         }
-        self.send(Payload::Stats(wire::peer(local)))
+        self.heartbeat.tick(&self.output, local, |payload| {
+            Ok((wire::frame(&self.session, payload), None))
+        })
     }
 
     fn busy(&self) -> bool {
@@ -63,7 +76,7 @@ impl Worker {
 
     fn assign(&mut self, session: &str, work: Vec<Work>, deadline: Instant) -> Result<()> {
         ensure!(
-            self.session.as_ref() == session && !self.busy(),
+            self.session.as_ref() == session && !self.busy() && !self.cancel_pending,
             "worker unavailable"
         );
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -105,7 +118,9 @@ impl Worker {
                 node.rtt_ms = self.heartbeat.rtt_ms();
                 return Ok(Some(Event::Stats(node)));
             }
-            Payload::Ping(token) => self.send(Payload::Pong(token))?,
+            Payload::Ping(token) => self.heartbeat.respond(&self.output, token, |payload| {
+                Ok((wire::frame(&self.session, payload), None))
+            })?,
             Payload::Pong(token) => self.heartbeat.pong(token)?,
             Payload::Assign(_) | Payload::Hello(_) | Payload::Cancel(_) => {
                 anyhow::bail!("unexpected worker message")
@@ -140,7 +155,7 @@ impl Pool {
         }
         let worker = Worker::new(join.output);
         let greeting = Payload::Hello(wire::peer(&engine.local));
-        if worker.send(greeting).is_err() {
+        if !matches!(worker.send(greeting), Ok(true)) {
             return;
         }
         let _ = self
@@ -151,29 +166,26 @@ impl Pool {
         let _ = engine.events.send(Event::Online(join.node)).await;
     }
 
-    async fn remove(&mut self, engine: &Engine, identity: String) {
+    async fn remove(&mut self, engine: &Engine, identity: String, reason: Disconnect) {
         engine.shared.disconnect(&identity);
         let _ = self.streams.remove(&identity);
         let _ = self.workers.remove(&identity);
-        let _ = engine.events.send(Event::Offline(identity)).await;
+        engine.offline(identity, reason).await;
     }
 
     async fn broadcast(&mut self, engine: &Engine, mode: Broadcast) {
         let mut failed = Vec::new();
         for (identity, worker) in &mut self.workers {
             let sent = match mode {
-                Broadcast::Cancel => {
-                    worker.active = None;
-                    worker.send(Payload::Cancel(true))
-                }
+                Broadcast::Cancel => worker.cancel(),
                 Broadcast::Heartbeat => worker.tick(&engine.local),
             };
-            if sent.is_err() {
-                failed.push(identity.clone());
+            if let Err(error) = sent {
+                failed.push((identity.clone(), error.into()));
             }
         }
-        for identity in failed {
-            self.remove(engine, identity).await;
+        for (identity, reason) in failed {
+            self.remove(engine, identity, reason).await;
         }
     }
 
@@ -211,11 +223,12 @@ impl Pool {
         let Some(worker) = self.workers.get_mut(&identity) else {
             return;
         };
-        let Some(Ok(input)) = frame else {
-            self.remove(engine, identity).await;
-            return;
+        let received = match frame {
+            Some(Ok(input)) => worker.receive(&identity, input),
+            Some(Err(status)) => Err(status.into()),
+            None => Err(Disconnect::Closed.into()),
         };
-        match worker.receive(&identity, input) {
+        match received {
             Ok(Some(event @ Event::Stats(_))) => {
                 let _ = engine.events.try_send(event);
             }
@@ -223,7 +236,7 @@ impl Pool {
                 let _ = engine.events.send(event).await;
             }
             Ok(None) => (),
-            Err(_) => self.remove(engine, identity).await,
+            Err(error) => self.remove(engine, identity, error.into()).await,
         }
     }
 

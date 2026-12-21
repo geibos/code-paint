@@ -130,10 +130,6 @@ mod tests {
             1.0_f64.to_bits(),
             "one base price"
         );
-        let before = [[0, 0, 255], [0; 3], [0; 3]];
-        let after = [[100, 0, 127], [0; 3], [0; 3]];
-        assert_eq!(candidate.background.rgb, before, "original crop");
-        assert_eq!(candidate.preview.rgb, after, "composited crop");
     }
 
     fn check_frozen(lists: &[Vec<Pixel>]) {
@@ -261,21 +257,18 @@ mod tests {
         Ok(())
     }
 
-    fn check_sample(candidate: &Candidate, frozen: &[Pixel], width: u32) {
+    fn check_sample(candidate: &Candidate, frozen: &[Pixel]) {
         let counts = (candidate.matched, candidate.total, candidate.cost);
         assert_eq!(counts, (1, 5120, 5126.0), "exact accounting");
         assert_eq!(frozen.len(), 5120, "full resolution");
-        assert!(candidate.preview.width < width, "compact preview");
-        assert_eq!(
-            candidate.preview.width, candidate.background.width,
-            "same crop"
+        assert!(
+            frozen.iter().all(|pixel| pixel.rgb == [255; 3]),
+            "every target is white, including the matching pixel"
         );
-        let white_preview = candidate.preview.rgb.iter().all(|color| *color == [255; 3]);
-        assert!(white_preview, "composite is all white");
     }
 
     #[test]
-    fn sampled_search_reports_exact_totals_and_downsizes_only_thumbnails() -> Result<()> {
+    fn sampled_search_reports_exact_totals_and_freezes_every_target() -> Result<()> {
         let input = white(160, 32)?;
         let mut board = black(213, 63);
         // All 1,728 origins include both points. The first matches despite heat;
@@ -290,7 +283,7 @@ mod tests {
         for (candidate, frozen) in preview.candidates.iter().zip(lists) {
             let fresh = unique.insert((candidate.x, candidate.y));
             ensure!(fresh, "distinct suggestions");
-            check_sample(candidate, &frozen, preview.width);
+            check_sample(candidate, &frozen);
         }
         ensure!(
             (2..=5).contains(&unique.len()),

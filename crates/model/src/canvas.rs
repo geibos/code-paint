@@ -13,7 +13,7 @@ pub struct Pixel {
     pub rgb: [u8; 3],
 }
 
-/// A canvas snapshot or a preview thumbnail, stored in row-major order.
+/// A canvas snapshot stored in row-major order.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Board {
     /// Number of columns.

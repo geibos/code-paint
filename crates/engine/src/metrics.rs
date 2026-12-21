@@ -7,6 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Latency is stored in microseconds, rate samples in one-second buckets.
 pub struct Metrics {
     api: Histogram<u64>,
@@ -14,6 +17,7 @@ pub struct Metrics {
     requests: u32,
     accepted: u32,
     last: Instant,
+    boundary: Instant,
 }
 
 fn quantiles(hist: &Histogram<u64>) -> [f64; 3] {
@@ -39,12 +43,14 @@ impl Metrics {
     /// # Errors
     /// Propagates invalid histogram bounds.
     pub fn new() -> Result<Self> {
+        let started = Instant::now();
         Ok(Self {
             api: Histogram::new_with_max(120_000_000, 2)?,
             lan: Histogram::new_with_max(120_000_000, 2)?,
             requests: 0,
             accepted: 0,
-            last: Instant::now(),
+            last: started,
+            boundary: started,
         })
     }
     /// Record one completed API request, including errors.
@@ -65,16 +71,28 @@ impl Metrics {
     }
     /// Advance at most once per second; show no ETA without observed receipts.
     pub fn refresh(&mut self, view: &mut Snapshot) {
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.last);
-        if elapsed < Duration::from_secs(1) {
+        self.refresh_at(view, Instant::now());
+    }
+
+    fn refresh_at(&mut self, view: &mut Snapshot, now: Instant) {
+        let seconds = now.saturating_duration_since(self.boundary).as_secs();
+        if seconds == 0 {
             return;
         }
+        let elapsed = now.saturating_duration_since(self.last);
+        self.boundary = self
+            .boundary
+            .checked_add(Duration::from_secs(seconds))
+            .unwrap_or(now);
         self.last = now;
         view.requests_ps = f64::from(mem::take(&mut self.requests)) / elapsed.as_secs_f64();
         view.accepted_ps = f64::from(mem::take(&mut self.accepted)) / elapsed.as_secs_f64();
         view.rtt_ms = quantiles(&self.api);
         view.lan_ms = quantiles(&self.lan);
+        for _ in 1..seconds.min(60) {
+            sample(&mut view.compute_history, 0.0);
+            sample(&mut view.accepted_history, 0.0);
+        }
         record_history(view);
         view.eta = estimate_remaining(view);
     }

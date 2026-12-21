@@ -28,14 +28,17 @@ struct Calibration {
 }
 
 impl Calibration {
+    fn reusable(profile: &Profile) -> bool {
+        profile.warning.is_none()
+            && (1..=256).contains(&profile.threads)
+            && profile.fingerprint == compute::fingerprint()
+    }
+
     fn run(self) -> Result<Profile> {
         if self.allow_gpu
             && self.threads.is_none()
             && let Some(profile) = self.cached
-            && profile.warning.is_none()
-            && profile.threads <= 256
-            && (profile.gpu || profile.threads > 0)
-            && profile.fingerprint == compute::fingerprint()
+            && Self::reusable(&profile)
         {
             return Ok(profile);
         }
@@ -211,10 +214,24 @@ impl Drop for Executor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Completion, Executor};
+    use super::{Calibration, Completion, Executor};
     use model::{Challenge, Pixel, Profile, Work};
     use std::time::{Duration, Instant};
     use tokio::time::timeout;
+
+    #[test]
+    fn stale_gpu_only_profile_cannot_disable_cpu_on_restart() {
+        let profile = Profile {
+            threads: 0,
+            gpu: true,
+            fingerprint: compute::fingerprint(),
+            ..Profile::default()
+        };
+        assert!(
+            !Calibration::reusable(&profile),
+            "a GPU-only profile must be recalibrated"
+        );
+    }
 
     fn dispatch(executor: &mut Executor, generation: u64, until: Instant) {
         let profile = Profile {
