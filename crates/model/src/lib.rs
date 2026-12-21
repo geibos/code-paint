@@ -5,6 +5,7 @@ mod compute;
 mod diagnostics;
 mod flow;
 mod http;
+mod images;
 mod placement;
 mod session;
 
@@ -16,5 +17,6 @@ pub use compute::{BatchKey, Challenge, Node, Outcome, Profile, WINDOW, Work};
 pub use diagnostics::{Diagnostics, JournalStats, WaitStats};
 pub use flow::{Queues, Stage, WaitReason};
 pub use http::{HttpStats, RequestStats, StatusCounts};
+pub use images::{ImageControl, ImageState, ImageStatus, PaintMode};
 pub use placement::{Candidate, Order, Preview, Request};
 pub use session::{Action, Phase, Snapshot};

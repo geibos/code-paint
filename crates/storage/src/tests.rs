@@ -3,6 +3,33 @@ use model::{Order, Pixel, Request};
 use std::path::Path;
 use tempfile::tempdir;
 
+mod manifest;
+
+fn legacy_blob(saved: &Checkpoint) -> Vec<u8> {
+    postcard::to_stdvec(&(
+        &saved.endpoint,
+        &saved.ends_at,
+        saved.board_size,
+        saved.size,
+        &saved.request,
+        &saved.author,
+        &saved.pixels,
+    ))
+    .expect("encode pre-manifest checkpoint")
+}
+
+#[test]
+fn unreadable_extension_is_not_resumed_as_once() {
+    let store = Store::open(Path::new(":memory:")).expect("create database");
+    let mut blob = legacy_blob(&checkpoint());
+    blob.push(1);
+    let _ = store
+        .0
+        .execute("INSERT INTO job VALUES(1,?1,2)", [blob])
+        .expect("insert corrupt target");
+    assert!(store.load().is_err(), "never discard an unknown extension");
+}
+
 const SPENT: Mark = Mark::Budget {
     slices: 7,
     conflicts: 2,
@@ -31,6 +58,7 @@ fn checkpoint() -> Checkpoint {
         },
         author: "pilot".into(),
         pixels: vec![FIRST, Pixel { x: 13, ..FIRST }],
+        images: Vec::new(),
     }
 }
 

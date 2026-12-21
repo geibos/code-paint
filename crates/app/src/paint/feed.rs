@@ -35,6 +35,7 @@ enum Trigger {
     Connect,
     Reload,
     Conflict,
+    Audit,
 }
 
 enum Stage {
@@ -92,19 +93,40 @@ impl Touched {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Review {
+    #[default]
+    Idle,
+    Requested,
+    Reading,
+    Complete,
+}
+
 pub(super) struct Feed {
     gate: Gate,
     stream: Receiver<Update>,
     state: State,
     buffered: VecDeque<Pixel>,
     refreshed: bool,
+    review: Review,
     consecutive_reads: u8,
     unobserved: Vec<Pixel>,
+}
+
+const fn audit_detail(step: &Stage) -> &'static str {
+    match step {
+        Stage::Discard => "check: discard",
+        Stage::Drain => "check: drain",
+        Stage::Reading => "check: read",
+        Stage::Applying(_) => "check: apply",
+        Stage::Replay => "check: replay",
+    }
 }
 
 impl Trigger {
     const fn detail(self, stage: &Stage) -> &'static str {
         match (self, stage) {
+            (Self::Audit, step) => audit_detail(step),
             (Self::Connect, Stage::Drain) => "connect: drain",
             (Self::Connect, Stage::Reading) => "connect: read",
             (Self::Connect, Stage::Applying(_)) => "connect: apply",
@@ -133,6 +155,7 @@ impl Feed {
             state: State::Connecting(Instant::now()),
             buffered: VecDeque::new(),
             refreshed: false,
+            review: Review::Idle,
             consecutive_reads: 0,
             unobserved: Vec::new(),
         }
@@ -157,6 +180,26 @@ impl Feed {
     pub(super) fn schedule_timer(&mut self) {
         if let State::Live(started) = &mut self.state {
             *started = started.checked_sub(REFRESH_INTERVAL).expect("timer");
+        }
+    }
+
+    // A repair round needs a read started *after* the request. A timer
+    // already in flight may complete, but must not satisfy this check.
+    pub(super) const fn review(&mut self) {
+        self.review = Review::Requested;
+    }
+
+    pub(super) fn take_review(&mut self) -> bool {
+        if self.review != Review::Complete {
+            return false;
+        }
+        self.review = Review::Idle;
+        true
+    }
+
+    pub(super) fn audit(&mut self) {
+        if matches!(self.state, State::Live(_)) || self.background_active() {
+            self.begin(Trigger::Audit);
         }
     }
 
@@ -357,12 +400,22 @@ impl Feed {
         if !self.buffered.is_empty() || !self.stream.is_empty() {
             return Action::Wait;
         }
+        self.ready_or_refresh(job)
+    }
+
+    fn ready_or_refresh(&mut self, job: &Job) -> Action {
         match self.state {
             State::Connecting(started) if started.elapsed() >= CONNECT_TIMEOUT => {
                 Action::Disconnected
             }
             State::Sync(_, Stage::Replay) => self.finish_refresh(),
-            State::Live(started) if !job.complete() && started.elapsed() >= REFRESH_INTERVAL => {
+            State::Live(_) if self.review == Review::Requested => {
+                self.review = Review::Reading;
+                self.start_timer()
+            }
+            State::Live(started)
+                if (!job.complete() || job.watching()) && started.elapsed() >= REFRESH_INTERVAL =>
+            {
                 self.start_timer()
             }
             State::Live(_) | State::Background(..) => Action::Ready,
@@ -382,6 +435,9 @@ impl Feed {
         // Controls or edits may have arrived while applying the last chunk.
         if !self.stream.is_empty() || self.stream.is_closed() {
             return;
+        }
+        if self.review == Review::Reading {
+            self.review = Review::Complete;
         }
         job.reconcile_exhausted();
         self.consecutive_reads = 0;
@@ -403,6 +459,7 @@ impl Feed {
     fn finish_refresh(&mut self) -> Action {
         self.consecutive_reads = 0;
         self.refreshed = true;
+        self.review = Review::Idle;
         self.state = State::Live(Instant::now());
         Action::Ready
     }

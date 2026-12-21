@@ -11,7 +11,12 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{sync::Arc, time::SystemTime};
+use std::io::ErrorKind::{
+    AddrNotAvailable, BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset,
+    HostUnreachable, NetworkDown, NetworkUnreachable, NotConnected, OutOfMemory, TimedOut,
+    UnexpectedEof,
+};
+use std::{io, sync::Arc, time::SystemTime};
 use tokio::{
     sync::{Notify, mpsc},
     time::timeout,
@@ -56,6 +61,90 @@ pub fn http_status(error: &anyhow::Error) -> Option<u16> {
         HttpFailure::Forbidden(_) => 403,
         HttpFailure::Get(status, _) | HttpFailure::Paint(status) => status.as_u16(),
     })
+}
+
+/// Classify a transient Canvas transport failure without exposing request or error text.
+/// A failed POST may already have committed; this is not permission to replay it.
+#[must_use]
+pub fn transport_failure(error: &anyhow::Error) -> Option<&'static str> {
+    if http_status(error).is_some() {
+        return None;
+    }
+    let mut category = None;
+    for cause in error.chain() {
+        if cause.is::<serde_json::Error>() {
+            return None;
+        }
+        if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+            category = request_failure(request);
+        }
+        if let Some(protocol) = cause.downcast_ref::<hyper::Error>() {
+            category = protocol_failure(protocol).or(category);
+        }
+        if let Some(socket) = cause.downcast_ref::<io::Error>() {
+            return socket_failure(socket);
+        }
+    }
+    category
+}
+
+fn request_failure(request: &reqwest::Error) -> Option<&'static str> {
+    if request.is_timeout() {
+        Some("timeout")
+    } else if request.is_connect() {
+        Some("connect")
+    } else if request.is_body() || request.is_decode() {
+        Some("read")
+    } else {
+        None
+    }
+}
+
+fn protocol_failure(protocol: &hyper::Error) -> Option<&'static str> {
+    if protocol.is_timeout() {
+        Some("timeout")
+    } else if protocol.is_incomplete_message() || protocol.is_closed() {
+        Some("read")
+    } else {
+        None
+    }
+}
+
+fn socket_failure(error: &io::Error) -> Option<&'static str> {
+    #[cfg(unix)]
+    if resource_exhausted(error) {
+        return Some("resource");
+    }
+    socket_kind(error.kind())
+}
+
+fn socket_kind(kind: io::ErrorKind) -> Option<&'static str> {
+    if matches!(kind, AddrNotAvailable | OutOfMemory) {
+        Some("resource")
+    } else if kind == TimedOut {
+        Some("timeout")
+    } else if matches!(
+        kind,
+        ConnectionRefused | HostUnreachable | NetworkUnreachable | NetworkDown
+    ) {
+        Some("connect")
+    } else if matches!(
+        kind,
+        ConnectionReset | ConnectionAborted | NotConnected | BrokenPipe
+    ) {
+        Some("reset")
+    } else {
+        (kind == UnexpectedEof).then_some("read")
+    }
+}
+
+#[cfg(unix)]
+fn resource_exhausted(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    matches!(
+        Errno::from_io_error(error),
+        Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS)
+    )
 }
 
 /// Return whether this Canvas GET failed permanently with a server prohibition.
@@ -349,7 +438,7 @@ fn resolve_layers(pixels: Result<()>, heat: Result<Vec<u8>>) -> Result<OptionalH
 
 /// cancel-safe: yes; only the optional reason is discarded, never the refusal.
 async fn refusal_body(response: Response) -> Vec<u8> {
-    // A slow or malformed diagnostic must not hide a definitive 403 or 409.
+    // A slow or malformed diagnostic must not hide a definitive refusal.
     match timeout(Duration::from_millis(500), body(response)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) | Err(_) => Vec::new(),
@@ -398,7 +487,7 @@ async fn classify(response: Response, stopped: impl Future<Output = ()>) -> Resu
             Reply::Accepted
         }
         StatusCode::BAD_REQUEST => Reply::Invalid(reason(
-            &body(response).await?,
+            &refusal_body(response).await,
             "Canvas rejected the request",
         )),
         StatusCode::FORBIDDEN => {

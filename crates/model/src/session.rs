@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Node, Preview, Request};
+use crate::{ImageControl, ImageStatus, Node, PaintMode, Preview, Request};
 
 /// Current stage of the local session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +47,9 @@ pub struct Snapshot {
     pub name: String,
     /// Canvas nickname for painting.
     pub author: String,
+    /// Confirmed name for the active collection, independent of the next job's name.
+    #[serde(default)]
+    pub locked_author: String,
     /// Canvas destination displayed before approval.
     pub endpoint: String,
     /// Current status message for the operator.
@@ -57,6 +60,27 @@ pub struct Snapshot {
     pub logs: Vec<String>,
     /// Placement choices shared across updates until a new preview is prepared.
     pub preview: Option<Arc<Preview>>,
+    /// Image jobs in the current generation or pending restore.
+    #[serde(default)]
+    pub images: Vec<ImageStatus>,
+    /// Policies of the pictures being authorized.
+    #[serde(default)]
+    pub preview_modes: Vec<PaintMode>,
+    /// A new picture is being proposed alongside an active collection.
+    #[serde(default)]
+    pub adding: bool,
+    /// Identifies one proposal independently of ongoing changes to the canvas.
+    #[serde(default)]
+    pub preview_id: u64,
+    /// Token for commands targeting a specific image list.
+    #[serde(default)]
+    pub generation: u64,
+    /// Recent throughput interruptions with diagnostic evidence.
+    #[serde(default)]
+    pub drops: Vec<String>,
+    /// The local OS has granted the idle sleep assertion.
+    #[serde(default)]
+    pub awake: bool,
     /// Whether an unfinished job can be recovered.
     pub resumable: bool,
     /// Mode and endpoint of the persisted job, independent of the current session.
@@ -133,6 +157,29 @@ pub struct Snapshot {
 pub enum Action {
     /// Prepare a preview without publishing pixels.
     Prepare(Request),
+    /// Prepare a new picture with an explicit completion policy.
+    Plan {
+        /// Source, position, dimensions and traversal.
+        request: Request,
+        /// Action to take on completion or a conflicting edit.
+        mode: PaintMode,
+    },
+    /// Add a confirmed picture to the active endpoint.
+    Append {
+        /// Selected position.
+        candidate: usize,
+        /// Immutable identity of the proposal being authorized.
+        preview_id: u64,
+    },
+    /// Control a single picture without replacing the collection.
+    Image {
+        /// Zero-based position in the published list.
+        index: usize,
+        /// Requested state change.
+        control: ImageControl,
+        /// Identity of the targeted collection.
+        generation: u64,
+    },
     /// Start the selected placement or approve a recovered job.
     Start {
         /// Zero-based index in the current preview.

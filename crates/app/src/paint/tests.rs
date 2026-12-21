@@ -24,6 +24,8 @@ use tokio::{
     time::timeout,
 };
 
+mod recovery;
+
 fn refused_handshake(update: Update) -> Result<Runtime> {
     let mut app = pending_pair()?;
     let (sender, receiver) = mpsc::channel(1);
@@ -535,7 +537,7 @@ async fn failed_journal_drains_late_limits_without_overwriting_pending() -> Resu
     let mut app = pending_pair()?;
     enqueue(&mut app, 0, Reply::Limited(Duration::from_secs(120)))?;
     enqueue(&mut app, 1, Reply::Accepted)?;
-    app.store.record(vec![(2, Mark::Matched)])?;
+    app.store.record(vec![(2, Mark::Matched)], Vec::new())?;
     acknowledge(&mut app).await?;
     ensure!(app.job.is_none(), "kept failed job");
     ensure!(app.drain_writes(), "dropped in-flight HTTP requests");
@@ -582,7 +584,7 @@ async fn start_quote(app: &mut Runtime) -> Result<TcpStream> {
 async fn failed_journal_waits_for_late_get_before_manual_resume() -> Result<()> {
     let mut app = pending_pair()?;
     let socket = start_quote(&mut app).await?;
-    app.store.record(vec![(2, Mark::Matched)])?;
+    app.store.record(vec![(2, Mark::Matched)], Vec::new())?;
     acknowledge(&mut app).await?;
     ensure!(app.action(Action::Resume).await.is_err(), "raced GET");
     let limit = Duration::from_secs(3);

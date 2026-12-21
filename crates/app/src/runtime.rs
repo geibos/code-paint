@@ -1,3 +1,4 @@
+use self::dips::Dips;
 use self::throughput::Throughput;
 use self::waits::Waits;
 use crate::{
@@ -7,7 +8,7 @@ use crate::{
     network::{Flights, MAX_BATCH},
     paint::{Journal, Pipeline},
     power::{self, Inhibitor},
-    prepare::Prepared,
+    prepare::{Edit, Prepared},
 };
 use anyhow::{Context as _, Result, ensure};
 use cluster::{Event, Link};
@@ -21,6 +22,8 @@ use std::{
 use storage::{Mark, Store};
 
 #[cfg(test)]
+mod collection_tests;
+#[cfg(test)]
 #[path = "scenario.rs"]
 mod scenario;
 #[cfg(test)]
@@ -33,6 +36,7 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 
+mod dips;
 mod throughput;
 mod waits;
 
@@ -51,6 +55,7 @@ pub(crate) struct Runtime {
     pub metrics: Metrics,
     pub meter: Throughput,
     pub waits: Waits,
+    pub dips: Dips,
     pub power: Inhibitor,
     pub conflict: bool,
     pub pending: JoinSet<Result<Prepared>>,
@@ -64,6 +69,7 @@ pub(crate) struct Runtime {
     pub recovering: bool,
     pub recovered_generation: Option<u64>,
     pub pending_resume: Option<Phase>,
+    pub edit: Option<Edit>,
     pub next_node: usize,
     pub retries: u32,
     pub invalid: u8,
@@ -121,6 +127,7 @@ impl Runtime {
             metrics: Metrics::new()?,
             meter: Throughput::new(Instant::now()),
             waits: Waits::default(),
+            dips: Dips::default(),
             power: Inhibitor::default(),
             conflict: false,
             pending: JoinSet::new(),
@@ -134,6 +141,7 @@ impl Runtime {
             recovering: false,
             recovered_generation: None,
             pending_resume: None,
+            edit: None,
             next_node: 0,
             retries: 0,
             invalid: 0,
@@ -187,7 +195,7 @@ fn count_progress(view: &mut Snapshot, marks: &[Mark]) {
             Mark::Accepted => view.accepted = view.accepted.saturating_add(1),
             Mark::Matched => view.matched = view.matched.saturating_add(1),
             Mark::Pending | Mark::Unresolved => view.unresolved = view.unresolved.saturating_add(1),
-            Mark::Open | Mark::Budget { .. } => (),
+            Mark::Open | Mark::Budget { .. } | Mark::Rework { .. } | Mark::Revisit => (),
         }
     }
     view.passed = view.matched.saturating_add(view.accepted);
@@ -336,7 +344,9 @@ impl Runtime {
     }
 
     fn publish(&mut self, sender: &watch::Sender<Snapshot>) {
-        if let Some(job) = &self.job {
+        if self.view.phase != Phase::Ready
+            && let Some(job) = &self.job
+        {
             job.report(&mut self.view);
         }
         if let Some(since) = self.active_since {
@@ -351,19 +361,26 @@ impl Runtime {
         self.refresh_queues();
         self.advertise();
         self.refresh_metrics();
+        self.view.awake = self.power.held();
+        self.dips.sample(Instant::now(), &mut self.view);
         let _previous = sender.send_replace(self.view.clone());
     }
 
     pub(crate) fn reset_diagnostics(&mut self) {
         self.store.reset_stats();
         self.waits = Waits::default();
+        self.dips = Dips::default();
+        self.view.drops.clear();
         self.view.diagnostics = model::Diagnostics::default();
         self.view.lan_ms = [0.0; 3];
     }
 
     fn observe_idle(&mut self) {
         let now = Instant::now();
-        if self.view.phase != Phase::Running || !self.view.coordinator {
+        if self.view.phase != Phase::Running
+            || !self.view.coordinator
+            || self.pipeline.as_ref().is_some_and(Pipeline::watching)
+        {
             self.waits.suspend(now);
             return;
         }
@@ -447,7 +464,7 @@ impl Runtime {
     }
 
     fn power_state(&mut self) {
-        let demand = power::hold(self.view.phase);
+        let demand = power::session(&self.view);
         if let Some(problem) = self.power.update(demand) {
             self.log(problem);
         }
@@ -482,6 +499,7 @@ impl Runtime {
 
     fn defer_resume(&self, action: &Action) -> bool {
         matches!(action, Action::Resume)
+            && self.edit.is_none()
             && matches!(self.view.phase, Phase::Paused | Phase::Stopped)
             && self.drain_writes()
     }
@@ -545,6 +563,7 @@ impl Runtime {
         (self.view.coordinator && self.view.phase == Phase::Running)
             || self.pause_until.is_some()
             || self.pending_resume.is_some()
+            || self.edit.is_some()
             || self.drain_writes()
             || !self.deadlines.is_empty()
     }

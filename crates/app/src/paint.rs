@@ -4,14 +4,15 @@ use anyhow::{Context as _, Error, Result, ensure};
 use canvas::{Client, Refresh, Reply, forbidden, http_status, retry_after};
 use cluster::Link;
 use core::{fmt::Write as _, time::Duration};
-use engine::{HttpOutcome, Job, Operation, RequestTiming, Solution};
+use engine::{HttpOutcome, Job, Maintenance, Operation, RequestTiming, Solution};
 use feed::{Action, Feed};
 use gate::{BlockFlag, Denied, Gate};
 use journal::Done;
 pub(crate) use journal::{Journal, Saved};
 use model::{Board, Challenge, HttpStats, Phase, Queues, Snapshot as View, Stage, WaitReason};
 use pressure::HttpWindow;
-use std::{collections::VecDeque, future::pending, time::Instant};
+use recovery::Recovery;
+use std::{collections::VecDeque, future::pending, mem, time::Instant};
 use storage::Mark;
 use supply::{MAX_READY, Supply};
 use tokio::{task::JoinSet, time::timeout};
@@ -20,6 +21,7 @@ mod feed;
 mod gate;
 mod journal;
 mod pressure;
+mod recovery;
 mod supply;
 #[cfg(test)]
 mod tests;
@@ -54,6 +56,11 @@ pub(crate) struct Pipeline {
     logging: Vec<Solution>,
     approved: VecDeque<Solution>,
     supply: Supply,
+    recovery: Recovery,
+    checked: bool,
+    watching: bool,
+    finishing: bool,
+    opened: Instant,
     window: HttpWindow,
     posts: HttpWindow,
     // The feed owns one snapshot slot, moving from configuration to RGB.
@@ -113,6 +120,10 @@ enum Completion {
 }
 
 impl Pipeline {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep each bounded queue and its initial admission state together"
+    )]
     pub(crate) fn new(client: Client) -> Self {
         let ceiling = client.request_ceiling();
         Self {
@@ -127,6 +138,11 @@ impl Pipeline {
             logging: Vec::new(),
             approved: VecDeque::new(),
             supply: Supply::default(),
+            recovery: Recovery::default(),
+            checked: false,
+            watching: false,
+            finishing: false,
+            opened: Instant::now(),
             window: HttpWindow::new(PRICE_WINDOW, ceiling),
             posts: HttpWindow::new(WRITE_WINDOW, ceiling),
             reading: None,
@@ -149,11 +165,19 @@ impl Pipeline {
         }
     }
 
+    pub(crate) const fn finishing(&self) -> bool {
+        self.finishing
+    }
+
+    pub(crate) const fn watching(&self) -> bool {
+        self.watching
+    }
+
     pub(crate) fn can_compute(&self) -> bool {
         self.feed.can_compute()
     }
 
-    fn synchronize(&mut self, job: &mut Job) -> Action {
+    fn trigger_checks(&mut self, job: &Job) {
         if job.only_deferred()
             || self
                 .conflict_since
@@ -161,6 +185,13 @@ impl Pipeline {
         {
             self.feed.request_refresh();
         }
+        if self.recovery.due() {
+            self.feed.audit();
+        }
+    }
+
+    fn synchronize(&mut self, job: &mut Job) -> Action {
+        self.trigger_checks(job);
         let action = self.feed.poll(job);
         if !matches!(action, Action::Ready | Action::Background) {
             return action;
@@ -169,11 +200,18 @@ impl Pipeline {
         if confirmed != Action::Ready {
             return confirmed;
         }
+        self.reconcile(job);
+        action
+    }
+
+    fn reconcile(&mut self, job: &mut Job) {
         if self.feed.take_refreshed() {
+            self.checked = true;
+            self.recovery.reconcile(job);
             job.release_deferred();
             self.conflict_since = None;
         }
-        action
+        self.checked |= self.feed.take_review();
     }
 
     pub(crate) fn verify(&mut self, candidate: Solution) {
@@ -239,19 +277,35 @@ impl Pipeline {
         // ready on expiry or an empty slice, even after another round of GETs.
         self.supply
             .target(view)
-            .min(admitted.saturating_add(job.unpriced()))
+            .min(
+                admitted
+                    .saturating_add(job.unpriced())
+                    .saturating_add(self.recovery.waiting()),
+            )
             .min(MAX_READY.saturating_sub(leased))
     }
 
     fn prefetch(&mut self, job: &mut Job, view: &View, link: Option<&Link>) {
         self.supply.observe(&view.accepted_history);
         let limit = self.window.limit();
-        if self.pricing >= limit || job.unpriced() == 0 {
+        if self.pricing >= limit || (job.unpriced() == 0 && self.recovery.waiting() == 0) {
             return;
         }
         let target = self.ready_limit(job, view, job.leased());
         let slots = limit.min(target.saturating_sub(job.available()));
-        while self.pricing < slots && job.unpriced() != 0 && job.dirty() < PROGRESS_WATERMARK {
+        self.fill_prices(job, slots, link);
+    }
+
+    fn fill_prices(&mut self, job: &mut Job, slots: usize, link: Option<&Link>) {
+        while self.pricing < slots && job.dirty() < PROGRESS_WATERMARK {
+            if self.recovery.waiting() > 0
+                && self.retry_price(job, link.map(Link::block_flag), Instant::now())
+            {
+                continue;
+            }
+            if job.unpriced() == 0 {
+                break;
+            }
             let count = slots
                 .saturating_sub(self.pricing)
                 .min(PROGRESS_WATERMARK.saturating_sub(job.dirty()));
@@ -290,6 +344,8 @@ impl Pipeline {
     fn wait_reason(&self, job: &Job, view: &View, leased: usize) -> WaitReason {
         if !view.synced {
             WaitReason::Sync
+        } else if self.watching {
+            WaitReason::Unknown
         } else if job.dirty() >= PROGRESS_WATERMARK {
             WaitReason::Journal
         } else if leased >= self.computing_limit()
@@ -298,7 +354,7 @@ impl Pipeline {
             self.downstream()
         } else if job.available() > 0 {
             WaitReason::Scheduler
-        } else if self.pricing > 0 || job.unpriced() > 0 {
+        } else if self.pricing > 0 || job.unpriced() > 0 || self.recovery.waiting() > 0 {
             WaitReason::Pricing
         } else if self.post_backlog() && self.publish_used() >= self.outbox_limit() {
             WaitReason::Publish
@@ -463,6 +519,7 @@ impl Runtime {
             }
             Saved::Loaded(checkpoint) => return self.loaded(*checkpoint),
             Saved::Replaced(launch) => return self.replaced(*launch),
+            Saved::Edited(change) => self.edited(*change),
             Saved::Completed => self.pass_finished(),
             Saved::Cleared => self.cleared(),
         }
@@ -473,6 +530,7 @@ impl Runtime {
         // Detach the failed pass before cancellation can stage any more marks.
         // Keep only the pipeline until outstanding HTTP limits have been read.
         let _failed = self.job.take();
+        self.edit = None;
         self.cancel_publications();
         self.cancel_leases();
         self.abort_preview();
@@ -524,6 +582,13 @@ impl Runtime {
         {
             return Ok(());
         }
+        if let Some(edit) = self.edit.take() {
+            return self.commit_edit(edit);
+        }
+        self.resume_due()
+    }
+
+    fn resume_due(&mut self) -> Result<()> {
         if self
             .pause_until
             .is_some_and(|deadline| deadline <= Instant::now())
@@ -595,9 +660,29 @@ impl Runtime {
 
     fn advance(&mut self) -> Result<()> {
         let job = self.job.as_mut().context("Missing job")?;
-        if job.complete() {
-            return self.complete_pass();
+        let pipe = self
+            .pipeline
+            .as_mut()
+            .context("Missing Canvas connection")?;
+        let state = job.maintain(Instant::now(), mem::take(&mut pipe.checked));
+        pipe.watching = matches!(state, Maintenance::Watch);
+        match state {
+            Maintenance::Done if self.view.adding => return Ok(()),
+            Maintenance::Done => return self.complete_pass(),
+            Maintenance::Watch => {
+                if pipe.opened.elapsed() >= Duration::from_secs(30) {
+                    self.retries = 0;
+                }
+                return Ok(());
+            }
+            Maintenance::Check => pipe.feed.review(),
+            Maintenance::Working => {}
         }
+        self.pump()
+    }
+
+    fn pump(&mut self) -> Result<()> {
+        let job = self.job.as_mut().context("Missing job")?;
         let pipe = self
             .pipeline
             .as_mut()
@@ -684,7 +769,7 @@ impl Runtime {
         self.record_http(Operation::Pricing, timing, outcome);
         match quote {
             Ok(price) => self.offer_price(index, price),
-            Err(error) => self.request_failed(Operation::Pricing, &error),
+            Err(error) => self.transient(Operation::Pricing, index, &error),
         }
     }
 
@@ -693,6 +778,7 @@ impl Runtime {
         if self.view.phase == Phase::Running {
             let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
             self.view.kib = price.kib;
+            pipe.recovery.priced(index);
             pipe.supply.quoted(price);
             self.job
                 .as_mut()
@@ -764,8 +850,9 @@ impl Runtime {
                     .map(|proof| (proof.index, Mark::Pending)),
             );
         }
-        if !changes.is_empty() {
-            self.store.record(changes)?;
+        let repairs = job.repair_updates();
+        if !changes.is_empty() || !repairs.is_empty() {
+            self.store.record(changes, repairs)?;
         }
         Ok(())
     }
@@ -782,7 +869,8 @@ impl Runtime {
     }
 
     pub(crate) fn drain_writes(&self) -> bool {
-        self.store.busy()
+        !self.pending.is_empty()
+            || self.store.busy()
             || self
                 .pipeline
                 .as_ref()
@@ -936,11 +1024,11 @@ impl Runtime {
         match response {
             Ok(Reply::Accepted) => self.accepted(solution),
             Ok(Reply::Conflict(_)) => self.reprice(index, solution.work.pixel),
-            Ok(Reply::Invalid(_)) => self.invalid_request(index),
+            Ok(Reply::Invalid(_)) => self.invalid_request(index, solution.work.pixel),
             Ok(Reply::Limited(wait)) => self.backoff("POST HTTP 429 · rate limit", Some(wait)),
             Ok(Reply::Closed(_)) => self.stop_canvas("POST HTTP 403 · forbidden"),
             Ok(Reply::Server(code)) => self.backoff(&format!("POST HTTP {code}"), None),
-            Err(error) => self.request_failed(Operation::Publish, &error),
+            Err(error) => self.transient(Operation::Publish, index, &error),
         }
     }
 
@@ -973,7 +1061,10 @@ impl Runtime {
         Ok(())
     }
 
-    fn invalid_request(&mut self, index: usize) -> Result<()> {
+    fn invalid_request(&mut self, index: usize, pixel: model::Pixel) -> Result<()> {
+        if let Some(pipe) = &mut self.pipeline {
+            let _ = pipe.feed.take_unobserved(pixel);
+        }
         let job = self.job.as_mut().context("Missing job")?;
         job.transition(index, Mark::Unresolved);
         self.invalid = self.invalid.saturating_add(1);
@@ -986,7 +1077,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn stop_canvas(&mut self, message: &str) -> Result<()> {
+    pub(crate) fn stop_canvas(&mut self, message: &str) -> Result<()> {
         if self.conflict {
             self.log(message);
         } else {
@@ -998,10 +1089,15 @@ impl Runtime {
 
     fn request_failed(&mut self, operation: Operation, error: &Error) -> Result<()> {
         let label = operation_label(operation);
-        let message = http_status(error).map_or_else(
-            || format!("{label} failed"),
-            |code| format!("{label} HTTP {code}"),
-        );
+        let message = if let Some(code) = http_status(error) {
+            format!("{label} HTTP {code}")
+        } else if let Some(reason) = canvas::transport_failure(error) {
+            let detail = format!("{label} · {reason}");
+            self.view.http.last_problem.clone_from(&detail);
+            detail
+        } else {
+            format!("{label} failed")
+        };
         if forbidden(error) {
             return self.stop_canvas(&message);
         }
@@ -1052,10 +1148,11 @@ impl Runtime {
             self.pass_finished();
             return Ok(());
         }
-        self.store.start(|store| {
-            store.finish()?;
-            Ok(Saved::Completed)
-        })
+        if let Some(pipe) = &mut self.pipeline {
+            pipe.finishing = true;
+        }
+        self.store
+            .start(|store| store.finish().map(|()| Saved::Completed))
     }
 
     fn pass_finished(&mut self) {

@@ -1,5 +1,6 @@
 use super::{
     Client, Conflict, Reply, Update, forbidden, http_status, retry_after, serve, simulator,
+    transport_failure,
 };
 use anyhow::{Context as _, Result, ensure};
 use axum::{
@@ -492,9 +493,11 @@ async fn simulator_loses_response_after_commit_without_implicit_retry() -> Resul
     let price = client.challenge(PIXEL).await?;
     server.control(json!({"drop_after_accept":true})).await?;
     let write = client.paint(PIXEL, price, VALID, "abc").await;
+    let error = write.err().context("ambiguous response accepted")?;
+    let failure = transport_failure(&error.context("paint"));
     ensure!(
-        write.is_err(),
-        "ambiguous response treated as success or retried"
+        matches!(failure, Some("reset" | "read")),
+        "lost transport failure after commit"
     );
     let (_, board) = client.snapshot().await?;
     ensure!(board.matches(PIXEL), "missing paint after loss of response");
@@ -862,9 +865,101 @@ async fn get_transport_errors_do_not_expose_coordinates() -> Result<()> {
     let error = result.err().context("accepted missing response")?;
     ensure!(http_status(&error).is_none(), "transport error has status");
     ensure!(
+        matches!(transport_failure(&error), Some("reset" | "read")),
+        "unrecognized disconnect"
+    );
+    ensure!(
         !format!("{error:#}").contains("x=10"),
         "transport leaked query"
     );
+    Ok(())
+}
+
+#[test]
+fn transport_categories_ignore_private_context_and_messages() -> Result<()> {
+    use std::io::{Error, ErrorKind};
+    for (kind, expected) in [
+        (ErrorKind::TimedOut, Some("timeout")),
+        (ErrorKind::ConnectionRefused, Some("connect")),
+        (ErrorKind::ConnectionReset, Some("reset")),
+        (ErrorKind::BrokenPipe, Some("reset")),
+        (ErrorKind::UnexpectedEof, Some("read")),
+        (ErrorKind::AddrNotAvailable, Some("resource")),
+        (ErrorKind::InvalidData, None),
+        (ErrorKind::PermissionDenied, None),
+    ] {
+        let cause = Error::new(kind, "connection reset: https://user:private@localhost/");
+        let error = anyhow::Error::new(cause).context("timeout ?token=private");
+        ensure!(transport_failure(&error) == expected, "wrong class: {kind}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn transport_recognizes_socket_resource_exhaustion() -> Result<()> {
+    use rustix::io::Errno;
+    use std::io::Error;
+    for code in [
+        Errno::MFILE,
+        Errno::NFILE,
+        Errno::NOBUFS,
+        Errno::ADDRNOTAVAIL,
+    ] {
+        let error = anyhow::Error::new(Error::from(code)).context("socket");
+        ensure!(
+            transport_failure(&error) == Some("resource"),
+            "missed {code}"
+        );
+    }
+    Ok(())
+}
+
+async fn partial_response(listener: TcpListener, status: u16, length: usize) -> Result<()> {
+    use tokio::io::{
+        AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, copy, sink,
+    };
+    let (socket, _) = listener.accept().await?;
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    let mut size = 0;
+    while reader.read_line(&mut line).await? != 0 && line != "\r\n" {
+        if let Some(value) = line.strip_prefix("content-length:") {
+            size = value.trim().parse()?;
+        }
+        line.clear();
+    }
+    let _copied = copy(&mut (&mut reader).take(size), &mut sink()).await?;
+    let data = format!("HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\n\r\n{{");
+    reader.get_mut().write_all(data.as_bytes()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transport_does_not_turn_a_truncated_refusal_into_an_ambiguous_post() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+    let price = Client::dry().challenge(PIXEL).await?;
+    let (reply, sent) = tokio::join!(
+        client.paint(PIXEL, price, VALID, "abc"),
+        partial_response(listener, 400, 64),
+    );
+    sent?;
+    ensure!(matches!(reply?, Reply::Invalid(_)), "lost 400");
+    Ok(())
+}
+
+#[tokio::test]
+async fn transport_distinguishes_interrupted_body_from_invalid_json() -> Result<()> {
+    for (length, expected) in [(64, Some("read")), (1, None)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+        let respond = partial_response(listener, 200, length);
+        let (result, sent) = tokio::join!(client.challenge(PIXEL), respond);
+        sent?;
+        let error = result.err().context("accepted bad body")?.context("price");
+        ensure!(transport_failure(&error) == expected, "length {length}");
+    }
     Ok(())
 }
 
@@ -877,7 +972,7 @@ async fn unexpected_get_status_survives_context_without_parsing_text() -> Result
     ] {
         let error = get_error(path, status).await?.context("HTTP 429");
         ensure!(
-            http_status(&error) == Some(status.as_u16()),
+            http_status(&error) == Some(status.as_u16()) && transport_failure(&error).is_none(),
             "lost status for {path}"
         );
         ensure!(
@@ -897,6 +992,7 @@ async fn all_get_limits_survive_context_and_optional_heat() -> Result<()> {
     for path in ["/api/config", "/api/board", "/api/heat", "/api/challenge"] {
         let error = get_error(path, StatusCode::TOO_MANY_REQUESTS).await?;
         ensure!(!forbidden(&error), "throttling is not permanent");
+        ensure!(transport_failure(&error).is_none(), "retried 429");
         ensure!(http_status(&error) == Some(429), "lost 429 for {path}");
         ensure!(
             retry_after(&error) == Some(Duration::from_secs(123)),
@@ -915,6 +1011,7 @@ async fn forbidden_gets_are_not_transient_even_for_heat() -> Result<()> {
     for path in ["/api/config", "/api/board", "/api/heat", "/api/challenge"] {
         let error = get_error(path, StatusCode::FORBIDDEN).await?;
         ensure!(forbidden(&error), "lost 403 for {path}");
+        ensure!(transport_failure(&error).is_none(), "retried prohibition");
         ensure!(http_status(&error) == Some(403), "misclassified {path}");
         ensure!(
             retry_after(&error).is_none(),

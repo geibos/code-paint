@@ -93,6 +93,45 @@ fn rollback_if_more_in_flight_only_increases_latency() {
 }
 
 #[test]
+fn inflated_service_caps_a_faster_probe_until_the_gain_is_confirmed() {
+    let mut window = prices();
+    window.observe(window.since, Demand::Starved);
+    complete(&mut window, 160, 100);
+    window.observe(next(window.since), Demand::Starved);
+    for _ in 0..2 {
+        complete(&mut window, 192, 160);
+        window.observe(next(window.since), Demand::Starved);
+        assert_eq!(window.limit(), 32, "+20% throughput, +60% latency");
+    }
+    window.suspend();
+    window.observe(window.since, Demand::Starved);
+    complete(&mut window, 160, 200);
+    window.observe(next(window.since), Demand::Starved);
+    assert_eq!(window.limit(), 16, "sync cannot erase the pre-probe rate");
+}
+
+#[test]
+fn latency_uses_full_http_service_but_a_recovered_probe_can_grow() {
+    let mut window = prices();
+    window.observe(window.since, Demand::Starved);
+    complete(&mut window, 120, 100);
+    window.observe(next(window.since), Demand::Starved);
+    let early = window
+        .since
+        .checked_add(Duration::from_millis(50))
+        .expect("early");
+    for _ in 0..4 {
+        window.completed(early, Duration::from_millis(2_500), HttpOutcome::Success);
+    }
+    complete(&mut window, 200, 120);
+    window.observe(next(window.since), Demand::Starved);
+    assert_eq!(window.limit(), 32, "carryover calls took more than 50 ms");
+    complete(&mut window, 320, 100);
+    window.observe(next(window.since), Demand::Starved);
+    assert_eq!(window.limit(), 64, "faster service restored");
+}
+
+#[test]
 fn distinguish_scheduler_stalls_from_real_http_saturation() {
     let mut window = prices();
     let now = Instant::now();
@@ -120,6 +159,49 @@ fn price_errors_reduce_the_window_even_while_workers_are_hungry() {
     );
     window.observe(next(next(now)), Demand::Starved);
     assert_eq!(window.limit(), 16, "back off on failure");
+}
+
+fn full_window() -> HttpWindow {
+    let mut window = prices();
+    window.observe(window.since, Demand::Starved);
+    for count in [160, 320, 640, 1_280, 2_560, 5_120] {
+        complete(&mut window, count, 100);
+        window.observe(next(window.since), Demand::Starved);
+    }
+    assert_eq!(window.limit(), 1024, "healthy service before failure");
+    window
+}
+
+fn fail_transport(window: &mut HttpWindow, now: Instant) {
+    window.completed(now, Duration::from_secs(3), HttpOutcome::Failed);
+    window.transport_fault(now);
+}
+
+#[test]
+fn simultaneous_transport_errors_apply_one_immediate_cut_even_across_sync() {
+    let mut window = full_window();
+    let start = next(window.since);
+    for millis in 0..56 {
+        let now = start
+            .checked_add(Duration::from_millis(millis))
+            .expect("burst");
+        fail_transport(&mut window, now);
+        assert_eq!(window.limit(), 512, "one reduction for the entire burst");
+        window.suspend();
+    }
+    fail_transport(&mut window, next(next(start)));
+    assert_eq!(window.limit(), 256, "a later outage still reduces capacity");
+}
+
+#[test]
+fn transport_failure_is_not_charged_again_on_a_busy_interval() {
+    let mut window = full_window();
+    let fault = next(window.since);
+    fail_transport(&mut window, fault);
+    window.observe(fault, Demand::Starved);
+    complete(&mut window, 5_120, 100);
+    window.observe(next(fault), Demand::Starved);
+    assert_eq!(window.limit(), 512, "no second cut or instant regrowth");
 }
 
 #[test]

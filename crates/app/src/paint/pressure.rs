@@ -24,6 +24,7 @@ enum Demand {
 #[derive(Default)]
 struct Interval {
     starved: Duration,
+    occupied: Duration,
     service: Duration,
     count: u32,
     failed: bool,
@@ -33,6 +34,7 @@ struct Interval {
 struct Baseline {
     limit: usize,
     rate: f64,
+    latency: Duration,
 }
 
 pub(super) struct HttpWindow {
@@ -46,6 +48,7 @@ pub(super) struct HttpWindow {
     interval: Interval,
     pressure: f64,
     baseline: Option<Baseline>,
+    last_fault_cut: Option<Instant>,
     cooldown: u8,
     quiet: u8,
 }
@@ -65,6 +68,7 @@ impl HttpWindow {
             interval: Interval::default(),
             pressure: 0.0,
             baseline: None,
+            last_fault_cut: None,
             cooldown: 0,
             quiet: 0,
         }
@@ -86,8 +90,11 @@ impl HttpWindow {
         if end <= self.since {
             return;
         }
+        // Only occupancy is clipped at the boundary. Clipping latency too
+        // makes slow calls look fast when they finish just after a probe starts.
         let overlap = duration.min(end.saturating_duration_since(self.since));
-        self.interval.service = self.interval.service.saturating_add(overlap);
+        self.interval.occupied = self.interval.occupied.saturating_add(overlap);
+        self.interval.service = self.interval.service.saturating_add(duration);
         self.interval.count = self.interval.count.saturating_add(1);
     }
 
@@ -95,18 +102,40 @@ impl HttpWindow {
         self.interval.failed = true;
     }
 
+    pub(super) fn transport_fault(&mut self, now: Instant) {
+        // Consume the rejection recorded by completed() before the next
+        // adjustment or sync can charge it a second time.
+        let _ = self.restart(now);
+        self.back_off(now);
+    }
+
     pub(super) fn suspend(&mut self) {
-        if self.interval.failed {
-            self.shrink();
+        let now = Instant::now();
+        if self.restart(now).failed {
+            self.back_off(now);
         }
-        self.since = Instant::now();
-        self.check_after = INTERVAL;
-        self.last = self.since;
-        self.interval = Interval::default();
-        self.baseline = None;
+        // Discard partial demand, not the reference for an unfinished probe.
         self.pressure = 0.0;
         self.demand = Demand::Satisfied;
         self.quiet = 0;
+    }
+
+    fn restart(&mut self, now: Instant) -> Interval {
+        self.since = now;
+        self.check_after = INTERVAL;
+        self.last = now;
+        mem::take(&mut self.interval)
+    }
+
+    fn back_off(&mut self, now: Instant) {
+        // A batch of in-flight requests can fail together, even across a sync.
+        if self
+            .last_fault_cut
+            .is_none_or(|last| now.saturating_duration_since(last) >= INTERVAL)
+        {
+            self.last_fault_cut = Some(now);
+            self.shrink();
+        }
     }
 
     fn observe(&mut self, now: Instant, demand: Demand) {
@@ -127,20 +156,22 @@ impl HttpWindow {
         self.pressure = self.interval.starved.as_secs_f64() / seconds;
         let slots = self.limit.to_f64().unwrap_or_default();
         let count = f64::from(self.interval.count);
-        let service = self.interval.service.as_secs_f64();
+        let occupied = self.interval.occupied.as_secs_f64();
         // Keep the same origin across slow replies. Short reset intervals
         // otherwise discard both partial windows and most of their service.
-        let sparse = count < slots || seconds * count < 3.0 * service;
+        let sparse = count < slots || seconds * count < 3.0 * occupied;
         if self.starved() && sparse && !self.interval.failed && elapsed < Duration::from_secs(20) {
             self.check_after = elapsed.saturating_add(INTERVAL);
             return;
         }
-        self.since = now;
-        self.check_after = INTERVAL;
-        if mem::take(&mut self.interval).failed || (self.starved() && sparse) {
+        let interval = self.restart(now);
+        if interval.failed {
+            self.back_off(now);
+        } else if self.starved() && sparse {
             self.shrink();
         } else {
-            self.evaluate(count / seconds, service / seconds, slots);
+            let sample = interval.sample(self.limit, count / seconds);
+            self.evaluate(sample, occupied / seconds, slots);
         }
     }
 
@@ -148,17 +179,11 @@ impl HttpWindow {
         self.pressure >= 0.25
     }
 
-    fn evaluate(&mut self, rate: f64, busy: f64, slots: f64) {
-        let hungry = self.starved();
+    fn evaluate(&mut self, sample: Baseline, busy: f64, slots: f64) {
         self.cooldown = self.cooldown.saturating_sub(1);
-        if hungry && self.baseline.is_some_and(|old| rate < old.rate * 1.1) {
-            self.shrink();
-            return;
-        }
-        self.baseline = None;
-        if hungry && busy >= slots * 0.65 {
-            self.grow(rate);
-        } else if !hungry && busy < slots * 0.25 {
+        if self.starved() {
+            self.probe(sample, busy, slots);
+        } else if busy < slots * 0.25 {
             self.idle();
         } else {
             self.quiet = 0;
@@ -172,13 +197,22 @@ impl HttpWindow {
         }
     }
 
-    fn grow(&mut self, rate: f64) {
+    fn probe(&mut self, sample: Baseline, busy: f64, slots: f64) {
         self.quiet = 0;
-        if self.limit < self.ceiling && self.cooldown == 0 {
-            self.baseline = Some(Baseline {
-                limit: self.limit,
-                rate,
-            });
+        if let Some(old) = self.baseline {
+            if sample.rate < old.rate * 1.1 {
+                self.shrink();
+                return;
+            }
+            // At +50% mean latency, hold the probe against its original
+            // baseline. A transient burst must not validate the next doubling.
+            if sample.latency.saturating_mul(2) >= old.latency.saturating_mul(3) {
+                return;
+            }
+            self.baseline = None;
+        }
+        if busy >= slots * 0.65 && self.limit < self.ceiling && self.cooldown == 0 {
+            self.baseline = Some(sample);
             self.limit = self.limit.saturating_mul(2).min(self.ceiling);
         }
     }
@@ -190,6 +224,16 @@ impl HttpWindow {
             .map_or_else(|| self.limit.div_ceil(2).max(self.floor), |old| old.limit);
         self.quiet = 0;
         self.cooldown = COOLDOWN;
+    }
+}
+
+impl Interval {
+    fn sample(&self, limit: usize, rate: f64) -> Baseline {
+        Baseline {
+            limit,
+            rate,
+            latency: self.service.checked_div(self.count).unwrap_or_default(),
+        }
     }
 }
 

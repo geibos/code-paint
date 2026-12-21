@@ -12,10 +12,10 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Style, Stylize as _},
     text::{Line, Span},
-    widgets::{Block, BorderType, Gauge, Paragraph, Row, Sparkline, Table},
+    widgets::{Block, BorderType, Gauge, Paragraph, Row, Sparkline, Table, Wrap},
 };
 
-use crate::input::{Page, State, panels};
+use crate::input::{Page, State, painter, panels};
 
 const INK: Color = PALETTE.mocha.colors.base;
 const RULE: Color = PALETTE.mocha.colors.surface2;
@@ -137,13 +137,25 @@ fn mode(snapshot: &Snapshot, state: &State) -> (&'static str, Color) {
     }
 }
 
+fn compact(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
+    let shortcut = if state.edit.is_some() { "Ctrl+C" } else { "q" };
+    let prompt = format!("Resize to 50×15 • {shortcut} quit");
+    line(frame, row(area, 0), prompt, GOLD);
+    if state.edit.is_none() && snapshot.coordinator {
+        if snapshot.phase == Phase::Running {
+            line(frame, row(area, 1), "p Pause all   x Stop all", MINT);
+        }
+        if snapshot.phase == Phase::Paused {
+            line(frame, row(area, 1), "x Stop all", MINT);
+        }
+    }
+}
+
 pub(crate) fn draw(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
     let area = frame.area();
     frame.render_widget(Block::default().bg(INK).fg(TEXT), area);
     if too_small(area) {
-        let shortcut = if state.edit.is_some() { "Ctrl+C" } else { "q" };
-        let prompt = format!("Resize to 50×15 • {shortcut} quit");
-        line(frame, row(area, 0), prompt, GOLD);
+        compact(frame, area, snapshot, state);
         return;
     }
     header(frame, area, snapshot, state);
@@ -176,9 +188,18 @@ fn header(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
         " code-paint ".bg(MINT).fg(INK).bold(),
         format!("  {label}  ").fg(tint).bold(),
         phase(snapshot).fg(color).bold(),
+        awake(snapshot),
         format!("  {role}  {}", clean(&snapshot.name)).fg(MUTED),
     ]);
     frame.render_widget(title, row(area, 0));
+}
+
+fn awake(snapshot: &Snapshot) -> Span<'static> {
+    if snapshot.awake {
+        "  Awake".fg(MINT)
+    } else {
+        "  Awake off".fg(MUTED)
+    }
 }
 
 fn status(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
@@ -196,19 +217,39 @@ fn status(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
     line(
         frame,
         row(area, area.height.saturating_sub(1)),
-        footer(snapshot, area.width),
+        footer(snapshot, area.width, state.page),
         MINT,
     );
 }
 
-const fn footer(snapshot: &Snapshot, width: u16) -> &'static str {
+const fn running_keys(snapshot: &Snapshot, width: u16) -> &'static str {
+    if snapshot.adding {
+        " Esc Cancel add  p Pause all  x Stop all  q Quit"
+    } else if width < 70 {
+        "? Help q Quit p Pause x Stop o Add j Jobs z Expand"
+    } else {
+        " ? Help  q Quit  p Pause  x Stop  o Add  j Jobs  Tab Focus  z Expand"
+    }
+}
+
+const fn applying_keys(phase: Phase) -> &'static str {
+    if matches!(phase, Phase::Paused) {
+        " Adding image  r Resume  x Stop all  q Quit"
+    } else if matches!(phase, Phase::Running) {
+        " Adding image  p Pause all  x Stop all  q Quit"
+    } else {
+        " Adding image  x Stop all  q Quit"
+    }
+}
+
+fn footer(snapshot: &Snapshot, width: u16, page: Page) -> &'static str {
+    if page == Page::Applying {
+        return applying_keys(snapshot.phase);
+    }
     match (snapshot.coordinator, snapshot.phase) {
         (false, _) => " ? Help  q Quit  Tab Focus  z Expand  c Calibrate",
         (true, Phase::Conflict) => " j Join as worker   q Quit",
-        (true, Phase::Running) if width < 70 => " ? Help q Quit p Pause x Stop Tab Focus z Expand",
-        (true, Phase::Running) => {
-            " ? Help  q Quit  p Pause  x Stop  Tab Focus  z Expand  n Next nickname"
-        }
+        (true, Phase::Running) => running_keys(snapshot, width),
         (true, Phase::Paused) => " ? Help  q Quit  r Resume  x Stop  o New job  f Discard",
         (true, Phase::Preparing) => " ? Help  q Quit  Esc Cancel placement",
         (true, Phase::Calibrating) => " ? Help  q Quit  Tab Focus  z Expand",
@@ -359,17 +400,27 @@ fn job(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     let pass = format!("Passed {count}/{total}  Skipped {}", snapshot.matched);
     let elapsed = clock(Some(snapshot.elapsed));
     let receipts = format!("Accepted {}  Elapsed {elapsed}", snapshot.accepted);
-    let title = if snapshot.job.is_empty() {
-        "o Open image   i Path   e Settings".into()
-    } else {
-        format!("{}  {}", clean(&snapshot.author), clean(&snapshot.job))
-    };
     board_status(frame, row(area, 1), snapshot);
     line(frame, row(area, 2), pass, TEXT);
     line(frame, row(area, 3), receipts, TEXT);
-    line(frame, row(area, 4), title, MINT);
+    line(frame, row(area, 4), job_title(snapshot), MINT);
     if area.width == frame.area().width.saturating_sub(2) && area.height >= 10 {
         flow::queues(frame, middle(area, 5, 0), snapshot);
+    }
+}
+
+fn job_title(snapshot: &Snapshot) -> String {
+    let author = clean(painter(snapshot));
+    let description = clean(&snapshot.job);
+    if snapshot.phase == Phase::Running && !snapshot.images.is_empty() {
+        format!(
+            "j Jobs: {}  locked {author}  {description}",
+            snapshot.images.len()
+        )
+    } else if snapshot.job.is_empty() {
+        "o Open image   i Path   e Settings".into()
+    } else {
+        format!("{author}  {description}")
     }
 }
 
@@ -381,8 +432,8 @@ fn board_status(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
         (" stale", GOLD)
     };
     let live = format!(
-        "On board {board}{stale}  Unresolved {}",
-        snapshot.unresolved
+        "On board {}/{} {board}{stale}  Unresolved {}",
+        snapshot.on_board, snapshot.total, snapshot.unresolved
     );
     line(frame, area, live, tint);
 }
@@ -657,7 +708,29 @@ fn details(frame: &mut Frame, area: Rect, node: &Node) {
     line(frame, row(area, last), clean(hint), color);
 }
 
-fn logs(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
+fn drops(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) -> Rect {
+    if !state.expanded || snapshot.drops.is_empty() {
+        return area;
+    }
+    let total = snapshot.drops.len();
+    let first = state.drop_offset.saturating_add(1);
+    let title = format!("Recent drops · {first}/{total} · PgUp/PgDn");
+    line(frame, row(area, 0), title, GOLD);
+    let height = area.height.div_euclid(2);
+    let recent = snapshot.drops.iter().rev().skip(state.drop_offset);
+    let rows: Vec<_> = recent.map(|drop| Line::from(clean(drop))).collect();
+    let list = Paragraph::new(rows).wrap(Wrap { trim: false });
+    let bounds = middle(
+        area,
+        1,
+        area.height.saturating_sub(height.saturating_add(1)),
+    );
+    frame.render_widget(list, bounds);
+    middle(area, height.saturating_add(1), 0)
+}
+
+fn logs(frame: &mut Frame, bounds: Rect, snapshot: &Snapshot, state: &State) {
+    let area = drops(frame, bounds, snapshot, state);
     let end = snapshot.logs.len().saturating_sub(state.log_offset);
     let begin = end.saturating_sub(usize::from(area.height));
     let Some(messages) = snapshot.logs.get(begin..end) else {

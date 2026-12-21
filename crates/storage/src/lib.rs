@@ -1,15 +1,19 @@
-//! Durable local settings, one immutable target and a per-pixel write journal.
+//! Durable local settings, frozen image targets and a shared per-pixel write journal.
 
 use anyhow::{Result, ensure};
-use model::{Pixel, Profile, Request};
+use model::{PaintMode, Pixel, Profile, Request};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
 use uuid::Uuid;
 
+mod codec;
 mod journal;
+mod manifest;
+mod repair;
 #[cfg(test)]
 mod tests;
+mod validation;
 
 /// Saved target, independent of the original path or a later background change.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -28,6 +32,48 @@ pub struct Checkpoint {
     pub author: String,
     /// All targets including those originally matching.
     pub pixels: Vec<Pixel>,
+    /// Ordered image memberships. An empty list represents one legacy Once job.
+    pub images: Vec<Layer>,
+}
+
+/// One independently controlled picture on the shared canvas.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Layer {
+    /// Original request with the selected position.
+    pub request: Request,
+    /// Scaled dimensions, including transparent borders.
+    pub size: (u32, u32),
+    /// How to maintain the picture after drawing.
+    pub mode: PaintMode,
+    /// Whether the operator suspended this image.
+    pub paused: bool,
+    /// Unique indices in [`Checkpoint::pixels`] in this image's traversal order.
+    pub indices: Vec<usize>,
+    /// Mutable pass state, journaled independently from the frozen manifest.
+    #[serde(skip)]
+    pub repair: RepairProgress,
+}
+
+/// A finite image must stay stopped after restoration until explicitly retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepairTerminal {
+    /// No further work is required.
+    Finished,
+    /// The pass ended with unresolved pixels or exhausted its repair budget.
+    Incomplete,
+}
+
+/// Durable scheduling state of one image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairProgress {
+    /// Most matching targets seen in a repair check.
+    pub best: Option<usize>,
+    /// Consecutive checks without improvement.
+    pub stalled: u8,
+    /// Whether and why automatic work ended.
+    pub terminal: Option<RepairTerminal>,
+    /// Whether this image has already held the drawing slot.
+    pub started: bool,
 }
 
 /// Durable progress and retry limits for a single target pixel.
@@ -53,9 +99,21 @@ pub enum Mark {
         /// Revoked leases.
         revoked: u8,
     },
+    /// Open again after an initial pass; keep the next picture's foreground slot.
+    Rework {
+        /// Compute slices already spent.
+        slices: u8,
+        /// Conflicts with other painters.
+        conflicts: u8,
+        /// Revoked leases.
+        revoked: u8,
+    },
+    /// A new live Once image explicitly requested a pass over a shared target.
+    Revisit,
 }
 
 type Change = (usize, Mark);
+type RepairChange = (usize, RepairProgress);
 type SavedJob = (Checkpoint, Vec<Mark>);
 
 /// Last requested values to persist alongside the next progress transaction.
@@ -96,7 +154,7 @@ impl Store {
     /// # Errors
     /// Returns database and filesystem errors rather than discarding previous work.
     pub fn open(path: &Path) -> Result<Self> {
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -106,6 +164,7 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS progress(start INTEGER PRIMARY KEY, marks BLOB NOT NULL);",
         )?;
+        repair::install(&mut connection)?;
         Ok(Self(connection))
     }
 
@@ -167,13 +226,30 @@ impl Store {
             confirmed || !self.unfinished()?,
             "Confirm replacement of the unfinished job"
         );
-        let target = postcard::to_stdvec(checkpoint)?;
+        self.write(checkpoint, None)
+    }
+
+    /// Atomically install an edited target and its remapped progress.
+    ///
+    /// # Errors
+    /// Invalid manifests, mismatched marks or failed writes leave the old job intact.
+    pub fn replace_with_marks(&mut self, saved: &Checkpoint, marks: &[Mark]) -> Result<()> {
+        saved.check_marks(marks)?;
+        self.write(saved, Some(marks))
+    }
+
+    fn write(&mut self, checkpoint: &Checkpoint, marks: Option<&[Mark]>) -> Result<()> {
+        let target = codec::encode(checkpoint)?;
         let transaction = self.0.transaction()?;
         let _ = transaction.execute("DELETE FROM progress", [])?;
         let _ = transaction.execute(
             "INSERT OR REPLACE INTO job VALUES(1,?1,?2)",
             params![target, i64::try_from(checkpoint.pixels.len())?],
         )?;
+        repair::replace(&transaction, &checkpoint.images)?;
+        if let Some(progress) = marks {
+            journal::replace(&transaction, progress)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -191,7 +267,20 @@ impl Store {
     /// # Errors
     /// Any failure invalidates the whole batch, including all publication intents.
     pub fn apply(&mut self, changes: &[Change], settings: &Preferences) -> Result<()> {
-        if changes.is_empty() && settings.is_empty() {
+        self.apply_progress(changes, settings, &[])
+    }
+
+    /// Commit pixel updates, preferences and per-image budgets together.
+    ///
+    /// # Errors
+    /// Unknown indices and failed writes roll back the entire batch.
+    pub fn apply_progress(
+        &mut self,
+        changes: &[Change],
+        settings: &Preferences,
+        repairs: &[RepairChange],
+    ) -> Result<()> {
+        if changes.is_empty() && settings.is_empty() && repairs.is_empty() {
             return Ok(());
         }
         let transaction = self.0.transaction()?;
@@ -204,6 +293,9 @@ impl Store {
         if !changes.is_empty() {
             journal::record(&transaction, changes)?;
         }
+        if !repairs.is_empty() {
+            repair::record(&transaction, repairs)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -213,17 +305,16 @@ impl Store {
     /// # Errors
     /// Rejects unreadable or inconsistent checkpoints.
     pub fn load(&self) -> Result<Option<SavedJob>> {
-        let mut target = self.0.prepare("SELECT target,pixels FROM job WHERE id=1")?;
-        let mut jobs = target.query([])?;
+        let mut target = self.0.prepare(
+            "SELECT CASE WHEN length(target)<=?1 THEN target END,pixels FROM job WHERE id=1",
+        )?;
+        let mut jobs = target.query([i64::try_from(codec::MAX_BYTES)?])?;
         let Some(job) = jobs.next()? else {
             return Ok(None);
         };
-        let saved: Checkpoint = postcard::from_bytes(job.get_ref(0)?.as_blob()?)?;
         let total = usize::try_from(job.get::<_, i64>(1)?)?;
-        ensure!(
-            saved.pixels.len() == total,
-            "Invalid checkpoint pixel count"
-        );
+        let mut saved = codec::decode(job.get_ref(0)?.as_blob()?, total)?;
+        repair::restore(&self.0, &mut saved.images)?;
         let marks = journal::restore(&self.0, total)?;
         Ok(Some((saved, marks)))
     }
@@ -234,7 +325,8 @@ impl Store {
     /// Propagates database errors.
     pub fn finish(&mut self) -> Result<()> {
         let transaction = self.0.transaction()?;
-        transaction.execute_batch("DELETE FROM progress; DELETE FROM job;")?;
+        transaction
+            .execute_batch("DELETE FROM progress; DELETE FROM image_progress; DELETE FROM job;")?;
         transaction.commit()?;
         Ok(())
     }

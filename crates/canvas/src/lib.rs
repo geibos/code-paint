@@ -21,7 +21,7 @@ struct Attempt<'author> {
     name: &'author str,
 }
 
-pub use live::{forbidden, http_status, retry_after};
+pub use live::{forbidden, http_status, retry_after, transport_failure};
 pub use simulator::serve;
 
 const MAX_REQUESTS: usize = 1024;

@@ -3,6 +3,8 @@ use anyhow::{Result, ensure};
 use model::{BatchKey, Board, Challenge, Outcome, Pixel, Snapshot, Work};
 use storage::{Checkpoint, Mark};
 
+mod campaign;
+
 fn board() -> Board {
     Board {
         width: 2,

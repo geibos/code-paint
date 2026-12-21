@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
     let (_lock, store) = options.state()?;
     let local_node = options.node(&store)?;
     let app = Runtime::new(options, store, local_node, interface).await?;
-    interact(app).await
+    Box::pin(interact(app)).await
 }
 
 async fn benchmark(options: &Options) -> Result<()> {

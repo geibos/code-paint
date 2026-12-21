@@ -1,22 +1,24 @@
 //! One outstanding transaction owns the connection. While it runs the scheduler
 //! coalesces progress in Job, preferences in two slots and proofs in Pipeline.
-use crate::prepare::{Launch, SavedJob};
+use crate::prepare::{Edited, Launch, SavedJob};
 use anyhow::{Context as _, Error, Result};
 use engine::{JournalMeter, RequestTiming};
 use model::{JournalStats, Profile};
 use std::{mem, time::Instant};
-use storage::{Mark, Preferences, Store};
+use storage::{Mark, Preferences, RepairProgress, Store};
 use tokio::task::JoinSet;
 
 #[cfg(test)]
 mod tests;
 
 type Change = (usize, Mark);
+type RepairChange = (usize, RepairProgress);
 
 pub(crate) enum Saved {
     Progress,
     Loaded(Box<SavedJob>),
     Replaced(Box<Launch>),
+    Edited(Box<Edited>),
     Completed,
     Cleared,
 }
@@ -100,12 +102,16 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) fn record(&mut self, changes: Vec<Change>) -> Result<()> {
+    pub(super) fn record(
+        &mut self,
+        changes: Vec<Change>,
+        repairs: Vec<RepairChange>,
+    ) -> Result<()> {
         let settings = mem::take(&mut self.preferences);
         let rows = changes.len();
         let submitted = Instant::now();
         self.start(move |store| {
-            store.apply(&changes, &settings)?;
+            store.apply_progress(&changes, &settings, &repairs)?;
             Ok(Saved::Progress)
         })?;
         // Settings-only flushes use the same writer but aren't progress batches.
@@ -118,7 +124,7 @@ impl Journal {
     pub(crate) async fn next(&mut self) -> Option<Result<Done>> {
         if !self.busy()
             && !self.preferences.is_empty()
-            && let Err(error) = self.record(Vec::new())
+            && let Err(error) = self.record(Vec::new(), Vec::new())
         {
             return Some(Err(error));
         }

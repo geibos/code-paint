@@ -1,5 +1,5 @@
 use catppuccin::Color;
-use model::{Candidate, Order, Preview, Request, Snapshot};
+use model::{Candidate, ImageState, Order, PaintMode, Preview, Request, Snapshot};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -13,7 +13,7 @@ use super::{
     percent, row,
 };
 use crate::files::{Browser, Entry};
-use crate::input::{Field, HELP, Page, State, recovery};
+use crate::input::{Field, HELP, Page, State, painter, recovery, retry_target};
 
 fn centered(area: Rect, size: (u16, u16)) -> Rect {
     let (width, height) = size;
@@ -41,10 +41,13 @@ pub(super) fn draw(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
         return;
     }
     match state.page {
-        Page::Dashboard => {}
+        Page::Dashboard | Page::Applying => {}
         Page::Help => help(frame, state),
         Page::Browser => browser(frame, state),
         Page::Settings => settings(frame, snapshot, state),
+        Page::Jobs => jobs(frame, snapshot, state),
+        Page::Remove(_) => remove(frame, snapshot, state),
+        Page::RetryImage(_) => retry_image(frame, snapshot, state),
         Page::Preview | Page::Confirm => {
             if let Some(preview) = &snapshot.preview {
                 placement(frame, snapshot, state, preview);
@@ -223,9 +226,132 @@ fn file_row(file: &Entry) -> ListItem<'static> {
     ListItem::new(format!("{prefix}  {}", clean(&name))).fg(color)
 }
 
+const fn policy(mode: PaintMode) -> &'static str {
+    match mode {
+        PaintMode::Once => "Once",
+        PaintMode::Repair => "Repair",
+        PaintMode::Defend => "Defend",
+    }
+}
+
+const fn activity(state: ImageState) -> &'static str {
+    match state {
+        ImageState::Queued => "Queued",
+        ImageState::Drawing => "Drawing",
+        ImageState::Checking => "Checking",
+        ImageState::Repairing => "Repairing",
+        ImageState::Defending => "Defending",
+        ImageState::Paused => "Paused",
+        ImageState::Finished => "Finished",
+        ImageState::Incomplete => "Incomplete",
+    }
+}
+
+fn images(frame: &mut Frame, area: Rect, snapshot: &Snapshot, selected: usize) {
+    let rows = snapshot.images.iter().map(|image| {
+        let mode = policy(image.mode);
+        let stage = activity(image.state);
+        let matched = format!("{}/{}", image.matching, image.total);
+        let name = clean(&image.name);
+        ListItem::new(format!("{mode:<6} {stage:<10} {matched:<9} {name}"))
+    });
+    selectable(frame, area, rows, selected);
+}
+
+fn jobs(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
+    let current = state.image.saturating_add(1);
+    let total = snapshot.images.len();
+    let destination = if snapshot.dry_run { "Dry Run" } else { "Live" };
+    let name = clean(painter(snapshot));
+    let title = format!("Jobs · {current}/{total} · {destination} · locked {name}");
+    let area = popup(frame, &title, (98, 28), MINT);
+    let columns = if snapshot.synced {
+        "  Mode   State      On board  Image"
+    } else {
+        "  Mode   State      On board  Image · stale"
+    };
+    line(frame, row(area, 0), columns, SKY);
+    images(frame, middle(area, 1, 5), snapshot, state.image);
+    let details = middle(area, area.height.saturating_sub(5), 0);
+    selected_image(frame, details, snapshot, state);
+}
+
+fn selected_image(frame: &mut Frame, details: Rect, snapshot: &Snapshot, state: &State) {
+    let Some(image) = snapshot.images.get(state.image) else {
+        return;
+    };
+    line(frame, row(details, 0), clean(&image.name), SKY);
+    let coverage = format!(
+        "On board {}/{}   Unresolved {}",
+        image.matching, image.total, image.unresolved
+    );
+    line(frame, row(details, 1), coverage, TEXT);
+    line(frame, row(details, 2), clean(&snapshot.status), MUTED);
+    let keys = if retry_target(snapshot, state.image).is_some() {
+        "↑↓ Select  t Retry missing colors  Delete Stop"
+    } else {
+        "↑↓ Select  Space Pause/Resume  Delete Stop"
+    };
+    line(frame, row(details, 3), keys, GOLD);
+    let actions = "Esc Back   p Pause all   x Stop all and save";
+    hint(frame, details, state, actions);
+}
+
+fn retry_question(unresolved: usize) -> String {
+    if unresolved == 0 {
+        "Recheck missing colors?".into()
+    } else {
+        format!("Retry {unresolved} unresolved pixels?")
+    }
+}
+
+fn retry_image(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
+    let Some(image) = snapshot.images.get(state.image) else {
+        return;
+    };
+    let number = state.image.saturating_add(1);
+    let mode = if snapshot.dry_run { "Dry Run" } else { "Live" };
+    let title = format!("{mode} · Retry job {number} · {}?", policy(image.mode));
+    let area = popup(frame, &title, (78, 13), CORAL);
+    let name = Paragraph::new(clean(&image.name)).wrap(Wrap { trim: false });
+    frame.render_widget(name, middle(area, 0, 6));
+    let author = format!("Locked author: {}", clean(painter(snapshot)));
+    let count = retry_question(image.unresolved);
+    line(frame, row(area, 5), author, TEXT);
+    line(frame, row(area, 6), clean(&snapshot.endpoint), SKY);
+    line(frame, row(area, 7), count, GOLD);
+    let warning = "A previous write may already have succeeded.";
+    line(frame, row(area, 8), warning, CORAL);
+    hint(frame, area, state, "Enter / Esc No      y Retry this job");
+}
+
+fn remove(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
+    let Some(image) = snapshot.images.get(state.image) else {
+        return;
+    };
+    let number = state.image.saturating_add(1);
+    let title = format!("Stop job {number} · {}?", policy(image.mode));
+    let area = popup(frame, &title, (78, 11), CORAL);
+    let name = Paragraph::new(clean(&image.name)).wrap(Wrap { trim: false });
+    frame.render_widget(name, middle(area, 0, 4));
+    let warning = if snapshot.images.len() == 1 {
+        "Last job: this clears the checkpoint."
+    } else {
+        "This image will leave the collection."
+    };
+    line(frame, row(area, 5), warning, CORAL);
+    line(frame, row(area, 6), "Pixels stay on the board.", TEXT);
+    hint(frame, area, state, "Enter / Esc No      y Stop this job");
+}
+
 fn settings(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
     let draft = &state.request;
-    let area = popup(frame, "Job settings", (78, 16), IRIS);
+    let title = if state.draft_generation.is_some() {
+        "Add image to queue"
+    } else {
+        "Job settings"
+    };
+    let area = popup(frame, title, (78, 16), IRIS);
     line(frame, row(area, 0), "o Browse    i Type path", SKY);
     let path = draft.path.to_string_lossy();
     line(frame, row(area, 1), clean(&path), TEXT);
@@ -234,43 +360,58 @@ fn settings(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
         let color = if offset == 7 { GOLD } else { TEXT };
         line(frame, row(area, offset), text, color);
     }
-    let safety = "Reviewing placements never publishes pixels.";
-    line(frame, row(area, 9), safety, MUTED);
-    if snapshot.resumable {
-        let warning = "Starting a new job replaces the checkpoint.";
-        line(frame, row(area, 10), warning, CORAL);
-    }
+    setting_hints(frame, area, state, snapshot);
+}
+
+fn setting_hints(frame: &mut Frame, area: Rect, state: &State, snapshot: &Snapshot) {
+    let mode = format!("m     After drawing     {}", policy(state.mode));
+    line(frame, row(area, 8), mode, MINT);
+    let description = match state.mode {
+        PaintMode::Once => "Stop after one pass.",
+        PaintMode::Repair => "Recheck and repair while making progress.",
+        PaintMode::Defend => "Keep checking and restoring colors.",
+    };
+    line(frame, row(area, 9), description, MUTED);
+    let (note, color) = match (state.draft_generation, snapshot.resumable) {
+        (Some(_), _) => ("Space Pause all    x Stop all and save", GOLD),
+        (_, true) => ("Starting a new job replaces the checkpoint.", CORAL),
+        _ => ("Reviewing placements never publishes pixels.", MUTED),
+    };
+    line(frame, row(area, 10), note, color);
     hint(frame, area, state, "Enter Review placements    Esc Back");
 }
 
-fn options(snapshot: &Snapshot, draft: &Request) -> [String; 5] {
-    let scale = match (draft.width, draft.height) {
+fn scale(draft: &Request) -> String {
+    match (draft.width, draft.height) {
         (Some(width), _) => format!("{width} × auto"),
         (_, Some(height)) => format!("auto × {height}"),
         _ => "Original".into(),
-    };
+    }
+}
+
+fn options(snapshot: &Snapshot, draft: &Request) -> [String; 5] {
     let position = draft.position.map_or_else(
         || "Auto · suggest locations".into(),
         |(left, top)| format!("{left},{top}"),
     );
     let order = order_name(draft.order);
-    let name = nickname(snapshot);
+    let name = clean(nickname(snapshot));
     let mode = mode_name(snapshot, draft);
+    let locked = snapshot.phase == model::Phase::Running;
+    let name_key = if locked { "locked" } else { "n     " };
+    let mode_key = if locked { "locked" } else { "d     " };
     [
-        format!("w/h   Width / height    {scale}"),
+        format!("w/h   Width / height    {}", scale(draft)),
         format!("p/a   X,Y / Auto        {position}"),
         format!("r     Order             {order}"),
-        format!("n     Nickname          {name}"),
-        format!("d     Mode              {mode}"),
+        format!("{name_key} Nickname         {name}"),
+        format!("{mode_key} Destination      {mode}"),
     ]
 }
 
 fn nickname(snapshot: &Snapshot) -> &str {
-    if snapshot.author.is_empty() {
-        "Not set"
-    } else {
-        &snapshot.author
-    }
+    let name = painter(snapshot);
+    if name.is_empty() { "Not set" } else { name }
 }
 
 const fn order_name(order: Order) -> &'static str {
@@ -298,10 +439,7 @@ fn placement(frame: &mut Frame, snapshot: &Snapshot, state: &State, preview: &Pr
     } else {
         ("Live", CORAL)
     };
-    let count = preview.candidates.len();
-    let title = preview_title(state, mode, count);
-    let rows = u16::try_from(count).unwrap_or(u16::MAX).clamp(1, 8);
-    let area = popup(frame, &title, (76, rows.saturating_add(11)), color);
+    let area = preview_area(frame, snapshot, state, (mode, color));
     let Some(candidate) = preview.candidates.get(state.candidate) else {
         let warning = "No placements. Set X,Y manually.";
         line(frame, row(area, 0), warning, GOLD);
@@ -310,18 +448,52 @@ fn placement(frame: &mut Frame, snapshot: &Snapshot, state: &State, preview: &Pr
     };
     target(frame, area, snapshot, (preview, candidate));
     estimate(frame, area, candidate, snapshot.estimated_ps);
-    placements(frame, area, preview, state.candidate);
+    choices(frame, area, state, (snapshot, preview));
     decision(frame, area, state, (snapshot, mode));
 }
 
-fn preview_title(state: &State, mode: &str, count: usize) -> String {
+fn choices(
+    frame: &mut Frame,
+    area: Rect,
+    state: &State,
+    (snapshot, preview): (&Snapshot, &Preview),
+) {
+    if recovery(snapshot)
+        && let Some(image) = snapshot.images.get(state.image)
+    {
+        line(frame, row(area, 5), clean(&image.name), SKY);
+        images(frame, middle(area, 6, 3), snapshot, state.image);
+    } else {
+        placements(frame, area, preview, state.candidate);
+    }
+}
+
+fn preview_area(
+    frame: &mut Frame,
+    snapshot: &Snapshot,
+    state: &State,
+    (mode, color): (&str, Color),
+) -> Rect {
+    let (selected, count, paint) = if recovery(snapshot)
+        && let Some(image) = snapshot.images.get(state.image)
+    {
+        (state.image, snapshot.images.len(), image.mode)
+    } else {
+        let count = snapshot
+            .preview
+            .as_ref()
+            .map_or(0, |preview| preview.candidates.len());
+        (state.candidate, count, state.mode)
+    };
     let action = if state.page == Page::Confirm {
         "Confirm"
     } else {
         "Placements"
     };
-    let number = state.candidate.saturating_add(1).min(count);
-    format!("{action} · {mode} · {number}/{count}")
+    let number = selected.saturating_add(1).min(count);
+    let title = format!("{action} · {mode} · {} · {number}/{count}", policy(paint));
+    let rows = u16::try_from(count).unwrap_or(u16::MAX).clamp(1, 8);
+    popup(frame, &title, (76, rows.saturating_add(11)), color)
 }
 
 fn target(frame: &mut Frame, area: Rect, snapshot: &Snapshot, choice: (&Preview, &Candidate)) {
@@ -353,14 +525,14 @@ fn destination<'source>(snapshot: &'source Snapshot, preview: &Preview) -> &'sou
 }
 
 fn location(snapshot: &Snapshot, preview: &Preview, candidate: &Candidate) -> String {
-    let name = if recovery(snapshot) {
-        "Saved author"
-    } else {
-        nickname(snapshot)
-    };
+    let name = nickname(snapshot);
+    if recovery(snapshot) {
+        return format!("Locked author: {}", clean(painter(snapshot)));
+    }
+    let prefix = if snapshot.adding { "Locked " } else { "" };
     let (width, height) = (preview.width, preview.height);
     format!(
-        "{name}   {width}×{height} at {},{}",
+        "{prefix}{name}   {width}×{height} at {},{}",
         candidate.x, candidate.y
     )
 }
@@ -390,9 +562,13 @@ fn placements(frame: &mut Frame, area: Rect, preview: &Preview, selected: usize)
 fn decision(frame: &mut Frame, area: Rect, state: &State, context: (&Snapshot, &str)) {
     let (snapshot, mode) = context;
     let resume = recovery(snapshot);
-    let verb = if resume { "Resume" } else { "Start" };
+    let verb = match (snapshot.adding, resume) {
+        (true, _) => "Add",
+        (_, true) => "Resume",
+        _ => "Start",
+    };
     let summary = row(area, area.height.saturating_sub(3));
-    if snapshot.resumable && !resume {
+    if snapshot.resumable && !resume && !snapshot.adding {
         let warning = "Replace unfinished job and clear checkpoint?";
         line(frame, summary, warning, CORAL);
     } else {
@@ -415,10 +591,10 @@ fn commands(state: &State, snapshot: &Snapshot, command: &str) -> (&'static str,
         };
         return (warning, CORAL, format!("Enter / Esc No     y {command}"));
     }
-    let keys = if recovery(snapshot) {
-        "e Settings"
-    } else {
-        "↑↓ Select  e Settings  n Name"
+    let keys = match (snapshot.adding, recovery(snapshot)) {
+        (true, _) => "↑↓ Select  e Settings  p Pause all  x Stop all",
+        (_, true) => "↑↓ Review each saved image   e Settings",
+        _ => "↑↓ Select  e Settings  n Name",
     };
     (keys, SKY, format!("s {command}    Esc Cancel"))
 }

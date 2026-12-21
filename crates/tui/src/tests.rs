@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{Session, input::State, render};
 
+mod images;
 mod network;
 
 struct Operator {
@@ -102,6 +103,7 @@ fn live() -> Snapshot {
         endpoint: "localhost".into(),
         synced: true,
         preview: Some(Arc::new(preview())),
+        preview_modes: vec![model::PaintMode::Defend],
         ..Snapshot::default()
     }
 }
@@ -204,7 +206,7 @@ fn dry_only_prepares_without_live_and_keeps_zero_coordinates() {
     user.enter('h', "7");
     user.enter('p', "0,0");
     assert!(
-        matches!(user.press(Key::Enter),Some(Action::Prepare(draft)) if draft.dry_run
+        matches!(user.press(Key::Enter),Some(Action::Plan {request: draft, mode: model::PaintMode::Defend}) if draft.dry_run
         && draft.width.is_none() && draft.height==Some(7) && draft.position==Some((0,0))
         && draft.path.to_str()==Some("some file.png"))
     );
@@ -438,7 +440,7 @@ fn browse_cancel_and_typed_path_do_not_start_work() -> Result<()> {
     user.enter('i', "file name.jpg");
     ensure!(user.screen(80, 24)?.text.contains("file name.jpg"));
     ensure!(
-        matches!(user.press(Key::Enter),Some(Action::Prepare(draft)) if draft.path.to_str()==Some("file name.jpg"))
+        matches!(user.press(Key::Enter),Some(Action::Plan {request: draft, ..}) if draft.path.to_str()==Some("file name.jpg"))
     );
     Ok(())
 }

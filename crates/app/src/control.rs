@@ -6,8 +6,8 @@ use crate::{
 };
 use anyhow::{Context as _, Error, Result, ensure};
 use engine::Metrics;
-use model::{Action, Order, Phase};
-use std::time::Instant;
+use model::{Action, Order, PaintMode, Phase};
+use std::time::{Duration, Instant};
 use storage::Checkpoint;
 
 pub(crate) fn destination(saved: &Checkpoint) -> String {
@@ -40,6 +40,10 @@ pub(crate) fn describe(saved: &Checkpoint) -> Result<String> {
 
 impl Runtime {
     pub(crate) async fn action(&mut self, action: Action) -> Result<()> {
+        ensure!(
+            self.edit.is_none() || matches!(action, Action::Stop | Action::Pause | Action::Quit),
+            "Waiting for the previous image change"
+        );
         self.check_receipts(&action)?;
         if matches!(action, Action::Calibrate) {
             return self.calibrate(None);
@@ -60,6 +64,7 @@ impl Runtime {
             && matches!(
                 action,
                 Action::Prepare(_)
+                    | Action::Plan { .. }
                     | Action::Resume
                     | Action::Retry
                     | Action::Finish
@@ -75,9 +80,23 @@ impl Runtime {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the exhaustive operator command dispatch in one match"
+    )]
     fn operator_action(&mut self, action: Action) -> Result<()> {
         match action {
-            Action::Prepare(request) => self.prepare(request),
+            Action::Prepare(request) => self.plan(request, PaintMode::Once),
+            Action::Plan { request, mode } => self.plan(request, mode),
+            Action::Append {
+                candidate,
+                preview_id,
+            } => self.append(candidate, preview_id),
+            Action::Image {
+                index,
+                control,
+                generation,
+            } => self.image_control(index, control, generation),
             Action::Start {
                 candidate,
                 confirmed,
@@ -111,7 +130,10 @@ impl Runtime {
 
     fn pause_job(&mut self) -> Result<()> {
         ensure!(
-            self.view.phase == Phase::Running || self.pause_until.is_some() || self.recovering,
+            self.view.phase == Phase::Running
+                || self.pause_until.is_some()
+                || self.recovering
+                || self.edit.is_some(),
             "Not running"
         );
         self.pause(Phase::Paused)?;
@@ -181,7 +203,12 @@ impl Runtime {
     }
 
     pub(crate) fn cleared(&mut self) {
+        self.preview_origin = None;
         self.view.resumable = false;
+        self.view.images.clear();
+        self.view.locked_author.clear();
+        self.view.job.clear();
+        self.view.generation = 0;
         self.job = None;
         self.pipeline = None;
         if !self.conflict {
@@ -191,6 +218,15 @@ impl Runtime {
     }
 
     fn cancel_preview(&mut self) -> Result<()> {
+        if self.view.adding {
+            self.dismiss_addition();
+            self.status("Addition cancelled · existing tasks continue");
+            return Ok(());
+        }
+        self.cancel_placement()
+    }
+
+    fn cancel_placement(&mut self) -> Result<()> {
         // Esc can be queued while the recovery snapshot completes.
         let recovered = self
             .job
@@ -250,18 +286,25 @@ impl Runtime {
         let saved = self.job.as_ref().context("No job prepared")?.saved();
         self.view.job = describe(saved)?;
         self.view.saved_destination = destination(saved);
+        self.view.locked_author.clone_from(&saved.author);
+        self.mark_running();
+        Ok(())
+    }
+
+    fn mark_running(&mut self) {
         self.view.phase = Phase::Running;
         self.view.resumable = true;
         self.view.yes = false;
         self.view.preview = None;
         self.view.synced = false;
-        self.active_since = Some(Instant::now());
+        let start = Instant::now();
+        let elapsed = Duration::try_from_secs_f64(self.view.elapsed).unwrap_or_default();
+        self.active_since = Some(start.checked_sub(elapsed).unwrap_or(start));
         self.status(if self.view.dry_run {
             "Simulation running · no public writes"
         } else {
             "Job running"
         });
-        Ok(())
     }
 
     fn reset_counters(&mut self) -> Result<()> {
@@ -269,6 +312,7 @@ impl Runtime {
         self.reset_diagnostics();
         self.view.http = model::HttpStats::default();
         self.view.requests_ps = 0.0;
+        self.view.elapsed = 0.0;
         self.view.rtt_ms = [0.0; 3];
         self.view.accepted_history.clear();
         self.view.accepted_ps = 0.0;
@@ -285,6 +329,7 @@ impl Runtime {
     }
 
     pub(crate) fn pause(&mut self, phase: Phase) -> Result<()> {
+        self.edit = None;
         self.cancel_publications();
         self.cancel_leases();
         self.recovered_generation = None;

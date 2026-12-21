@@ -70,10 +70,29 @@ fn collect_pages(transaction: &Transaction<'_>, changes: &[Change]) -> Result<Pa
 
 pub(super) fn record(transaction: &Transaction<'_>, changes: &[Change]) -> Result<()> {
     let pages = collect_pages(transaction, changes)?;
+    write_pages(
+        transaction,
+        pages.iter().map(|(&start, page)| (start, page.as_slice())),
+    )
+}
+
+pub(super) fn replace(transaction: &Transaction<'_>, marks: &[Mark]) -> Result<()> {
+    let pages = marks
+        .chunks(PAGE_SIZE)
+        .enumerate()
+        .filter(|(_, page)| page.iter().any(|&mark| mark != Mark::Open))
+        .map(|(number, page)| (number.saturating_mul(PAGE_SIZE), page));
+    write_pages(transaction, pages)
+}
+
+fn write_pages<'page>(
+    transaction: &Transaction<'_>,
+    pages: impl Iterator<Item = (usize, &'page [Mark])>,
+) -> Result<()> {
     let mut update = transaction.prepare_cached("INSERT OR REPLACE INTO progress VALUES(?1,?2)")?;
     let mut buffer = [0; MAX_BYTES];
     for (start, page) in pages {
-        let blob: &[u8] = postcard::to_slice(&page, &mut buffer)?;
+        let blob: &[u8] = postcard::to_slice(page, &mut buffer)?;
         let _ = update.execute(params![i64::try_from(start)?, blob])?;
     }
     Ok(())

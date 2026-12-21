@@ -25,9 +25,9 @@ async fn acknowledge(writer: &mut Journal) -> Result<()> {
 async fn progress_counts_changes_not_distinct_pixels_or_settings() -> Result<()> {
     let mut writer = journal()?;
     writer.author("first");
-    writer.record(vec![(0, Mark::Pending), (0, Mark::Accepted)])?;
+    writer.record(vec![(0, Mark::Pending), (0, Mark::Accepted)], Vec::new())?;
     acknowledge(&mut writer).await?;
-    writer.record(vec![(0, Mark::Matched)])?;
+    writer.record(vec![(0, Mark::Matched)], Vec::new())?;
     acknowledge(&mut writer).await?;
     writer.author("second");
     acknowledge(&mut writer).await?;
@@ -48,7 +48,7 @@ async fn progress_counts_changes_not_distinct_pixels_or_settings() -> Result<()>
 async fn failed_batch_is_measured_at_acknowledgement_without_losing_the_store() -> Result<()> {
     let mut writer = journal()?;
     writer.author("rolled back");
-    writer.record(vec![(0, Mark::Pending), (1, Mark::Accepted)])?;
+    writer.record(vec![(0, Mark::Pending), (1, Mark::Accepted)], Vec::new())?;
     let done = writer.next().await.context("failed batch")??;
     ensure!(writer.stats().transactions == 0, "not yet acknowledged");
     ensure!(writer.accept(done).is_err(), "invalid checkpoint index");
@@ -77,7 +77,7 @@ fn queue_behind_blocker(runtime: &Runtime, writer: &mut Journal) -> Result<()> {
     });
     ready.recv_timeout(deadline)?;
     let _entered = runtime.enter();
-    writer.record(vec![(0, Mark::Pending)])?;
+    writer.record(vec![(0, Mark::Pending)], Vec::new())?;
     // The gate enforces ordering; sleep only injects a lower bound on the wait.
     thread::sleep(Duration::from_millis(4));
     release.send(())?;
@@ -107,9 +107,9 @@ fn blocking_pool_backlog_and_delayed_ack_are_separate_from_sqlite() -> Result<()
 #[tokio::test]
 async fn reset_discards_old_pass_timings_but_not_outstanding_writes() -> Result<()> {
     let mut writer = journal()?;
-    writer.record(vec![(1, Mark::Pending)])?;
+    writer.record(vec![(1, Mark::Pending)], Vec::new())?;
     ensure!(acknowledge(&mut writer).await.is_err(), "invalid mark");
-    writer.record(vec![(0, Mark::Pending)])?;
+    writer.record(vec![(0, Mark::Pending)], Vec::new())?;
     writer.reset_stats();
     acknowledge(&mut writer).await?;
     let stats = writer.stats();

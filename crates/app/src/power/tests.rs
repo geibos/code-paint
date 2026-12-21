@@ -1,12 +1,29 @@
-use super::{Demand, Inhibitor, hold, manage};
+use super::{Demand, Inhibitor, hold, manage, session};
 use anyhow::{Result, anyhow};
-use model::Phase;
+use model::{Phase, Snapshot};
 use std::time::Duration;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::{self, JoinHandle},
     time::timeout,
 };
+
+#[test]
+fn a_worker_waiting_for_reconnection_keeps_its_session_awake() {
+    let mut worker = Snapshot::default();
+    for phase in [
+        Phase::Idle,
+        Phase::Calibrating,
+        Phase::Running,
+        Phase::Conflict,
+    ] {
+        worker.phase = phase;
+        assert_eq!(session(&worker), Demand::Hold, "keep worker available");
+    }
+    worker.coordinator = true;
+    worker.phase = Phase::Idle;
+    assert_eq!(session(&worker), Demand::Release, "idle coordinator");
+}
 
 #[test]
 fn stop_and_idle_release_power_lock() {
@@ -53,7 +70,8 @@ impl System {
         let (control, commands) = watch::channel(Demand::Release);
         let (sender, warnings) = mpsc::channel(1);
         let (incoming, requests) = mpsc::channel(1);
-        let owner = task::spawn(manage(commands, sender, async move || {
+        let (announcer, held) = watch::channel(false);
+        let owner = task::spawn(manage(commands, sender, announcer, async move || {
             let (reply, response) = oneshot::channel();
             incoming.try_send(reply).unwrap();
             response.await.unwrap()
@@ -61,6 +79,7 @@ impl System {
         let power = Inhibitor {
             control: Some(control),
             warnings: Some(warnings),
+            held: Some(held),
         };
         Self {
             power,
@@ -126,13 +145,17 @@ async fn long_gaps_keep_the_guard_until_pause_or_idle() {
     let mut system = System::new();
     for end in [Phase::Paused, Phase::Idle] {
         let _ = system.power.update(hold(Phase::Running));
-        let mut released = grant(system.request().await);
+        let request = system.request().await;
+        assert!(!system.power.held(), "request alone is not a grant");
+        let mut released = grant(request);
         still_held(&mut released).await;
+        assert!(system.power.held(), "granted");
         let _ = system.power.update(hold(Phase::Running));
         still_held(&mut released).await;
         let _ = system.power.update(hold(end));
         assert_released(released).await;
     }
+    assert!(!system.power.held(), "no stale indicator");
     system.quit().await;
 }
 
@@ -141,12 +164,12 @@ async fn cancellation_and_restart_during_acquisition_follow_latest_demand() {
     let mut system = System::new();
     let _ = system.power.update(hold(Phase::Running));
     let pending = system.request().await;
-    system.power.release();
+    let _ = system.power.update(Demand::Release);
     assert_released(grant(pending)).await;
 
     let _ = system.power.update(hold(Phase::Calibrating));
     let restarting = system.request().await;
-    system.power.release();
+    let _ = system.power.update(Demand::Release);
     let _ = system.power.update(hold(Phase::Running));
     let mut released = grant(restarting);
     still_held(&mut released).await;
@@ -181,10 +204,10 @@ async fn cancellation_interrupts_retry_even_when_demand_returns_quickly() {
     let _ = system.power.update(Demand::Hold);
     system.request().await.send(Err(anyhow!("denied"))).unwrap();
     system.quiet_for(1).await;
-    system.power.release();
+    let _ = system.power.update(Demand::Release);
     let _ = system.power.update(Demand::Hold);
     system.request().await.send(Err(anyhow!("denied"))).unwrap();
-    system.power.release();
+    let _ = system.power.update(Demand::Release);
     system.quiet_for(30).await;
     assert!(
         system.power.update(Demand::Release).is_none(),

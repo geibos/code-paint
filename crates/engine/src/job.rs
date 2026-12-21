@@ -1,15 +1,22 @@
 use crate::placement::Placement;
 use anyhow::{Context as _, Result, ensure};
-use model::{BatchKey, Board, Challenge, Outcome, Pixel, Snapshot, Work};
+use model::{BatchKey, Board, Challenge, ImageStatus, Outcome, Pixel, Snapshot, Work};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::mem;
-use storage::{Checkpoint, Mark};
+use std::{mem, time::Instant};
+use storage::{Checkpoint, Mark, RepairProgress};
+
+mod campaign;
+mod images;
+
+use campaign::Campaign;
+pub use campaign::Maintenance;
 
 const SLICES: u8 = 4;
 const MAX_CONFLICTS: u8 = 3;
 const MAX_REVOKED: u8 = 3;
 
 type Change = (usize, Mark);
+type RepairChange = (usize, RepairProgress);
 
 #[derive(Clone, Copy)]
 struct Portion {
@@ -49,10 +56,22 @@ pub struct Solution {
     pub nonce: u64,
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Route {
+    #[default]
+    Dormant,
+    First,
+    Rework,
+    Restored,
+}
+
 #[derive(Default)]
 struct Point {
     mark: Mark,
+    route: Route,
     matching: bool,
+    cooling: bool,
+    confirmed: bool,
     slices: u8,
     conflicts: u8,
     revoked: u8,
@@ -64,6 +83,13 @@ impl Point {
     }
 
     const fn budget(&self) -> Mark {
+        if matches!(self.route, Route::Rework | Route::Restored) {
+            return Mark::Rework {
+                slices: self.slices,
+                conflicts: self.conflicts,
+                revoked: self.revoked,
+            };
+        }
         if self.slices == 0 && self.conflicts == 0 && self.revoked == 0 {
             return Mark::Open;
         }
@@ -74,20 +100,39 @@ impl Point {
         }
     }
 
+    const fn reset_budget(&mut self, route: Route) {
+        self.route = route;
+        self.slices = 0;
+        self.conflicts = 0;
+        self.revoked = 0;
+    }
+
+    const fn terminal(&self) -> bool {
+        matches!(self.mark, Mark::Accepted | Mark::Matched | Mark::Unresolved)
+    }
+
     const fn load(&mut self, mark: Mark) -> Mark {
-        if let Mark::Budget {
-            slices,
-            conflicts,
-            revoked,
-        } = mark
-        {
-            self.slices = slices;
-            self.conflicts = conflicts;
-            self.revoked = revoked;
+        match mark {
+            Mark::Budget {
+                slices,
+                conflicts,
+                revoked,
+            }
+            | Mark::Rework {
+                slices,
+                conflicts,
+                revoked,
+            } => self.load_budget(slices, conflicts, revoked),
+            Mark::Open if self.exhausted() => Mark::Unresolved,
+            Mark::Revisit => Mark::Open,
+            Mark::Open | Mark::Matched | Mark::Pending | Mark::Accepted | Mark::Unresolved => mark,
         }
-        if !matches!(mark, Mark::Open | Mark::Budget { .. }) {
-            return mark;
-        }
+    }
+
+    const fn load_budget(&mut self, slices: u8, conflicts: u8, revoked: u8) -> Mark {
+        self.slices = slices;
+        self.conflicts = conflicts;
+        self.revoked = revoked;
         if self.exhausted() {
             Mark::Unresolved
         } else {
@@ -96,8 +141,11 @@ impl Point {
     }
 
     fn reconcile(&mut self, mark: Mark) -> Mark {
+        if matches!(mark, Mark::Rework { .. }) {
+            self.route = Route::Restored;
+        }
         let current = self.load(mark);
-        if self.matching && matches!(current, Mark::Open | Mark::Pending | Mark::Unresolved) {
+        if self.matching && matches!(current, Mark::Pending | Mark::Unresolved) {
             return Mark::Matched;
         }
         if current == Mark::Pending {
@@ -110,6 +158,7 @@ impl Point {
 /// One coordinator's state, independent of HTTP and the worker transport.
 pub struct Job {
     saved: Checkpoint,
+    campaign: Campaign,
     points: Vec<Point>,
     positions: Placement,
     generation: u64,
@@ -146,13 +195,41 @@ impl Job {
         for (index, mark) in marks.into_iter().enumerate() {
             job.restore_point(index, mark, board)?;
         }
+        campaign::restore(&mut job)?;
         Ok(job)
+    }
+
+    /// Per-image coverage for reviewing a checkpoint before authorizing a resume.
+    #[must_use]
+    pub fn preview(saved: &Checkpoint, marks: &[Mark], board: &Board) -> Vec<ImageStatus> {
+        images::preview(saved, marks, board)
+    }
+
+    /// Advance the images after applying board updates. Set `refreshed` only
+    /// when a requested full read and all edits received during it have merged.
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "The coordinator passes the feed's one-shot full refresh flag"
+    )]
+    pub fn maintain(&mut self, now: Instant, refreshed: bool) -> Maintenance {
+        if refreshed {
+            campaign::checked(self, now);
+        }
+        campaign::maintain(self, now)
+    }
+
+    /// Continue periodic board reads even when all work has drained.
+    #[must_use]
+    pub fn watching(&self) -> bool {
+        self.campaign.watching()
     }
 
     fn empty(saved: Checkpoint, positions: Placement) -> Self {
         let capacity = saved.pixels.len();
         Self {
             saved,
+            campaign: Campaign::default(),
             points: Vec::with_capacity(capacity),
             positions,
             generation: rand::random(),
@@ -180,20 +257,26 @@ impl Job {
             matching,
             ..Point::default()
         };
-        let current = point.reconcile(mark);
+        let mut current = point.reconcile(mark);
+        // Queued and paused images may change before their first visit.
+        if current == Mark::Open && matching && self.saved.images.is_empty() {
+            current = Mark::Matched;
+        }
         self.points.push(point);
         self.restore_mark(index, mark, current);
         Ok(())
     }
 
     fn restore_mark(&mut self, index: usize, mark: Mark, current: Mark) {
-        if current == Mark::Open {
-            self.fetch_queue.push_back(index);
-        } else {
+        if current != Mark::Open {
             let _ = self.update_mark(index, current);
             if current != mark {
                 self.changes.push((index, current));
             }
+            return;
+        }
+        if self.saved.images.is_empty() {
+            self.fetch_queue.push_back(index);
         }
     }
 
@@ -212,10 +295,10 @@ impl Job {
     pub fn pixel(&self, index: usize) -> Option<Pixel> {
         self.saved.pixels.get(index).copied()
     }
-    /// Number with confirmed server responses.
+    /// Confirmed responses, including subsequent corrections during this run.
     #[must_use]
     pub const fn accepted(&self) -> usize {
-        self.accepted
+        self.accepted.saturating_add(self.campaign.prior_receipts())
     }
     /// Number that currently match, regardless of who painted them.
     #[must_use]
@@ -241,7 +324,9 @@ impl Job {
     /// Targets eligible to check for a match or send for pricing now.
     #[must_use]
     pub fn unpriced(&self) -> usize {
-        self.fetch_queue.len()
+        self.fetch_queue
+            .len()
+            .saturating_add(self.campaign.unpriced())
     }
 
     /// Prepared work not yet assigned.
@@ -265,7 +350,8 @@ impl Job {
     /// Whether waiting for the next refresh would stall the entire remaining pass.
     #[must_use]
     pub fn only_deferred(&self) -> bool {
-        !self.deferred.is_empty() && self.deferred() == self.remaining()
+        let remaining = self.campaign.active().unwrap_or_else(|| self.remaining());
+        !self.deferred.is_empty() && self.deferred() == remaining
     }
 
     /// No work remains except explicit retries.
@@ -288,7 +374,9 @@ impl Job {
         view.total = self.points.len();
         view.passed = self.passed();
         view.matched = self.matched;
-        view.accepted = self.accepted;
+        view.accepted = self.accepted();
+        view.generation = self.generation;
+        self.campaign.report(&mut view.images);
         view.on_board = self.on_board;
         view.unresolved = self.unresolved;
         view.queued = self
@@ -297,24 +385,31 @@ impl Job {
             .saturating_add(self.deferred());
     }
 
-    /// Update the visible board without undoing a successful pass.
+    /// Update live coverage and reopen a changed target only for active defense.
     pub fn observe(&mut self, pixel: Pixel) {
-        let Some(index) = self.positions.get(pixel) else {
+        if let Some(index) = self.positions.get(pixel) {
+            self.update_coverage(index, pixel);
+        }
+    }
+
+    fn update_coverage(&mut self, index: usize, pixel: Pixel) {
+        let matched = self.pixel(index) == Some(pixel);
+        let Some(point) = self.points.get_mut(index) else {
             return;
         };
-        let matched = self.pixel(index) == Some(pixel);
-        if let Some(point) = self.points.get_mut(index)
-            && point.matching != matched
-        {
-            point.matching = matched;
-            if matched && point.mark == Mark::Open && !self.deferred.contains(&index) {
-                self.retire_ready(index);
-            }
-            self.on_board = if matched {
-                self.on_board.saturating_add(1)
-            } else {
-                self.on_board.saturating_sub(1)
-            };
+        if point.matching == matched {
+            return;
+        }
+        point.matching = matched;
+        self.campaign.observe(index, point);
+        if !matched {
+            self.on_board = self.on_board.saturating_sub(1);
+            campaign::protect(self, index);
+            return;
+        }
+        self.on_board = self.on_board.saturating_add(1);
+        if point.mark == Mark::Open && !self.deferred.contains(&index) {
+            self.retire_ready(index);
         }
     }
 
@@ -332,7 +427,10 @@ impl Job {
         let Some(point) = self.points.get(index) else {
             return true;
         };
-        if point.mark != Mark::Open || self.deferred.contains(&index) {
+        if point.mark != Mark::Open
+            || self.deferred.contains(&index)
+            || (!self.saved.images.is_empty() && point.route == Route::Dormant)
+        {
             return true;
         }
         if !point.matching {
@@ -346,10 +444,11 @@ impl Job {
     pub fn fetch(&mut self, limit: usize) -> Vec<usize> {
         let mut batch = Vec::new();
         for _ in 0..limit {
-            let Some(index) = self.fetch_queue.pop_front() else {
+            let Some(index) = self.campaign.pop(&mut self.fetch_queue) else {
                 break;
             };
             if !self.skip_matching(index) {
+                campaign::cool(self, index);
                 batch.push(index);
             }
         }
@@ -604,8 +703,20 @@ impl Job {
         self.reconcile_exhausted();
         for index in mem::take(&mut self.deferred) {
             if !self.skip_matching(index) {
-                self.fetch_queue.push_back(index);
+                self.enqueue(index);
             }
+        }
+    }
+
+    fn enqueue(&mut self, index: usize) {
+        if self
+            .points
+            .get(index)
+            .is_some_and(|point| point.route == Route::Rework)
+        {
+            self.campaign.push(index);
+        } else {
+            self.fetch_queue.push_back(index);
         }
     }
 
@@ -620,7 +731,9 @@ impl Job {
         } else {
             current
         };
-        if self.update_mark(index, current) || matches!(record, Mark::Budget { .. }) {
+        if self.update_mark(index, current)
+            || matches!(record, Mark::Budget { .. } | Mark::Rework { .. })
+        {
             self.changes.push((index, record));
         }
     }
@@ -633,6 +746,7 @@ impl Job {
         if old == next {
             return false;
         }
+        self.campaign.record(index, point, old);
         if let Some(count) = self.counter(old) {
             *count = count.saturating_sub(1);
         }
@@ -644,7 +758,7 @@ impl Job {
 
     const fn counter(&mut self, mark: Mark) -> Option<&mut usize> {
         match mark {
-            Mark::Open | Mark::Budget { .. } => None,
+            Mark::Open | Mark::Revisit | Mark::Budget { .. } | Mark::Rework { .. } => None,
             Mark::Accepted => Some(&mut self.accepted),
             Mark::Matched => Some(&mut self.matched),
             Mark::Unresolved => Some(&mut self.unresolved),
@@ -669,10 +783,26 @@ impl Job {
         }
     }
 
-    /// Number of transitions awaiting handoff to the journal.
+    /// A lost POST is still missing after draining writes, a full read and WS replay.
+    /// This read already authorizes an active defender to correct the miss.
+    pub fn confirm_miss(&mut self, index: usize) {
+        if !self.skip_matching(index) {
+            self.transition(index, Mark::Unresolved);
+            campaign::confirm_miss(self, index);
+        }
+    }
+
+    /// Number of pixel and image transitions awaiting handoff to the journal.
     #[must_use]
-    pub const fn dirty(&self) -> usize {
-        self.changes.len()
+    pub fn dirty(&self) -> usize {
+        self.changes.len().saturating_add(self.campaign.dirty())
+    }
+
+    /// Drain changed image states. Persist in the same transaction as `changes`,
+    /// including when a full-board confirmation changed no pixel marks.
+    #[must_use]
+    pub fn repair_updates(&mut self) -> Vec<RepairChange> {
+        self.campaign.updates()
     }
 
     /// Take journal changes. Failure to persist them is fatal to this run.
@@ -685,15 +815,19 @@ impl Job {
         self.generation = rand::random();
         self.next_id = 0;
         for index in 0..self.points.len() {
-            if let Some(point) = self.points.get_mut(index)
-                && point.mark == Mark::Unresolved
-            {
-                point.slices = 0;
-                point.conflicts = 0;
-                point.revoked = 0;
-                self.transition(index, Mark::Open);
+            let Some(point) = self
+                .points
+                .get_mut(index)
+                .filter(|point| point.mark == Mark::Unresolved)
+            else {
+                continue;
+            };
+            point.reset_budget(Route::Dormant);
+            self.transition(index, Mark::Open);
+            if self.saved.images.is_empty() {
                 self.fetch_queue.push_back(index);
             }
         }
+        campaign::restart(self);
     }
 }

@@ -7,13 +7,16 @@ use crate::{
 use anyhow::{Context as _, Error, Result, ensure};
 use canvas::{Client, Config};
 use engine::Job;
-use model::{Board, Candidate, Phase, Pixel, Preview, Request};
+use model::{Board, Candidate, ImageStatus, PaintMode, Phase, Pixel, Preview, Request};
 use std::{
     mem,
     sync::{Arc, Mutex, MutexGuard},
 };
 use storage::{Checkpoint, Mark};
-use tokio::task::{self, JoinSet};
+use tokio::task;
+
+mod collection;
+pub(crate) use collection::{Edit, Edited};
 
 pub(crate) type SavedJob = (Checkpoint, Vec<Mark>);
 pub(crate) type Launch = (Job, Client);
@@ -28,6 +31,8 @@ struct Selection {
 
 pub(crate) struct Prepared {
     client: Client,
+    mode: PaintMode,
+    review: Vec<ImageStatus>,
     config: Config,
     board: Board,
     preview: Arc<Preview>,
@@ -108,7 +113,9 @@ fn restore_candidate(saved: &Checkpoint, board: &Board) -> Result<Candidate> {
         ..Candidate::default()
     };
     for &pixel in &saved.pixels {
-        validate_target(pixel, origin, saved.size)?;
+        if saved.images.is_empty() {
+            validate_target(pixel, origin, saved.size)?;
+        }
         tally_target(board, pixel, &mut candidate)?;
     }
     Ok(candidate)
@@ -165,15 +172,39 @@ impl Prepared {
         if saved.request.dry_run {
             simulate(&mut board, &saved, &marks)?;
         }
+        Self::on_board(client, config, board, (saved, marks))
+    }
+
+    fn on_board(
+        client: Client,
+        config: Config,
+        board: Board,
+        (saved, marks): SavedJob,
+    ) -> Result<Self> {
+        ensure!(
+            saved.board_size == (board.width, board.height) && saved.ends_at == config.ends_at,
+            "Canvas event changed · prepare a new placement"
+        );
         let preview = Arc::new(restore_preview(&saved, &board)?);
+        let review = Job::preview(&saved, &marks, &board);
         Ok(Self {
             client,
+            mode: saved
+                .images
+                .first()
+                .map_or(PaintMode::Once, |layer| layer.mode),
+            review,
             config,
             board,
             preview,
             targets: Vec::new(),
             resume: Some((saved, marks)),
         })
+    }
+
+    async fn refresh(client: Client, saved: SavedJob) -> Result<Self> {
+        let (config, board) = client.snapshot().await?;
+        task::spawn_blocking(move || Self::on_board(client, config, board, saved)).await?
     }
 
     fn checkpoint(&mut self, index: usize, name: &str, endpoint: String) -> Result<Checkpoint> {
@@ -195,6 +226,7 @@ impl Prepared {
             request,
             author: author(artist).map_err(Error::msg)?,
             pixels: mem::take(pixels),
+            images: Vec::new(),
         })
     }
 
@@ -202,7 +234,8 @@ impl Prepared {
         let (saved, marks) = if let Some(recovered) = self.resume.take() {
             recovered
         } else {
-            let saved = self.checkpoint(index, name, endpoint)?;
+            let mut saved = self.checkpoint(index, name, endpoint)?;
+            saved.start_image(self.mode);
             let marks = vec![Mark::Open; saved.pixels.len()];
             (saved, marks)
         };
@@ -220,13 +253,15 @@ impl Prepared {
         Ok(prepared)
     }
 
-    async fn plan(client: Client, request: Request) -> Result<Self> {
+    async fn plan(client: Client, request: Request, mode: PaintMode) -> Result<Self> {
         let (config, board) = client.snapshot().await?;
         task::spawn_blocking(move || {
             let _render = render_guard()?;
             let (preview, targets) = paint_image::plan(&request, &board)?;
             Ok(Self {
                 client,
+                mode,
+                review: Vec::new(),
                 config,
                 board,
                 preview: Arc::new(preview),
@@ -270,7 +305,7 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn prepare(&mut self, mut request: Request) -> Result<()> {
+    fn prepare_mode(&mut self, mut request: Request, mode: PaintMode) -> Result<()> {
         ensure!(
             self.view.coordinator
                 && !self.conflict
@@ -284,12 +319,13 @@ impl Runtime {
         let client = self.client(&request)?;
         self.recovering = false;
         self.begin_prepare(&request);
-        let _task = self.pending.spawn(Prepared::plan(client, request));
+        let _task = self.pending.spawn(Prepared::plan(client, request, mode));
         Ok(())
     }
 
     fn begin_prepare(&mut self, request: &Request) {
         let dry = request.dry_run;
+        self.view.preview_id = self.view.preview_id.wrapping_add(1);
         if self.preview_origin.is_some() || dry {
             self.view.yes = false;
         }
@@ -307,11 +343,9 @@ impl Runtime {
     }
 
     pub(crate) fn abort_preview(&mut self) {
-        self.pending = JoinSet::new();
-        self.prepared = None;
+        self.dismiss_addition();
         self.recovering = false;
         self.pause_until = None;
-        self.view.preview = None;
         self.view.yes = false;
         self.view.synced = false;
         if let Some((phase, dry)) = self.preview_origin.take() {
@@ -378,14 +412,27 @@ impl Runtime {
     }
 
     pub(crate) fn preparation_done(&mut self, prepared: Result<Prepared>) -> Result<()> {
+        if self.view.adding && self.view.phase == Phase::Running {
+            return self.addition_ready(prepared);
+        }
         if self.view.phase != Phase::Preparing {
-            return Ok(());
+            return self.cancelled_proposal(prepared.as_ref().err());
         }
         let next = match prepared {
             Ok(next) => next,
             Err(error) => return self.preview_error(&error),
         };
         self.show_prepared(next)
+    }
+
+    fn cancelled_proposal(&mut self, failure: Option<&Error>) -> Result<()> {
+        if let Some(wait) = failure.and_then(canvas::retry_after) {
+            return self.backoff("Canvas HTTP 429 · rate limit", Some(wait));
+        }
+        if failure.is_some_and(canvas::forbidden) {
+            return self.stop_canvas("Canvas HTTP 403");
+        }
+        Ok(())
     }
 
     fn preview_error(&mut self, error: &Error) -> Result<()> {
@@ -413,6 +460,12 @@ impl Runtime {
             return Ok(());
         }
         self.show_preview(&next);
+        self.view.preview_modes = if next.review.is_empty() {
+            vec![next.mode]
+        } else {
+            next.review.iter().map(|image| image.mode).collect()
+        };
+        self.view.images.clone_from(&next.review);
         self.prepared = Some(next);
         if self.recovering {
             let recovery = self.start(0, true, false);
@@ -431,6 +484,7 @@ impl Runtime {
         self.view.synced = true;
         self.view.preview = Some(Arc::clone(&next.preview));
         if let Some((saved, _)) = &next.resume {
+            self.view.locked_author.clone_from(&saved.author);
             self.status(format!(
                 "Resume: review placement · author {}",
                 saved.author
@@ -545,6 +599,8 @@ impl Runtime {
         self.recovered_generation = self.recovering.then(|| job.generation());
         self.preview_origin = None;
         self.view.preview = None;
+        self.view.preview_modes.clear();
+        self.view.adding = false;
         self.view.phase = Phase::Stopped;
         self.view.resumable = true;
         self.job = Some(job);
@@ -598,6 +654,8 @@ mod tests {
         let preview = restore_preview(&target, &board)?.into();
         Ok(Prepared {
             client,
+            mode: model::PaintMode::Once,
+            review: Vec::new(),
             config,
             board,
             preview,

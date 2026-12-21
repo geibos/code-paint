@@ -215,6 +215,25 @@ fn timed_read(job: &mut Job) -> (Sender, Feed) {
     (sender, feed)
 }
 
+#[tokio::test]
+async fn a_review_cannot_reuse_a_timer_started_before_it_was_requested() {
+    let mut job = job();
+    let (sender, mut feed) = timed_read(&mut job);
+    feed.review();
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Background, "start fresh read");
+    assert!(!feed.take_review(), "old timer is not a repair check");
+    let permitted = feed.gate().start(None, async {}).await;
+    assert!(permitted.is_ok(), "other work can continue");
+    sender.try_send(Update::Pixel(TARGET)).expect("edit");
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "applied");
+    assert!(feed.take_review(), "new check merged");
+    assert!(!feed.take_review(), "only once");
+    assert!(!feed.take_refreshed(), "not a conflict barrier");
+    assert_eq!(job.on_board(), 1, "intervening edit wins over stale RGB");
+}
+
 fn painted() -> Board {
     let mut board = blank();
     board.rgb.fill(TARGET.rgb);

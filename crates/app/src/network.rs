@@ -461,7 +461,6 @@ impl Runtime {
     }
 
     pub(crate) fn cancel_leases(&mut self) {
-        self.power.release();
         self.executor.cancel();
         if !self.view.coordinator
             && let Some(link) = &self.link
