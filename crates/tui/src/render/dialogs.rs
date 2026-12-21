@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize as _},
     text::Line,
-    widgets::{Block, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use tui_input::Input;
 
@@ -48,6 +48,7 @@ pub(super) fn draw(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
                 placement(frame, snapshot, state, preview);
             }
         }
+        Page::Retry => retry(frame, snapshot),
         Page::Finish => finish(frame, snapshot),
     }
 }
@@ -60,18 +61,54 @@ fn help(frame: &mut Frame, state: &State) {
     }
 }
 
-fn finish(frame: &mut Frame, snapshot: &Snapshot) {
-    let area = popup(frame, "Finish and clear checkpoint?", (56, 7), CORAL);
-    let left = snapshot.unresolved;
-    let warning = format!("{left} unresolved. Resume will be unavailable.");
-    line(frame, row(area, 0), clean(&snapshot.job), TEXT);
-    line(frame, row(area, 1), warning, GOLD);
+fn checkpoint(frame: &mut Frame, snapshot: &Snapshot, title: &str) -> Rect {
+    let area = popup(frame, title, (84, 15), CORAL);
+    // The saved job description includes its original painter. snapshot.author
+    // can already be the nickname for the next job.
+    let description = if snapshot.job.is_empty() {
+        "Saved checkpoint"
+    } else {
+        &snapshot.job
+    };
+    let caption = Paragraph::new(clean(description)).wrap(Wrap { trim: false });
+    frame.render_widget(caption, middle(area, 0, 6));
+    let controls = middle(area, 7, 0);
+    let target = format!("Target  {}", clean(&snapshot.endpoint));
+    line(frame, row(controls, 0), target, SKY);
+    controls
+}
+
+fn retry(frame: &mut Frame, snapshot: &Snapshot) {
+    let area = checkpoint(frame, snapshot, "Live · Retry unresolved?");
+    let count = format!("Publish {} unresolved pixels again?", snapshot.unresolved);
+    line(frame, row(area, 1), count, GOLD);
+    let warning = "A previous write may already have succeeded.";
+    line(frame, row(area, 2), warning, CORAL);
     line(
         frame,
-        row(area, 3),
-        "Enter / Esc  No       y  Finish",
-        CORAL,
+        row(area, 4),
+        "Enter / Esc  No       y  Retry Live",
+        MINT,
     );
+}
+
+fn finish(frame: &mut Frame, snapshot: &Snapshot) {
+    let mode = if snapshot.dry_run { "Dry Run" } else { "Live" };
+    let title = format!("{mode} · Finish and clear checkpoint?");
+    let area = checkpoint(frame, snapshot, &title);
+    let (passed, total) = (snapshot.passed, snapshot.total);
+    let remaining = total.saturating_sub(passed);
+    let progress = if total == 0 {
+        "Progress unavailable".into()
+    } else {
+        format!("{passed}/{total} passed   {remaining} remaining")
+    };
+    let unresolved = format!("Unresolved: {}", snapshot.unresolved);
+    line(frame, row(area, 1), progress, GOLD);
+    line(frame, row(area, 2), unresolved, TEXT);
+    let warning = "Resume will be unavailable.";
+    line(frame, row(area, 3), warning, CORAL);
+    line(frame, row(area, 5), "Enter / Esc  No       y  Finish", MINT);
 }
 
 fn hint(frame: &mut Frame, area: Rect, state: &State, default: &str) {

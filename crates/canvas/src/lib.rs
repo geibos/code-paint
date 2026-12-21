@@ -59,6 +59,10 @@ pub enum Reply {
 pub enum Update {
     /// The subscription is active. Start the snapshot now and buffer following changes.
     Connected,
+    /// The server forbade the handshake. Stop instead of reconnecting.
+    Forbidden,
+    /// Wait at least this long before reconnecting or issuing further requests.
+    Limited(Duration),
     /// Replace this pixel.
     Pixel(Pixel),
     /// Discard cached state and fetch another snapshot.
@@ -162,6 +166,7 @@ impl Client {
     }
 
     /// Subscribe in the current Tokio runtime. Wait for [`Update::Connected`] before syncing.
+    /// Drain the channel even after closure: a failed handshake may carry a terminal refusal.
     /// A closed channel invalidates both the subscription and any in-flight snapshot.
     ///
     /// # Panics

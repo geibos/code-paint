@@ -4,13 +4,17 @@ use core::{fmt, net::SocketAddr, time::Duration};
 use futures_util::{SinkExt as _, StreamExt as _};
 use hex::FromHex;
 use model::{Board, Challenge, Pixel};
-use reqwest::{Client, Response, StatusCode, header::RETRY_AFTER, redirect, retry};
+use reqwest::{
+    Client, Response, StatusCode,
+    header::{HeaderMap, RETRY_AFTER},
+    redirect, retry,
+};
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 use tokio::{sync::mpsc, time::timeout};
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
+    tungstenite::{Error as SocketError, Message, protocol::WebSocketConfig},
 };
 
 const MAX_JSON: usize = 16 * 1024;
@@ -130,7 +134,7 @@ impl Remote {
     async fn get(&self, path: &str) -> Result<Response> {
         let response = self.http.get(format!("{}/{path}", self.api)).send().await?;
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            bail!(Throttled(retry_delay(&response)));
+            bail!(Throttled(retry_delay(response.headers())));
         }
         if response.status() == StatusCode::FORBIDDEN {
             bail!(Forbidden(denial_reason(response).await));
@@ -210,7 +214,10 @@ impl Remote {
     pub(super) async fn listen(&self, sender: &mpsc::Sender<Update>) -> Result<()> {
         let config = socket_limits();
         let connect = connect_async_with_config(self.websocket.as_str(), Some(config), false);
-        let (mut socket, _) = timeout(CONNECT, connect).await??;
+        let (mut socket, _) = match timeout(CONNECT, connect).await? {
+            Ok(pair) => pair,
+            Err(error) => return handshake_failed(error, sender),
+        };
         sender.try_send(Update::Connected)?;
         while let Some(message) = timeout(IDLE, socket.next()).await? {
             match message? {
@@ -218,9 +225,7 @@ impl Remote {
                 Message::Ping(_) => timeout(CONNECT, socket.flush()).await??,
                 Message::Pong(_) => {}
                 Message::Close(_) => break,
-                Message::Binary(_) | Message::Frame(_) => {
-                    bail!("Unexpected Canvas websocket frame")
-                }
+                Message::Binary(_) | Message::Frame(_) => bail!("Expected Canvas text frame"),
             }
         }
         Ok(())
@@ -293,10 +298,24 @@ async fn classify(response: Response) -> Result<Reply> {
         )),
         StatusCode::FORBIDDEN => Reply::Closed(denial_reason(response).await),
         StatusCode::CONFLICT => Reply::Conflict,
-        StatusCode::TOO_MANY_REQUESTS => Reply::Limited(retry_delay(&response)),
+        StatusCode::TOO_MANY_REQUESTS => Reply::Limited(retry_delay(response.headers())),
         status if status.is_server_error() => Reply::Server(status.as_u16()),
         status => bail!("Unexpected Canvas paint status: {status}"),
     })
+}
+
+fn handshake_failed(error: SocketError, sender: &mpsc::Sender<Update>) -> Result<()> {
+    if let SocketError::Http(response) = &error {
+        let refusal = match response.status() {
+            StatusCode::FORBIDDEN => Update::Forbidden,
+            StatusCode::TOO_MANY_REQUESTS => Update::Limited(retry_delay(response.headers())),
+            _ => return Err(error.into()),
+        };
+        // This is the first and only message; dropping the sender preserves the queued refusal.
+        sender.try_send(refusal)?;
+        return Ok(());
+    }
+    Err(error.into())
 }
 
 fn socket_limits() -> WebSocketConfig {
@@ -373,9 +392,8 @@ fn reason(bytes: &[u8], fallback: &str) -> String {
     }
 }
 
-fn retry_delay(response: &Response) -> Duration {
-    let retry_header = response
-        .headers()
+fn retry_delay(headers: &HeaderMap) -> Duration {
+    let retry_header = headers
         .get(RETRY_AFTER)
         .and_then(|header| header.to_str().ok());
     if let Some(raw) = retry_header {

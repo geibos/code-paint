@@ -20,6 +20,8 @@ pub(super) enum Action {
     Wait,
     Refresh,
     Ready,
+    Forbidden,
+    Limited(Duration),
     Disconnected,
 }
 
@@ -74,6 +76,10 @@ impl Feed {
     }
 
     pub(super) fn poll(&mut self, job: &mut Job) -> Action {
+        // Refused handshakes enqueue one terminal event before dropping the sender.
+        if matches!(self.state, State::Connecting(_)) {
+            return self.replay(job);
+        }
         if self.stream.is_closed() {
             return Action::Disconnected;
         }
@@ -85,9 +91,6 @@ impl Feed {
                 }
                 self.state = State::Live(Instant::now());
             }
-            State::Connecting(started) if started.elapsed() >= CONNECT_TIMEOUT => {
-                return Action::Disconnected;
-            }
             State::Live(started) if started.elapsed() >= REFRESH_INTERVAL => self.invalidate(),
             State::Connecting(_) | State::Invalid | State::Live(_) => {}
         }
@@ -98,6 +101,8 @@ impl Feed {
         for _ in 0..UPDATE_BUDGET {
             match self.stream.try_recv() {
                 Ok(Update::Connected | Update::Reload) => self.invalidate(),
+                Ok(Update::Forbidden) => return Action::Forbidden,
+                Ok(Update::Limited(wait)) => return Action::Limited(wait),
                 Ok(Update::Pixel(pixel)) => {
                     let _observed = self.take_unobserved(pixel);
                     job.observe(pixel);
@@ -111,6 +116,9 @@ impl Feed {
 
     fn caught_up(&mut self, job: &Job) -> Action {
         match self.state {
+            State::Connecting(started) if started.elapsed() >= CONNECT_TIMEOUT => {
+                Action::Disconnected
+            }
             State::Live(_) => {
                 self.consecutive_reads = 0;
                 Action::Ready

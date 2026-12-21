@@ -1,5 +1,6 @@
 use crate::{
     Options,
+    control::describe,
     executor::{Completion, Executor},
     paint::Pipeline,
     prepare::Prepared,
@@ -15,7 +16,11 @@ use std::{
     net::Ipv4Addr,
     time::{Duration, Instant},
 };
-use storage::Store;
+use storage::{Mark, Store};
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;
 use tokio::{
     signal,
     sync::{mpsc, watch},
@@ -155,15 +160,18 @@ impl Runtime {
     }
 }
 
+fn saved_author(options: &Options, store: &Store) -> Result<String> {
+    if let Some(chosen) = &options.name {
+        store.set("author", chosen)?;
+        return Ok(chosen.clone());
+    }
+    Ok(store.get("author")?.unwrap_or_default())
+}
+
 fn initial_view(options: &Options, store: &Store, local_node: &Node) -> Result<Snapshot> {
     let coordinator = options.coordinator || options.dry_run;
-    let author = if let Some(chosen) = &options.name {
-        store.set("author", chosen)?;
-        chosen.clone()
-    } else {
-        store.get("author")?.unwrap_or_default()
-    };
-    Ok(Snapshot {
+    let author = saved_author(options, store)?;
+    let mut view = Snapshot {
         coordinator,
         name: local_node.name.clone(),
         author,
@@ -171,11 +179,43 @@ fn initial_view(options: &Options, store: &Store, local_node: &Node) -> Result<S
         dry_only: options.dry_run,
         dry_run: options.dry_run,
         yes: options.yes,
-        resumable: coordinator && store.unfinished()?,
         nodes: vec![local_node.clone()],
         ..Snapshot::default()
-    })
+    };
+    if coordinator {
+        load_progress(store, &mut view)?;
+    }
+    Ok(view)
 }
+
+fn load_progress(store: &Store, view: &mut Snapshot) -> Result<()> {
+    let Some((saved, marks)) = store.load()? else {
+        return Ok(());
+    };
+    let mode = if saved.request.dry_run {
+        "Dry Run"
+    } else {
+        "Live"
+    };
+    view.job = format!("{mode} · {}", describe(&saved)?);
+    view.resumable = true;
+    count_progress(view, &marks);
+    Ok(())
+}
+
+fn count_progress(view: &mut Snapshot, marks: &[Mark]) {
+    view.total = marks.len();
+    for mark in marks {
+        match mark {
+            Mark::Accepted => view.accepted = view.accepted.saturating_add(1),
+            Mark::Matched => view.matched = view.matched.saturating_add(1),
+            Mark::Pending | Mark::Unresolved => view.unresolved = view.unresolved.saturating_add(1),
+            Mark::Open | Mark::Budget { .. } => (),
+        }
+    }
+    view.passed = view.matched.saturating_add(view.accepted);
+}
+
 fn initial_endpoint(options: &Options) -> Result<String> {
     if options.dry_run {
         return Ok("Offline simulation".to_owned());
@@ -259,13 +299,30 @@ impl Runtime {
                 let active = self.executor.finish(&key);
                 self.local_node.busy = self.executor.busy();
                 if active {
-                    self.return_batch(run?)?;
+                    match run {
+                        Ok(execution) => self.return_batch(execution)?,
+                        Err(error) => self.reject_batch(&error),
+                    }
                 } else {
                     self.advertise();
                 }
             }
         }
         Ok(())
+    }
+
+    fn reject_batch(&mut self, error: &anyhow::Error) {
+        self.view.errors = self.view.errors.saturating_add(1);
+        let _ = self.deadlines.remove(&self.local_node.id);
+        if self.view.coordinator {
+            if let Some(job) = &mut self.job {
+                job.revoke(&self.local_node.id);
+            }
+        } else {
+            self.cancel_leases();
+        }
+        self.status(format!("Compute batch failed: {error:#}"));
+        self.advertise();
     }
 
     pub(crate) fn advertise(&mut self) {

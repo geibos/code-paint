@@ -369,6 +369,25 @@ async fn worker_reports_split_to_both_coordinators_and_stops() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn nonce_range_includes_u64_max_but_never_wraps() -> Result<()> {
+    let mut last = work(9);
+    last.start = u64::MAX;
+    last.attempts = 1;
+    let mut frame = wire::encode_assignment(1, &[last], LIMIT)?;
+    let (decoded, _) = wire::decode_assignment(frame.clone())?;
+    ensure!(decoded == [last], "final nonce rejected");
+    last.attempts = 2;
+    frame.items.first_mut().context("missing work")?.attempts = 2;
+    let outbound = wire::encode_assignment(1, &[last], LIMIT).is_err();
+    let inbound = wire::decode_assignment(frame).is_err();
+    ensure!(
+        outbound && inbound,
+        "overflow rejection: encode={outbound}, decode={inbound}"
+    );
+    Ok(())
+}
+
 type ChallengeParams = (u32, u32, u32);
 const MALFORMED: [ChallengeParams; 7] = [
     (0, 1, 1),

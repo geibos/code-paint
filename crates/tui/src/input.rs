@@ -16,6 +16,7 @@ pub(crate) enum Page {
     Settings,
     Preview,
     Confirm,
+    Retry,
     Finish,
 }
 
@@ -57,8 +58,30 @@ pub(crate) struct State {
 pub(crate) struct Confirmation {
     author: String,
     endpoint: String,
+    status: String,
+    job: String,
+    checkpoint: Checkpoint,
+}
+
+#[derive(PartialEq, Eq)]
+struct Checkpoint {
+    phase: Phase,
+    totals: [usize; 3],
+    mode: (bool, bool),
     resumable: bool,
-    resume: bool,
+    synced: bool,
+}
+
+impl Checkpoint {
+    const fn new(snapshot: &Snapshot) -> Self {
+        Self {
+            phase: snapshot.phase,
+            totals: [snapshot.total, snapshot.passed, snapshot.unresolved],
+            mode: (snapshot.dry_run, snapshot.dry_only),
+            resumable: snapshot.resumable,
+            synced: snapshot.synced,
+        }
+    }
 }
 
 impl Confirmation {
@@ -66,16 +89,19 @@ impl Confirmation {
         Self {
             author: snapshot.author.clone(),
             endpoint: snapshot.endpoint.clone(),
-            resumable: snapshot.resumable,
-            resume: recovery(snapshot),
+            status: snapshot.status.clone(),
+            job: snapshot.job.clone(),
+            checkpoint: Checkpoint::new(snapshot),
         }
     }
 
     fn matches(&self, snapshot: &Snapshot) -> bool {
         self.author == snapshot.author
             && self.endpoint == snapshot.endpoint
-            && self.resumable == snapshot.resumable
-            && self.resume == recovery(snapshot)
+            && self.status == snapshot.status
+            && self.job == snapshot.job
+            && self.checkpoint == Checkpoint::new(snapshot)
+            && snapshot.coordinator
     }
 }
 
@@ -126,7 +152,6 @@ const fn control(snapshot: &Snapshot, code: Key) -> Option<Action> {
         (Phase::Running | Phase::Paused, Key::Char('x')) => Some(Action::Stop),
         (Phase::Stopped | Phase::Paused, Key::Char('r' | ' ')) => Some(Action::Resume),
         (Phase::Idle, Key::Char('r' | ' ')) if snapshot.resumable => Some(Action::Resume),
-        (Phase::Finished, Key::Char('t')) if snapshot.unresolved > 0 => Some(Action::Retry),
         (Phase::Preparing, Key::Esc) => Some(Action::CancelPreview),
         (Phase::Conflict, Key::Char('j')) => Some(Action::Join),
         _ => None,
@@ -195,7 +220,7 @@ impl State {
             }
             self.edit = None;
         }
-        if self.page == Page::Finish && !snapshot.resumable && snapshot.unresolved == 0 {
+        if matches!(self.page, Page::Retry | Page::Finish) && !self.confirmed_target(snapshot) {
             self.page = Page::Dashboard;
         }
     }
@@ -217,7 +242,7 @@ impl State {
         }
     }
 
-    fn confirmed_target(&self, snapshot: &Snapshot) -> bool {
+    pub(crate) fn confirmed_target(&self, snapshot: &Snapshot) -> bool {
         self.confirmation
             .as_ref()
             .is_some_and(|prior| prior.matches(snapshot))
@@ -268,7 +293,7 @@ impl State {
         if self.page == Page::Confirm {
             self.page = Page::Preview;
         }
-        if self.page == Page::Finish {
+        if matches!(self.page, Page::Retry | Page::Finish) {
             self.page = Page::Dashboard;
         }
     }
@@ -361,16 +386,38 @@ impl State {
             Page::Settings => return self.settings(snapshot, code),
             Page::Preview => return self.preview_key(snapshot, code),
             Page::Confirm => return self.confirm(snapshot, code),
-            Page::Finish => {
-                self.page = Page::Dashboard;
-                let pending = snapshot.resumable || snapshot.unresolved > 0;
-                if code == Key::Char('y') && can_edit(snapshot.phase) && pending {
-                    return Some(Action::Finish);
-                }
-            }
+            Page::Retry | Page::Finish => return self.checkpoint_action(snapshot, code),
             Page::Help => self.help(code),
             Page::Browser => self.choose(code),
         }
+        None
+    }
+
+    fn checkpoint_action(&mut self, snapshot: &Snapshot, code: Key) -> Option<Action> {
+        let retry = self.page == Page::Retry;
+        self.page = Page::Dashboard;
+        if code != Key::Char('y') || !self.confirmed_target(snapshot) {
+            return None;
+        }
+        if retry {
+            Some(Action::Retry)
+        } else {
+            Some(Action::Finish)
+        }
+    }
+
+    fn retry(&mut self, snapshot: &Snapshot) -> Option<Action> {
+        if snapshot.phase != Phase::Finished || snapshot.unresolved == 0 {
+            return None;
+        }
+        if snapshot.dry_only && !snapshot.dry_run {
+            return None;
+        }
+        self.confirmation = Some(Confirmation::new(snapshot));
+        if snapshot.dry_run {
+            return Some(Action::Retry);
+        }
+        self.page = Page::Retry;
         None
     }
 
@@ -392,6 +439,9 @@ impl State {
             return Some(Action::Calibrate);
         }
         if snapshot.coordinator {
+            if code == Key::Char('t') {
+                return self.retry(snapshot);
+            }
             if let Some(command) = control(snapshot, code) {
                 return Some(command);
             }
@@ -412,6 +462,7 @@ impl State {
             (Key::Char('n'), _) => self.edit_field(Field::Name, snapshot),
             (Key::Char('d'), true) => self.mode(snapshot),
             (Key::Char('f'), true) if snapshot.resumable || snapshot.unresolved > 0 => {
+                self.confirmation = Some(Confirmation::new(snapshot));
                 self.page = Page::Finish;
             }
             _ => {}

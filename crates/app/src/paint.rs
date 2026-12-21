@@ -218,6 +218,8 @@ impl Runtime {
                 self.view.reconnects = self.view.reconnects.saturating_add(1);
                 self.backoff("Canvas stream disconnected", None)?;
             }
+            Action::Forbidden => self.stop_canvas("Canvas WebSocket forbidden (HTTP 403)")?,
+            Action::Limited(wait) => self.backoff("Canvas WebSocket rate limit", Some(wait))?,
             Action::Refresh => pipe.refresh(),
             Action::Wait | Action::Ready => {}
         }

@@ -112,12 +112,17 @@ impl Session {
         // poll() can span an engine update. Bind approval to the frame the user
         // saw, and hold the watch read lock only through the nonblocking enqueue.
         let latest = self.snapshots.borrow();
-        if matches!(command, Action::Start { .. }) && !same_target(&self.snapshot, &latest) {
-            self.state.notice = "Target changed. Review before starting.".into();
+        let changed =
+            matches!(command, Action::Start { .. }) && !same_target(&self.snapshot, &latest);
+        let checkpoint = matches!(command, Action::Retry | Action::Finish);
+        if changed || (checkpoint && !self.state.confirmed_target(&latest)) {
+            self.state.notice = "Job changed. Review before continuing.".into();
             return false;
         }
         let quit = matches!(command, Action::Quit);
-        match self.actions.try_send(command) {
+        let sent = self.actions.try_send(command);
+        drop(latest);
+        match sent {
             Ok(()) => quit,
             Err(mpsc::error::TrySendError::Closed(_)) => true,
             Err(mpsc::error::TrySendError::Full(rejected)) => {

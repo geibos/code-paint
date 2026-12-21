@@ -141,11 +141,21 @@ fn check_work(batch: &[Work]) -> Result<()> {
             "mixed generation or duplicate work"
         );
         ensure!(valid_challenge(work.challenge), "invalid challenge");
-        ensure!(
-            (1..=4096).contains(&work.attempts),
-            "invalid attempt budget"
-        );
+        check_range(work)?;
     }
+    Ok(())
+}
+
+fn check_range(work: &Work) -> Result<()> {
+    ensure!(
+        (1..=4096).contains(&work.attempts),
+        "invalid attempt budget"
+    );
+    let last_offset = u64::from(work.attempts.saturating_sub(1));
+    ensure!(
+        work.start.checked_add(last_offset).is_some(),
+        "nonce range overflows u64"
+    );
     Ok(())
 }
 

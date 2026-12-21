@@ -5,7 +5,7 @@ use model::{Action, Order, Phase};
 use std::time::Instant;
 use storage::Checkpoint;
 
-fn describe(saved: &Checkpoint) -> Result<String> {
+pub(crate) fn describe(saved: &Checkpoint) -> Result<String> {
     let (left, top) = saved
         .request
         .position

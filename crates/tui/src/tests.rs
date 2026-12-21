@@ -318,6 +318,7 @@ fn finish_is_explicit_and_retry_requires_unresolved_pixels() {
     let mut user = Operator::new(Snapshot {
         coordinator: true,
         phase: Phase::Finished,
+        dry_run: true,
         ..Snapshot::default()
     });
     assert!(user.key('t').is_none());
@@ -327,6 +328,82 @@ fn finish_is_explicit_and_retry_requires_unresolved_pixels() {
     assert!(user.press(Key::Enter).is_none());
     assert!(user.key('f').is_none());
     assert!(matches!(user.key('y'), Some(Action::Finish)));
+}
+
+#[test]
+fn live_retry_requires_manual_consent_even_with_yes() -> Result<()> {
+    let mut user = Operator::new(finished_live());
+    for cancel in [Key::Esc, Key::Enter] {
+        ensure!(user.key('t').is_none());
+        let screen = user.screen(50, 15)?.text;
+        ensure!(screen.contains("tree.png") && screen.contains("Painter"));
+        ensure!(screen.contains("2 unresolved") && screen.contains("Live"));
+        ensure!(user.press(cancel).is_none());
+        ensure!(user.key('y').is_none());
+    }
+    ensure!(user.key('t').is_none());
+    ensure!(matches!(user.key('y'), Some(Action::Retry)));
+    Ok(())
+}
+
+fn finished_live() -> Snapshot {
+    Snapshot {
+        job: "tree.png · 3×4 at 23,42 · Progressive · Painter".into(),
+        author: "NextName".into(),
+        endpoint: "localhost".into(),
+        dry_run: false,
+        yes: true,
+        resumable: true,
+        phase: Phase::Finished,
+        ..running()
+    }
+}
+
+#[test]
+fn changed_checkpoint_or_retry_count_invalidates_the_prompt() {
+    for command in ['t', 'f'] {
+        let mut user = Operator::new(finished_live());
+        assert!(user.key(command).is_none());
+        user.snapshot.unresolved = 1;
+        user.state.sync(&user.snapshot);
+        user.snapshot.unresolved = 2;
+        user.state.sync(&user.snapshot);
+        assert!(user.key('y').is_none());
+        assert!(user.key(command).is_none());
+        user.snapshot.job = "replacement.jpg".into();
+        assert!(user.key('y').is_none());
+    }
+}
+
+#[test]
+fn changed_job_during_poll_cannot_be_retried_or_deleted() {
+    for command in ['t', 'f'] {
+        let (sender, view) = watch::channel(finished_live());
+        let (commands, mut received) = mpsc::channel(2);
+        let mut session = Session::new(view, commands);
+        assert!(!session.dispatch(event(Key::Char(command))));
+        sender.send_modify(|active| active.job = "replacement.jpg".into());
+        assert!(!session.dispatch(event(Key::Char('y'))));
+        assert!(received.try_recv().is_err());
+    }
+}
+
+#[test]
+fn finish_distinguishes_outstanding_from_unresolved() -> Result<()> {
+    let snapshot = Snapshot {
+        phase: Phase::Stopped,
+        unresolved: 0,
+        ..finished_live()
+    };
+    let mut user = Operator::new(snapshot);
+    ensure!(user.key('f').is_none());
+    let text = user.screen(50, 15)?.text;
+    ensure!(text.contains("tree.png") && text.contains("Painter"));
+    ensure!(text.contains("3 remaining") && text.contains("7/10"));
+    ensure!(text.contains("Live") && text.contains("Resume"));
+    ensure!(user.press(Key::Esc).is_none());
+    ensure!(user.key('y').is_none());
+    Ok(())
 }
 
 #[test]

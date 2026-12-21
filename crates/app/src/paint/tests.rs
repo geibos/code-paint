@@ -1,7 +1,7 @@
-use super::{Gate, Pipeline, Receipt};
+use super::{Feed, Gate, Pipeline, Receipt};
 use crate::Runtime;
 use anyhow::{Context as _, Result, ensure};
-use canvas::{Client, Reply};
+use canvas::{Client, Reply, Update};
 use core::{
     future::poll_fn,
     pin::pin,
@@ -13,6 +13,54 @@ use engine::{Job, Solution};
 use model::{Board, Challenge, Phase, Pixel};
 use std::{path::Path, sync::Arc, time::Instant};
 use storage::{Checkpoint, Mark, Store};
+use tokio::sync::mpsc;
+
+fn refused_handshake(update: Update) -> Result<Runtime> {
+    let mut app = pending_pair()?;
+    let (sender, receiver) = mpsc::channel(1);
+    sender.try_send(update)?;
+    drop(sender);
+    app.pipeline.as_mut().context("active pipeline")?.feed = Feed::new(receiver);
+    app.tick()?;
+    Ok(app)
+}
+
+#[tokio::test]
+async fn closed_ws_after_forbidden_handshake_cannot_schedule_reconnect() -> Result<()> {
+    let app = refused_handshake(Update::Forbidden)?;
+    ensure!(
+        app.view.phase == Phase::Stopped,
+        "HTTP 403 must stop the pass"
+    );
+    ensure!(app.pause_until.is_none(), "no automatic retry after a ban");
+    ensure!(
+        app.view.status.contains("403"),
+        "operator needs the refusal reason"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_ws_after_rate_limit_preserves_the_server_deadline() -> Result<()> {
+    let wait = Duration::from_secs(120);
+    let before = Instant::now();
+    let app = refused_handshake(Update::Limited(wait))?;
+    let deadline = app.limited_until.context("global sender deadline")?;
+    ensure!(
+        deadline.saturating_duration_since(before) >= wait,
+        "full Retry-After"
+    );
+    ensure!(app.view.phase == Phase::Paused, "WS throttled");
+    ensure!(
+        app.pause_until >= Some(deadline),
+        "automatic recovery respects the limit"
+    );
+    ensure!(
+        app.ensure_rate_limit().is_err(),
+        "manual resume is also blocked"
+    );
+    Ok(())
+}
 
 fn pair() -> Checkpoint {
     let first = Pixel {

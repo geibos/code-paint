@@ -70,13 +70,30 @@ async fn skipped_epochs_match_regular_reads() -> Result<()> {
 
 #[tokio::test]
 async fn rejected_handshake_never_signals_ready() -> Result<()> {
-    let app = Router::new().route("/api/ws", get(async || StatusCode::FORBIDDEN));
+    let app = Router::new().route("/api/ws", get(async || StatusCode::SERVICE_UNAVAILABLE));
     let server = Server::start(Some(app)).await?;
     let mut stream = server.client.listen();
     ensure!(
         timeout(DEADLINE, stream.recv()).await?.is_none(),
         "premature ready"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn handshake_refusal_is_delivered_once_before_disconnect() -> Result<()> {
+    let wait = Update::Limited(Duration::from_secs(123));
+    for (status, expected) in [
+        (StatusCode::FORBIDDEN, Update::Forbidden),
+        (StatusCode::TOO_MANY_REQUESTS, wait),
+    ] {
+        let server = Server::start(Some(denied("/api/ws", status))).await?;
+        let mut stream = server.client.listen();
+        let first = timeout(DEADLINE, stream.recv()).await?;
+        ensure!(first == Some(expected), "missing refusal for {status}");
+        let last = timeout(DEADLINE, stream.recv()).await?;
+        ensure!(last.is_none(), "unexpected event after handshake refusal");
+    }
     Ok(())
 }
 
