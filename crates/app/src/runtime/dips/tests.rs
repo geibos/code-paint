@@ -66,6 +66,26 @@ fn check_drop_details(line: &str) {
 }
 
 #[test]
+fn stalled_slots_track_time_without_completions_not_idle_time() {
+    let mut view = running();
+    let mut meter = Dips::default();
+    let start = Instant::now();
+    view.http.pricing.slots.limit = 256;
+    view.http.publish.slots.limit = 128;
+    view.http.pricing.slots.used = 256;
+    meter.sample(start, &mut view);
+    view.http.publish.slots.used = 20;
+    meter.sample(start + Duration::from_millis(500), &mut view);
+    view.http.publish.total = 1;
+    meter.sample(start + Duration::from_millis(800), &mut view);
+    view.accepted_ps = 0.0;
+    meter.sample(start + Duration::from_secs(1), &mut view);
+    let line = &view.drops[0];
+    assert!(line.contains("price 256/256 quiet 1000ms"), "{line}");
+    assert!(line.contains("POST 20/128 quiet 200ms"), "{line}");
+}
+
+#[test]
 fn only_uncertain_posts_left_still_explains_a_dip() {
     let mut meter = Dips::default();
     let mut view = running();

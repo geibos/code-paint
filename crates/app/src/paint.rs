@@ -152,6 +152,11 @@ impl Pipeline {
         }
     }
 
+    pub(crate) fn start_live_http(&mut self) {
+        self.window.start_live();
+        self.posts.start_live();
+    }
+
     /// cancel-safe: yes; `JoinSet::join_next` leaves every unreceived completion queued.
     pub(crate) async fn next(source: Option<&mut Self>) -> Result<Ready> {
         let Some(pipeline) = source else {

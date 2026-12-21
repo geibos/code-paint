@@ -13,6 +13,7 @@ mod tests;
 
 const INTERVAL: Duration = Duration::from_secs(1);
 const COOLDOWN: u8 = 15;
+const LIVE_START: usize = 256;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Demand {
@@ -72,6 +73,10 @@ impl HttpWindow {
             cooldown: 0,
             quiet: 0,
         }
+    }
+
+    pub(super) fn start_live(&mut self) {
+        self.limit = LIVE_START.clamp(self.floor, self.ceiling);
     }
 
     pub(super) const fn limit(&self) -> usize {

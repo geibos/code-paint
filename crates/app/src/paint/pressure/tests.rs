@@ -23,6 +23,18 @@ fn next(start: Instant) -> Instant {
 }
 
 #[test]
+fn live_start_respects_socket_budget_and_can_back_off_below_start() {
+    for (ceiling, initial, reduced) in [(8, 8, 8), (180, 180, 90), (1024, 256, 128)] {
+        let mut window = HttpWindow::new(64, ceiling);
+        window.start_live();
+        assert_eq!(window.limit(), initial, "respect the descriptor budget");
+        let fault = next(window.since);
+        fail_transport(&mut window, fault);
+        assert_eq!(window.limit(), reduced, "startup must not raise the floor");
+    }
+}
+
+#[test]
 fn sustained_http_pressure_grows_as_long_as_throughput_improves() {
     let mut window = prices();
     let mut now = Instant::now();

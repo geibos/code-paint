@@ -10,6 +10,37 @@ pub(crate) struct Dips {
     start: Option<Instant>,
     second: Option<u64>,
     previous: Option<Reading>,
+    price: Silence,
+    post: Silence,
+}
+
+#[derive(Default)]
+struct Silence {
+    total: u64,
+    since: Option<Instant>,
+}
+
+impl Silence {
+    const fn observe(&mut self, now: Instant, request: &RequestStats) {
+        self.since = match (request.slots.used, self.since) {
+            (0, _) => None,
+            (_, Some(start)) if self.total == request.total => Some(start),
+            _ => Some(now),
+        };
+        self.total = request.total;
+    }
+
+    fn describe(&self, line: &mut String, now: Instant, request: &RequestStats) {
+        let used = request.slots.used;
+        let limit = request.slots.limit;
+        let _ = write!(line, " {used}/{limit}");
+        if let Some(start) = self.since
+            && start < now
+        {
+            let millis = now.saturating_duration_since(start).as_millis();
+            let _ = write!(line, " quiet {millis}ms");
+        }
+    }
 }
 
 struct Reading {
@@ -41,25 +72,41 @@ impl Dips {
 
     pub(super) fn sample(&mut self, now: Instant, view: &mut Snapshot) {
         if view.phase != Phase::Running {
+            self.price.since = None;
+            self.post.since = None;
             self.suspend(now, view);
             return;
         }
+        self.price.observe(now, &view.http.pricing);
+        self.post.observe(now, &view.http.publish);
+        self.sample_running(now, view);
+    }
+
+    fn sample_running(&mut self, now: Instant, view: &mut Snapshot) {
         let resumed = self.start.is_some() && self.second.is_none();
         let start = *self.start.get_or_insert(now);
         let second = now.saturating_duration_since(start).as_secs();
         if self.second.replace(second) == Some(second) {
             return;
         }
-        if !has_work(view) {
-            self.previous = None;
-            return;
-        }
         // On resume, counters are fresh but the rate can predate the pause.
-        let current = Reading::capture(view, (!resumed).then_some(view.accepted_ps));
-        if let Some(previous) = &self.previous {
-            previous.compare(second, view, &current);
+        let current =
+            has_work(view).then(|| Reading::capture(view, (!resumed).then_some(view.accepted_ps)));
+        if let (Some(previous), Some(reading)) = (&self.previous, &current)
+            && let Some(mut line) = previous.drop_header(second, view.accepted_ps, reading)
+        {
+            self.describe_slots(now, view, &mut line);
+            previous.describe(&mut line, view, reading);
+            record(view, line);
         }
-        self.previous = Some(current);
+        self.previous = current;
+    }
+
+    fn describe_slots(&self, now: Instant, view: &Snapshot, line: &mut String) {
+        line.push_str(" · price");
+        self.price.describe(line, now, &view.http.pricing);
+        line.push_str(" · POST");
+        self.post.describe(line, now, &view.http.publish);
     }
 
     // Backoff can interrupt a bucket before the next accepted rate exists.
@@ -140,25 +187,22 @@ impl Reading {
         }
     }
 
-    fn compare(&self, second: u64, view: &mut Snapshot, current: &Self) {
-        let Some(base) = self.accepted else { return };
-        let rate = view.accepted_ps;
+    fn drop_header(&self, second: u64, rate: f64, current: &Self) -> Option<String> {
+        let base = self.accepted?;
         // Ignore normal single-receipt jitter and changes of the active manifest.
         if base < 4.0 || rate > base * 0.5 || self.generation != current.generation {
-            return;
+            return None;
         }
-        let mut line = format!("+{second}s accepted {base:.0}→{rate:.0}/s");
-        self.describe_errors(&mut line, current.failures, current.errors);
-        self.describe_lan(&mut line, current);
-        describe_sync(
-            &mut line,
-            view,
-            current.refreshes.saturating_sub(self.refreshes),
-        );
-        backlog(&mut line, view);
-        self.price.describe(&mut line, "price", &current.price);
-        self.post.describe(&mut line, "POST", &current.post);
-        record(view, line);
+        Some(format!("+{second}s accepted {base:.0}→{rate:.0}/s"))
+    }
+
+    fn describe(&self, line: &mut String, view: &Snapshot, current: &Self) {
+        self.describe_errors(line, current.failures, current.errors);
+        self.describe_lan(line, current);
+        describe_sync(line, view, current.refreshes.saturating_sub(self.refreshes));
+        backlog(line, view);
+        self.price.describe(line, "price", &current.price);
+        self.post.describe(line, "POST", &current.post);
     }
 
     fn describe_errors(&self, line: &mut String, failures: [u64; 5], errors: u64) {

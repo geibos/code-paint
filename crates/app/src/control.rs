@@ -282,6 +282,12 @@ impl Runtime {
         if !self.recovering {
             self.recovered_generation = None;
             self.reset_counters()?;
+            if !self.view.dry_run {
+                self.pipeline
+                    .as_mut()
+                    .context("Missing Canvas connection")?
+                    .start_live_http();
+            }
         }
         self.flush()?;
         let saved = self.job.as_ref().context("No job prepared")?.saved();
