@@ -4,11 +4,13 @@ use model::{Challenge, Pixel};
 use protocol::{Frame, frame::Payload};
 use tokio::{
     task::yield_now,
-    time::{Instant, advance, pause, timeout},
+    time::{Instant, advance, pause, resume, timeout},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Streaming};
 use uuid::Uuid;
+
+mod prefetch;
 
 const LOCAL: Lan = Lan {
     address: Ipv4Addr::LOCALHOST,
@@ -74,7 +76,7 @@ pub(super) async fn leader(identity: &str) -> Result<(Link, Leader)> {
 async fn next(link: &mut Link) -> Result<Event> {
     timeout(LIMIT, async {
         loop {
-            let event = link.events.recv().await.context("link closed")?;
+            let event = link.recv().await.context("link closed")?;
             if !matches!(event, Event::Notice(_) | Event::Stats(_)) {
                 return Ok(event);
             }
@@ -247,7 +249,7 @@ async fn direct_conflict_revokes_without_reissuing() -> Result<()> {
     block(&mut coordinator, &discover, address).await?;
     cancelled(&mut worker).await?;
     ensure!(!queue(&coordinator, 12, LIMIT)?, "issued while blocked");
-    coordinator.commands.send(Command::Cancel).await?;
+    ensure!(coordinator.cancel(), "cancel not accepted");
     cancelled(&mut worker).await?;
     clear(&mut coordinator, &discover).await?;
     assign(&coordinator, &mut worker, 13).await
@@ -274,12 +276,7 @@ fn invalid_outcomes() -> [Outcome; 5] {
 
 #[test]
 fn duplicate_expired_and_unleased_results_are_rejected() -> Result<()> {
-    let deadline = Instant::now().checked_add(LIMIT).context("clock")?;
-    let mut lease = wire::Lease {
-        number: 1,
-        deadline,
-        work: vec![work(1), work(2)],
-    };
+    let mut lease = pair()?;
     ensure!(
         lease.accepts(&[outcome(1), outcome(2)]),
         "valid results rejected"
@@ -291,7 +288,30 @@ fn duplicate_expired_and_unleased_results_are_rejected() -> Result<()> {
         );
     }
     lease.deadline = Instant::now();
-    ensure!(!lease.accepts(&[outcome(1)]), "expired result accepted");
+    ensure!(
+        !lease.accepts(&[outcome(1), outcome(2)]),
+        "expired result accepted"
+    );
+    Ok(())
+}
+
+fn pair() -> Result<wire::Lease> {
+    Ok(wire::Lease {
+        number: 1,
+        deadline: Instant::now().checked_add(LIMIT).context("clock")?,
+        work: vec![work(1), work(2)],
+    })
+}
+
+#[test]
+fn results_must_be_a_full_ordered_batch() -> Result<()> {
+    let lease = pair()?;
+    for invalid in [vec![outcome(1)], vec![outcome(2), outcome(1)]] {
+        ensure!(
+            !lease.accepts(&invalid),
+            "accepted truncated or unordered results"
+        );
+    }
     Ok(())
 }
 
@@ -301,7 +321,7 @@ async fn incompatible_hello_is_rejected_before_online() -> Result<()> {
     let mut client = transport::client(LOCAL, address.addr).await?;
     let (sender, receiver) = mpsc::channel(2);
     let mut first = wire::hello(&node("worker"));
-    first.version = 99;
+    first.version = 1;
     sender.send(first).await?;
     let call = client.join(ReceiverStream::new(receiver));
     let status = timeout(LIMIT, call)
@@ -309,7 +329,7 @@ async fn incompatible_hello_is_rejected_before_online() -> Result<()> {
         .err()
         .context("incompatible stream accepted")?;
     ensure!(status.code() == Code::FailedPrecondition, "wrong rejection");
-    let event = timeout(LIMIT, coordinator.events.recv()).await?;
+    let event = timeout(LIMIT, coordinator.recv()).await?;
     ensure!(
         matches!(event,Some(Event::Notice(msg)) if msg.contains("version")),
         "operator was not warned"
@@ -325,7 +345,7 @@ async fn same_names_late_join_cancel_reconnect_and_return() -> Result<()> {
     online(&mut worker, "coordinator").await?;
     online(&mut coordinator, "worker").await?;
     assign(&coordinator, &mut worker, 1).await?;
-    coordinator.commands.send(Command::Cancel).await?;
+    ensure!(coordinator.cancel(), "cancel not accepted");
     cancelled(&mut worker).await?;
     assign(&coordinator, &mut worker, 2).await?;
     drop(worker);
@@ -336,9 +356,11 @@ async fn same_names_late_join_cancel_reconnect_and_return() -> Result<()> {
 }
 
 pub(super) async fn returns(coordinator: &mut Link, worker: Link) -> Result<()> {
-    for number in [1, 2, 3, 3] {
-        let batch = vec![outcome(number)];
-        worker.commands.send(Command::Return(batch)).await?;
+    for (number, accepted) in [(1, false), (2, false), (3, true), (3, false)] {
+        ensure!(
+            worker.return_batch(vec![outcome(number)]) == accepted,
+            "wrong lease accepted"
+        );
     }
     let event = next(coordinator).await?;
     ensure!(
@@ -430,7 +452,7 @@ async fn live_grpc_and_another_id_still_form_a_split_after_mdns_loss() -> Result
 }
 
 async fn reason(link: &mut Link, expected: &str) -> Result<()> {
-    let event = timeout(LIMIT, link.events.recv()).await?;
+    let event = timeout(LIMIT, link.recv()).await?;
     ensure!(
         matches!(event, Some(Event::Notice(message)) if message.contains(expected)),
         "missing disconnect reason: {expected}"
@@ -450,7 +472,7 @@ async fn repeated_failures_emit_a_single_join_notice() -> Result<()> {
     reason(&mut worker, "join failed").await?;
     observed(&discover, vec![unavailable]).await?;
     ensure!(
-        timeout(LIMIT, worker.events.recv()).await.is_err(),
+        timeout(LIMIT, worker.recv()).await.is_err(),
         "retry spammed the operator"
     );
     Ok(())
@@ -461,17 +483,7 @@ async fn silent_grpc_peer_is_removed_with_heartbeat_diagnostic() -> Result<()> {
     let (mut coordinator, address) = leader("coordinator").await?;
     let mut peer = raw(&address).await?;
     online(&mut coordinator, "worker").await?;
-    let ping = timeout(LIMIT, peer.stream.message()).await??;
-    ensure!(
-        matches!(
-            ping,
-            Some(Frame {
-                payload: Some(Payload::Ping(_)),
-                ..
-            })
-        ),
-        "missing heartbeat"
-    );
+    timeout(LIMIT, prefetch::ping(&mut peer)).await??;
     pause();
     advance(DEAD).await;
     offline(&mut coordinator).await?;
@@ -550,16 +562,14 @@ fn output_queue_consumes_lease_time() -> Result<()> {
     let cutoff = Instant::now()
         .checked_add(Duration::from_secs(1))
         .context("deadline")?;
-    let sent = transport::before_send(Ok((frame.clone(), Some(cutoff))))?;
+    let sent = transport::before_send(Ok((frame.clone(), Some(cutoff))))
+        .context("dropped live lease")??;
     ensure!(
         matches!(sent.payload,Some(Payload::Assign(work)) if work.ttl_ms<=1000),
         "worker received full TTL again"
     );
-    let late = transport::before_send(Ok((frame, Some(Instant::now()))))?;
-    ensure!(
-        matches!(late.payload, Some(Payload::Cancel(true))),
-        "expired queue entry issued"
-    );
+    let late = transport::before_send(Ok((frame, Some(Instant::now()))));
+    ensure!(late.is_none(), "late offer interfered with another lease");
     Ok(())
 }
 
@@ -574,7 +584,8 @@ async fn queued_lease_is_not_retargeted_to_new_stream() -> Result<()> {
     drop(first);
     offline(&mut coordinator).await?;
     let mut second = join(&mut coordinator, address).await?;
-    coordinator.commands.send(Command::Assign(pending)).await?;
+    let sender = coordinator.offers.as_ref().context("not coordinator")?;
+    sender.send(pending).await?;
     declined(&mut coordinator, 39).await?;
     assign(&coordinator, &mut second, 40).await
 }
@@ -596,19 +607,18 @@ async fn expired_and_busy_offers_are_explicitly_declined() -> Result<()> {
         !queue(&coordinator, 1, Duration::ZERO)?,
         "queued expired lease"
     );
+    let until = Clock::now().checked_add(LIMIT).context("deadline")?;
     let mut pending = coordinator
-        .offer(
-            "worker".into(),
-            vec![work(2)],
-            Clock::now().checked_add(LIMIT).context("deadline")?,
-        )
+        .offer("worker".into(), vec![work(2)], until)
         .context("no session")?;
     pending.until = Clock::now();
-    coordinator.commands.send(Command::Assign(pending)).await?;
+    let sender = coordinator.offers.as_ref().context("not coordinator")?;
+    sender.send(pending).await?;
     declined(&mut coordinator, 2).await?;
     assign(&coordinator, &mut worker, 3).await?;
-    ensure!(queue(&coordinator, 4, LIMIT)?, "offer not queued");
-    declined(&mut coordinator, 4).await
+    assign(&coordinator, &mut worker, 4).await?;
+    ensure!(queue(&coordinator, 5, LIMIT)?, "offer not queued");
+    declined(&mut coordinator, 5).await
 }
 
 async fn queued(link: &Link, count: usize) -> Result<()> {
@@ -709,19 +719,21 @@ async fn publication_is_fenced_before_conflict_is_dequeued() -> Result<()> {
 }
 
 #[tokio::test]
-async fn expiration_cancels_worker_without_a_control_frame() -> Result<()> {
+async fn expiration_retires_only_the_shorter_lease() -> Result<()> {
     let (mut coordinator, address) = leader("coordinator").await?;
     let mut worker = join(&mut coordinator, address).await?;
+    assign(&coordinator, &mut worker, 6).await?;
     ensure!(
-        queue(&coordinator, 7, Duration::from_millis(50))?,
+        queue(&coordinator, 7, Duration::from_secs(1))?,
         "lease declined"
     );
-    let work_event = next(&mut worker).await?;
-    ensure!(
-        matches!(work_event,Event::Assigned{items:batch,..} if batch==[work(7)]),
-        "no lease"
-    );
-    cancelled(&mut worker).await
+    prefetch::received(&mut worker, 7).await?;
+    pause();
+    advance(Duration::from_secs(2)).await;
+    prefetch::expired(&mut worker, 7).await?;
+    ensure!(worker.return_batch(vec![outcome(6)]), "lost live lease");
+    resume();
+    prefetch::result(&mut coordinator, 6).await
 }
 
 #[tokio::test]
@@ -735,15 +747,15 @@ async fn missing_multicast_is_diagnostic_not_fatal() -> Result<()> {
     let (announcements, _) = mpsc::channel(1);
     let fault = anyhow::anyhow!("multicast blocked");
     coordinator.discover(Err(fault), announcements, events);
-    let message = timeout(LIMIT, coordinator.events.recv()).await?;
+    let message = timeout(LIMIT, coordinator.recv()).await?;
     ensure!(
         matches!(message, Some(Event::Notice(msg)) if msg.contains("multicast")),
         "missing diagnostic"
     );
-    coordinator
-        .commands
-        .send(Command::Stats(node("first")))
-        .await?;
+    ensure!(
+        coordinator.advertise(node("first")),
+        "not accepting measurements"
+    );
     Ok(())
 }
 

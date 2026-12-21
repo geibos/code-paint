@@ -1,7 +1,7 @@
 use crate::{
-    CONNECT, Command, Engine, Event, HEARTBEAT, Lan, Leader, MAX_PEERS, Signal, Updates, VERSION,
+    CONNECT, DEAD, Engine, Event, HEARTBEAT, Lan, Leader, MAX_PEERS, Signal, Updates, VERSION,
     protocol::{self, frame::Payload},
-    transport::{self, Disconnect, Heartbeat},
+    transport::{self, Disconnect, Heartbeat, Tick, Timers},
     wire::{self, Lease},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -10,11 +10,14 @@ use std::{net::SocketAddr, sync::atomic::Ordering};
 use tokio::{
     sync::mpsc,
     task::JoinSet,
-    time::{self, Instant, MissedTickBehavior, timeout},
+    time::{self, Instant, timeout},
 };
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use tonic::Streaming;
 use uuid::Uuid;
+
+mod replies;
+pub(crate) use replies::Replies;
 
 struct Session {
     token: String,
@@ -22,7 +25,6 @@ struct Session {
     output: mpsc::Sender<protocol::Frame>,
     heartbeat: Heartbeat,
     last: u64,
-    active: Option<Lease>,
 }
 
 type Greeting = (String, Node);
@@ -67,18 +69,10 @@ impl Session {
             output,
             heartbeat: Heartbeat::default(),
             last: 0,
-            active: None,
         }
     }
 
-    fn send(&self, payload: Payload) -> Result<()> {
-        self.output
-            .try_send(wire::frame(&self.token, payload))
-            .context(Disconnect::Closed)?;
-        Ok(())
-    }
-
-    fn assign(&mut self, batch: protocol::Assignment) -> Result<Event> {
+    fn assign(&mut self, batch: protocol::Assignment, replies: &Replies) -> Result<Event> {
         let number = batch.lease;
         ensure!(number > self.last, "stale lease");
         let (work, ttl) = wire::decode_assignment(batch)?;
@@ -86,66 +80,71 @@ impl Session {
             .checked_add(ttl)
             .context("invalid deadline")?;
         self.last = number;
-        self.active = Some(Lease {
+        replies.register(Lease {
             number,
             deadline,
             work: work.clone(),
-        });
+        })?;
         Ok(Event::Assigned {
             items: work,
             until: deadline.into_std(),
         })
     }
 
-    fn receive(&mut self, leader: &str, frame: protocol::Frame) -> Result<Option<Event>> {
+    fn cancel(&mut self, through: u64, replies: &Replies) -> Result<Option<Event>> {
+        if through < self.last {
+            return Ok(None);
+        }
+        self.last = through;
+        replies.clear()?;
+        Ok(Some(Event::Assigned {
+            items: Vec::new(),
+            until: Instant::now().into_std(),
+        }))
+    }
+
+    fn stats(&self, leader: &str, peer: protocol::Peer, replies: &Replies) -> Result<Event> {
+        let mut node = wire::node(peer)?;
+        ensure!(node.id == leader, "coordinator ID changed");
+        node.job_active |= replies.earliest()?.is_some();
+        node.rtt_ms = self.heartbeat.rtt_ms();
+        Ok(Event::Stats(node))
+    }
+
+    fn receive(
+        &mut self,
+        leader: &str,
+        frame: protocol::Frame,
+        replies: &Replies,
+    ) -> Result<Option<Event>> {
         match wire::payload(frame, &self.token)? {
-            Payload::Assign(batch) => return self.assign(batch).map(Some),
-            Payload::Cancel(true) => return Ok(Some(self.cancel())),
-            Payload::Stats(peer) => {
-                let mut node = wire::node(peer)?;
-                ensure!(node.id == leader, "coordinator ID changed");
-                node.rtt_ms = self.heartbeat.rtt_ms();
-                return Ok(Some(Event::Stats(node)));
-            }
+            Payload::Assign(batch) => return self.assign(batch, replies).map(Some),
+            Payload::Expire(number) => return replies.expire(number),
+            Payload::Cancel(through) => return self.cancel(through, replies),
+            Payload::Stats(peer) => return self.stats(leader, peer, replies).map(Some),
             Payload::Ping(token) => self.heartbeat.respond(&self.output, token, |payload| {
                 wire::frame(&self.token, payload)
             })?,
             Payload::Pong(token) => self.heartbeat.pong(token)?,
-            Payload::Results(_) | Payload::Hello(_) | Payload::Cancel(false) => {
+            Payload::Results(_) | Payload::Hello(_) | Payload::Decline(_) => {
                 anyhow::bail!("unexpected coordinator message")
             }
         }
         Ok(None)
     }
 
-    fn cancel(&mut self) -> Event {
-        self.active = None;
-        Event::Assigned {
-            items: Vec::new(),
-            until: Instant::now().into_std(),
-        }
-    }
-
-    fn command(&mut self, engine: &mut Engine, command: Command) -> Result<()> {
-        match command {
-            Command::Stats(node) => engine.stats(node),
-            Command::Return(outcomes) => {
-                if let Some(lease) = &self.active
-                    && lease.accepts(&outcomes)
-                {
-                    self.send(wire::encode_results(lease.number, outcomes))?;
-                    self.active = None;
-                }
+    fn tick(&mut self, tick: Tick, engine: &mut Engine, warn: impl FnOnce(&Engine)) -> Result<()> {
+        let encode = |payload| wire::frame(&self.token, payload);
+        match tick {
+            Tick::Heartbeat => {
+                warn(engine);
+                self.heartbeat.tick(&self.output, encode)
             }
-            Command::Cancel | Command::Assign(_) => (),
+            Tick::Stats => {
+                engine.refresh();
+                transport::stats(&self.output, &engine.local, encode)
+            }
         }
-        Ok(())
-    }
-
-    fn tick(&mut self, engine: &Engine) -> Result<()> {
-        self.heartbeat.tick(&self.output, &engine.local, |payload| {
-            wire::frame(&self.token, payload)
-        })
     }
 
     async fn deliver(
@@ -154,12 +153,20 @@ impl Session {
         leader: &str,
         frame: protocol::Frame,
     ) -> Result<()> {
-        match self.receive(leader, frame)? {
-            Some(stats @ Event::Stats(_)) => {
-                let _ = engine.events.try_send(stats);
+        let replies = &engine.shared.replies;
+        match self.receive(leader, frame, replies)? {
+            Some(stats @ Event::Stats(_)) => engine.measurements(stats),
+            Some(_) if engine.shared.blocked.load(Ordering::Acquire) => replies.clear()?,
+            Some(event) => {
+                let reset =
+                    matches!(&event, Event::Assigned { items: batch, .. } if batch.is_empty());
+                engine.events.send(event.into()).await?;
+                if reset {
+                    timeout(DEAD, fence(engine))
+                        .await
+                        .context(Disconnect::Timeout)??;
+                }
             }
-            Some(_) if engine.shared.blocked.load(Ordering::Acquire) => self.active = None,
-            Some(event) => engine.events.send(event).await?,
             None => (),
         }
         Ok(())
@@ -171,35 +178,30 @@ impl Session {
         leader: &Leader,
         search: &mut Search,
     ) -> Result<()> {
-        let mut beat = time::interval(HEARTBEAT);
-        beat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut timers = Timers::new();
         loop {
-            let deadline = self.active.as_ref().map(|lease| lease.deadline);
+            let replies = &engine.shared.replies;
             tokio::select! {
-                Some(next)=search.updates.recv()=>{
-                    search.leaders=next;
-                    search.refresh(engine,Some(leader)).await;
-                    if search.split { self.active=None; }
-                },
+                Some(next)=search.updates.recv()=>search.update(engine,leader,next).await?,
                 frame=self.input.next()=>self.deliver(engine,&leader.identity,frame.context(Disconnect::Closed)??).await?,
-                command=next_command(&self.output,&mut engine.commands)=>self.command(engine,command?)?,
-                ()=time::sleep_until(deadline.unwrap_or_else(Instant::now)),if deadline.is_some()=>engine.events.send(self.cancel()).await?,
-                _=beat.tick()=>{self.tick(engine)?; search.warn(engine,Some(leader));},
+                sent=replies.send_ready(&self.output,&self.token)=>sent?,
+                expired=replies.expired()=>engine.events.send(expired?.into()).await?,
+                tick=timers.next()=>self.tick(tick,engine,|active|search.warn(active,Some(leader)))?,
             }
         }
     }
 }
 
-// Cancel-safe: wait for room before taking a result from the engine. This
-// session is the only producer, so the slot stays free until select resumes.
-async fn next_command(
-    output: &mpsc::Sender<protocol::Frame>,
-    commands: &mut mpsc::Receiver<Command>,
-) -> Result<Command> {
-    if output.capacity() == 0 {
-        drop(output.reserve().await.context(Disconnect::Closed)?);
-    }
-    commands.recv().await.context("commands closed")
+/// Cancel-safe: only reserves capacity. FIFO permits fence earlier events,
+/// including cancellation, before any batch key can be reused by a new job.
+async fn fence(engine: &Engine) -> Result<()> {
+    drop(
+        engine
+            .events
+            .reserve_many(engine.events.max_capacity())
+            .await?,
+    );
+    Ok(())
 }
 
 /// Cancel-safe: the operation is a single idempotent notification with a short TTL.
@@ -278,9 +280,19 @@ impl Search {
         if self.split != blocked {
             self.split = blocked;
             engine.shared.signal(Signal::Changed(blocked));
-            let _ = engine.events.send(Event::Conflict(blocked)).await;
+            let _ = engine.events.send(Event::Conflict(blocked).into()).await;
         }
         self.warn(engine, connected);
+    }
+
+    async fn update(&mut self, engine: &Engine, leader: &Leader, next: Vec<Leader>) -> Result<()> {
+        engine.versions(&next);
+        self.leaders = next;
+        self.refresh(engine, Some(leader)).await;
+        if self.split {
+            engine.shared.replies.clear()?;
+        }
+        Ok(())
     }
 
     fn failed(&mut self, engine: &Engine, reason: &'static str) {
@@ -295,6 +307,7 @@ impl Search {
         let failure = loop {
             tokio::select! {
                 Some(next)=self.updates.recv()=>{
+                    engine.versions(&next);
                     self.leaders=next;
                     if self.leaders.iter().any(|peer| peer != leader) { return None; }
                 },
@@ -310,35 +323,39 @@ impl Search {
     }
 
     async fn attempt(&mut self, engine: &mut Engine, leader: Leader) {
+        engine.refresh();
         let Some((mut session, remote)) = self.join(engine, &leader).await else {
             return;
         };
         self.join_failure = None;
-        let _ = engine.events.send(Event::Online(remote)).await;
+        let _ = engine.events.send(Event::Online(remote).into()).await;
         let stopped = session.pump(engine, &leader, self).await;
+        let cleared = engine.shared.replies.clear();
         drop(session);
-        if let Err(error) = stopped {
-            engine.offline(leader.identity, error.into()).await;
+        if let Err(error) = stopped.and(cleared) {
+            for event in Engine::offline(leader.identity, error.into()) {
+                let _ = engine.events.send(event.into()).await;
+            }
+            // Batch keys are unique only within a session. Do not expose slots
+            // for another session until the engine has received Offline.
+            let _ = fence(engine).await;
         }
     }
 
-    async fn changed(&mut self, engine: &mut Engine) -> bool {
+    async fn changed(&mut self, engine: &Engine) -> bool {
         let retry = time::sleep(HEARTBEAT);
         tokio::pin!(retry);
         loop {
             tokio::select! {
                 Some(next)=self.updates.recv()=>{
                     if self.leaders != next {
+                        engine.versions(&next);
                         self.leaders=next;
                         return true;
                     }
                 },
-                command=engine.commands.recv()=>match command {
-                    Some(Command::Stats(node))=>engine.stats(node),
-                    Some(Command::Return(_) | Command::Cancel | Command::Assign(_))=>(),
-                    None=>return false,
-                },
                 ()=&mut retry,if !self.leaders.is_empty()=>return true,
+                ()=engine.events.closed()=>return false,
             }
         }
     }
@@ -346,7 +363,7 @@ impl Search {
 
 pub(crate) async fn run(mut engine: Engine, lan: Lan, updates: Updates) {
     let mut search = Search::new(lan, updates);
-    while search.changed(&mut engine).await {
+    while search.changed(&engine).await {
         search.refresh(&engine, None).await;
         if let [leader] = search.leaders.as_slice()
             && leader.version == VERSION

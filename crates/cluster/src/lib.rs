@@ -10,23 +10,29 @@ mod protocol;
 
 use anyhow::Result;
 use discovery::{Browser, Lan, Leader};
-use model::{Node, Outcome, Work};
+use model::{BatchKey, Node, Outcome, WINDOW, Work};
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant as Clock},
 };
-use tokio::{net::TcpListener, sync::mpsc, task::JoinSet};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, mpsc},
+    task::JoinSet,
+};
 
 pub use discovery::interfaces;
 
-const VERSION: u32 = 1;
+/// LAN protocol version advertised by discovery and required on every gRPC frame.
+pub const VERSION: u32 = 2;
 const MAX_PEERS: usize = 64;
 const HEARTBEAT: Duration = Duration::from_secs(1);
+const MEASUREMENTS: Duration = Duration::from_millis(250);
 // Tolerate a brief Wi-Fi outage without exceeding a normal 12 s work lease.
 const DEAD: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(2);
@@ -40,14 +46,16 @@ pub enum Event {
     Offline(String),
     /// Latest remote measurements, including measured network latency.
     Stats(Node),
-    /// An empty batch invalidates the current lease.
+    /// Revoke only this batch on the worker, leaving its siblings intact.
+    Expired(BatchKey),
+    /// An empty batch invalidates all leases in this session.
     Assigned {
         /// Work in this lease.
         items: Vec<Work>,
         /// Absolute worker-local deadline, including time in the event queue.
         until: Clock,
     },
-    /// An enqueued offer could not be delivered to the expected worker session.
+    /// The expected worker session could not receive or execute this batch.
     Declined {
         /// Stable worker ID.
         node: String,
@@ -73,29 +81,28 @@ pub enum Event {
     Notice(String),
 }
 
-/// Commands accepted by the local transport.
+// Tied to one connection and the engine's monotonic deadline.
 #[derive(Debug)]
-pub enum Command {
-    /// Session-bound lease constructed only by [`Link::assign`].
-    Assign(Offer),
-    /// Return outcomes from the current worker lease.
-    Return(Vec<Outcome>),
-    /// Update local capabilities and measurements.
-    Stats(Node),
-    /// Revoke all coordinator leases.
-    Cancel,
-}
-
-/// An opaque command tied to one connection and the engine's monotonic deadline.
-#[derive(Debug)]
-pub struct Offer {
+struct Offer {
     node: String,
-    session: Arc<str>,
+    session: Weak<str>,
+    epoch: u64,
     batch: Vec<Work>,
     until: Clock,
 }
 
-type Sessions = BTreeMap<String, Arc<str>>;
+// Only the connected worker owns a strong session token. Neither an unread
+// Online event nor queued offers may keep an already closed stream eligible.
+enum Delivery {
+    Online(Node, Weak<str>),
+    Event(Event),
+}
+
+impl From<Event> for Delivery {
+    fn from(event: Event) -> Self {
+        Self::Event(event)
+    }
+}
 
 // Each input fence is raised before the network actor receives its message.
 // Each clear is retired in FIFO order only after the engine observes the pause.
@@ -115,8 +122,10 @@ enum Signal {
 
 #[derive(Default)]
 struct Shared {
-    // Held only while updating or cloning one session key, never across .await.
-    sessions: Mutex<Sessions>,
+    replies: worker::Replies,
+    latest: Mutex<Option<Node>>,
+    epoch: AtomicU64,
+    cancelled: Notify,
     blocked: Arc<AtomicBool>,
     latch: Mutex<Latch>,
 }
@@ -142,59 +151,71 @@ impl Shared {
             }
         }
     }
-
-    fn connect(&self, identity: &str, session: Arc<str>) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            let _ = sessions.insert(identity.into(), session);
-        }
-    }
-
-    fn disconnect(&self, identity: &str) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            let _ = sessions.remove(identity);
-        }
-    }
 }
 
 /// A running cluster endpoint. Dropping it cancels discovery, streams and listener.
-#[expect(
-    clippy::partial_pub_fields,
-    reason = "the engine owns both channels, but cannot detach network tasks"
-)]
 pub struct Link {
-    /// Reliable lifecycle and work events, plus best-effort measurements.
-    pub events: mpsc::Receiver<Event>,
-    /// Bounded engine-to-transport input.
-    pub commands: mpsc::Sender<Command>,
+    events: mpsc::Receiver<Delivery>,
+    sessions: Sessions,
+    offers: Offers,
     tasks: JoinSet<()>,
     shared: Arc<Shared>,
 }
 
+type Sessions = BTreeMap<String, Weak<str>>;
+type Offers = Option<mpsc::Sender<Offer>>;
+type Endpoint = (JoinSet<()>, Offers);
 type Updates = mpsc::Receiver<Vec<Leader>>;
-type Events = mpsc::Sender<Event>;
+type Events = mpsc::Sender<Delivery>;
 
 struct Engine {
     shared: Arc<Shared>,
     local: Node,
     events: Events,
-    commands: mpsc::Receiver<Command>,
 }
 
 impl Engine {
-    fn stats(&mut self, node: Node) {
-        if self.local.id == node.id && wire::validate(&node).is_ok() {
+    fn refresh(&mut self) {
+        let latest = self
+            .shared
+            .latest
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(node) = latest
+            && self.local.id == node.id
+            && wire::validate(&node).is_ok()
+        {
             self.local = node;
         }
     }
 
-    fn notice(&self, message: &str) {
-        let _ = self.events.try_send(Event::Notice(message.into()));
+    fn measurements(&self, event: Event) {
+        // Leave the last slots for a full window of work and a control event.
+        if self.events.capacity() > WINDOW + 1 {
+            let _ = self.events.try_send(event.into());
+        }
     }
 
-    async fn offline(&self, identity: String, reason: transport::Disconnect) {
+    fn versions(&self, leaders: &[Leader]) {
+        if let Some(peer) = leaders.iter().find(|peer| peer.version != VERSION) {
+            self.incompatible("coordinator", peer.version);
+        }
+    }
+
+    fn incompatible(&self, role: &str, version: u32) {
+        let _ = self.events.try_send(Event::Notice(format!(
+            "Incompatible {role} protocol version: LAN v{version}; upgrade all nodes to LAN v{VERSION}"
+        )).into());
+    }
+
+    fn notice(&self, message: &str) {
+        let _ = self.events.try_send(Event::Notice(message.into()).into());
+    }
+
+    fn offline(identity: String, reason: transport::Disconnect) -> [Event; 2] {
         let detail = Event::Notice(format!("LAN {identity}: {reason}"));
-        let _ = self.events.send(Event::Offline(identity)).await;
-        let _ = self.events.send(detail).await;
+        [Event::Offline(identity), detail]
     }
 }
 
@@ -205,19 +226,18 @@ fn launch(
     updates: Updates,
 ) -> (Link, Events) {
     let (sender, events) = mpsc::channel(128);
-    let (commands, receiver) = mpsc::channel(64);
     let shared = Arc::new(Shared::default());
     let engine = Engine {
         shared: Arc::clone(&shared),
         local,
         events: sender.clone(),
-        commands: receiver,
     };
-    let tasks = run(engine, lan, listener, updates);
+    let (tasks, offers) = run(engine, lan, listener, updates);
     (
         Link {
             events,
-            commands,
+            sessions: BTreeMap::new(),
+            offers,
             tasks,
             shared,
         },
@@ -225,7 +245,7 @@ fn launch(
     )
 }
 
-fn run(engine: Engine, lan: Lan, listener: Option<TcpListener>, updates: Updates) -> JoinSet<()> {
+fn run(engine: Engine, lan: Lan, listener: Option<TcpListener>, updates: Updates) -> Endpoint {
     let mut tasks = JoinSet::new();
     if let Some(socket) = listener {
         let (incoming, joins) = mpsc::channel(32);
@@ -234,11 +254,13 @@ fn run(engine: Engine, lan: Lan, listener: Option<TcpListener>, updates: Updates
         }
         let shared = Arc::clone(&engine.shared);
         let _ = tasks.spawn(transport::serve(lan, socket, incoming, shared));
-        let _ = tasks.spawn(coordinator::run(engine, updates, joins));
+        let (sender, offers) = mpsc::channel(MAX_PEERS * WINDOW);
+        let _ = tasks.spawn(coordinator::run(engine, updates, joins, offers));
+        (tasks, Some(sender))
     } else {
         let _ = tasks.spawn(worker::run(engine, lan, updates));
+        (tasks, None)
     }
-    tasks
 }
 
 /// Start a coordinator or a worker on a private IPv4 LAN.
@@ -289,6 +311,24 @@ async fn endpoint(
 type Announcements = mpsc::Sender<Vec<Leader>>;
 
 impl Link {
+    /// Receive the next reliable event or best-effort measurement.
+    /// A worker becomes assignable only on receipt of its own [`Event::Online`].
+    /// Cancel-safe: session changes are synchronous after the channel receive.
+    pub async fn recv(&mut self) -> Option<Event> {
+        match self.events.recv().await? {
+            Delivery::Online(node, session) => {
+                let _ = self.sessions.insert(node.id.clone(), session);
+                Some(Event::Online(node))
+            }
+            Delivery::Event(event) => {
+                if let Event::Offline(identity) = &event {
+                    let _ = self.sessions.remove(identity);
+                }
+                Some(event)
+            }
+        }
+    }
+
     /// True while a split prevents publication and scheduling.
     #[must_use]
     pub fn blocked(&self) -> bool {
@@ -328,10 +368,14 @@ impl Link {
         {
             return None;
         }
-        let session = self.shared.sessions.lock().ok()?.get(&node)?.clone();
+        let session = self.sessions.get(&node)?;
+        if session.strong_count() == 0 {
+            return None;
+        }
         Some(Offer {
             node,
-            session,
+            session: session.clone(),
+            epoch: self.shared.epoch.load(Ordering::Acquire),
             batch,
             until,
         })
@@ -341,8 +385,56 @@ impl Link {
     /// False means rejection before enqueue. Later rejection produces [`Event::Declined`].
     #[must_use]
     pub fn assign(&self, node: String, batch: Vec<Work>, until: Clock) -> bool {
+        let Some(sender) = &self.offers else {
+            return false;
+        };
         self.offer(node, batch, until)
-            .is_some_and(|offer| self.commands.try_send(Command::Assign(offer)).is_ok())
+            .is_some_and(|offer| sender.try_send(offer).is_ok())
+    }
+
+    /// Replace the pending local measurements without competing with assignments.
+    /// False means the network actor cannot accept updates.
+    #[must_use]
+    pub fn advertise(&self, node: Node) -> bool {
+        if self.events.is_closed() {
+            return false;
+        }
+        let Ok(mut latest) = self.shared.latest.lock() else {
+            return false;
+        };
+        *latest = Some(node);
+        true
+    }
+
+    /// Queue a full, ordered reply in the worker lease's own slot without waiting.
+    /// False means the batch is invalid, stale, already answered or disconnected.
+    #[must_use]
+    pub fn return_batch(&self, answers: Vec<Outcome>) -> bool {
+        !self.blocked() && self.shared.replies.complete(answers)
+    }
+
+    /// Refuse one live worker lease, without cancelling its sibling.
+    /// False means no matching unanswered lease is available.
+    #[must_use]
+    pub fn decline(&self, key: BatchKey) -> bool {
+        !self.blocked() && self.shared.replies.submit(key, None)
+    }
+
+    /// Fence all earlier offers and wake the coordinator even if its queue is full.
+    /// False means this endpoint is not a running coordinator.
+    #[must_use]
+    pub fn cancel(&self) -> bool {
+        if self.offers.as_ref().is_none_or(mpsc::Sender::is_closed) {
+            return false;
+        }
+        if let Ok(mut latest) = self.shared.latest.lock()
+            && let Some(node) = latest.as_mut()
+        {
+            node.job_active = false;
+        }
+        let _ = self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.cancelled.notify_one();
+        true
     }
 
     fn discover(&mut self, discovery: Result<Browser>, sender: Announcements, events: Events) {
@@ -352,9 +444,9 @@ impl Link {
                 let _ = self.tasks.spawn(browser.run(sender, events));
             }
             Err(error) => {
-                let _ = events.try_send(Event::Notice(format!(
-                    "mDNS unavailable: {error}; check multicast"
-                )));
+                let _ = events.try_send(
+                    Event::Notice(format!("mDNS unavailable: {error}; check multicast")).into(),
+                );
             }
         }
     }

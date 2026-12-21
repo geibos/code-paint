@@ -1,4 +1,5 @@
 use crate::{
+    Progress,
     calibrate::{calibrate, compare},
     cpu, execute,
     gpu::dispatch,
@@ -12,6 +13,8 @@ use model::{Challenge, Outcome, Pixel, Profile, Work};
 use std::{
     io::sink,
     sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 const START: u64 = 0xfe01_0000_1122_3344;
@@ -172,7 +175,9 @@ const SHORT: Work = Work {
 #[test]
 fn executes_mixed_costs_and_exhaustion_in_input_order() -> Result<()> {
     let batch = [WORK, SECOND, SHORT];
-    let report = execute(&cpu_profile(1), &batch, &AtomicBool::new(false))?;
+    let progress = Progress::default();
+    let report = execute(&cpu_profile(1), &batch, &AtomicBool::new(false), &progress)?;
+    ensure!(progress.counts() == (8, 0, 576), "mixed-cost accounting");
     let miss = Outcome {
         id: 55,
         ..exhaustion(3)
@@ -189,7 +194,13 @@ fn executes_mixed_costs_and_exhaustion_in_input_order() -> Result<()> {
 }
 
 fn rejected(batch: &[Work]) -> bool {
-    execute(&cpu_profile(1), batch, &AtomicBool::new(false)).is_err()
+    execute(
+        &cpu_profile(1),
+        batch,
+        &AtomicBool::new(false),
+        &Progress::default(),
+    )
+    .is_err()
 }
 
 #[test]
@@ -212,7 +223,12 @@ fn rejects_ranges_duplicate_ids_and_oversized_batches() {
 fn rejects_invalid_parallelism() {
     for threads in [0, 257] {
         let profile = cpu_profile(threads);
-        let probe = execute(&profile, &[WORK], &AtomicBool::new(false));
+        let probe = execute(
+            &profile,
+            &[WORK],
+            &AtomicBool::new(false),
+            &Progress::default(),
+        );
         assert!(probe.is_err(), "invalid parallelism");
         assert!(
             calibrate(Some(threads), false).is_err(),
@@ -226,7 +242,12 @@ fn cancellation_never_claims_uncomputed_hashes() -> Result<()> {
     let mut costly = difficulty(34);
     costly.challenge.kib = 0x0001_0000;
     costly.attempts = 4_096;
-    let report = execute(&accelerated(256), &[costly], &AtomicBool::new(true))?;
+    let report = execute(
+        &accelerated(256),
+        &[costly],
+        &AtomicBool::new(true),
+        &Progress::default(),
+    )?;
     ensure!(
         (report.cpu_hashes, report.gpu_hashes) == (0, 0),
         "cancelled attempts"
@@ -242,7 +263,12 @@ fn parallel_cpu_covers_last_nonce_without_wraparound() -> Result<()> {
         attempts: 7,
         ..difficulty(34)
     };
-    let report = execute(&cpu_profile(4), &[last], &AtomicBool::new(false))?;
+    let report = execute(
+        &cpu_profile(4),
+        &[last],
+        &AtomicBool::new(false),
+        &Progress::default(),
+    )?;
     ensure!(report.outcomes == [exhaustion(7)], "last nonce skipped");
     ensure!(
         (report.cpu_hashes, report.gpu_hashes) == (7, 0),
@@ -254,12 +280,14 @@ fn parallel_cpu_covers_last_nonce_without_wraparound() -> Result<()> {
 #[test]
 fn incorrect_full_gpu_digest_replays_reserved_range_on_cpu() -> Result<()> {
     let cancel = AtomicBool::new(false);
-    let report = run(&accelerated(0), &[WORK], &cancel, |challenge, inputs| {
+    let progress = Progress::default();
+    let device = |challenge: &Challenge, inputs: &[[u8; 15]]| {
         let mut digests = cpu::hash_batch(challenge, inputs)?;
         // Keep the first seven bits intact: checking difficulty alone would pass.
         digests[3][31] ^= 1;
         Ok(digests)
-    })?;
+    };
+    let report = run(&accelerated(0), &[WORK], (&cancel, &progress), device)?;
     ensure!(
         report.warning.is_some(),
         "GPU mismatch must reach the operator"
@@ -269,6 +297,7 @@ fn incorrect_full_gpu_digest_replays_reserved_range_on_cpu() -> Result<()> {
         "fallback counts"
     );
     ensure!(report.outcomes == [HIT], "untrusted GPU output used");
+    ensure!(progress.counts() == (4, 0, 256), "discarded GPU submission");
     Ok(())
 }
 
@@ -276,12 +305,16 @@ fn incorrect_full_gpu_digest_replays_reserved_range_on_cpu() -> Result<()> {
 fn failed_gpu_preserves_previous_dispatch_and_replays_the_rest() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let profile = accelerated(0);
-    let report = run(&profile, &[SECOND, WORK], &cancel, |challenge, inputs| {
+    let progress = Progress::default();
+    let device = |challenge: &Challenge, inputs: &[[u8; 15]]| {
         if challenge == &WORK.challenge {
+            ensure!(progress.counts() == (0, 3, 384), "missing live GPU credit");
             bail!("lost device");
         }
         cpu::hash_batch(challenge, inputs)
-    })?;
+    };
+    let report = run(&profile, &[SECOND, WORK], (&cancel, &progress), device)?;
+    ensure!(progress.counts() == (4, 3, 640), "fallback counted twice");
     let warning = report.warning.unwrap_or_default();
     ensure!(warning.contains("lost device"), "lost GPU diagnostic");
     ensure!(
@@ -295,9 +328,12 @@ fn failed_gpu_preserves_previous_dispatch_and_replays_the_rest() -> Result<()> {
 #[test]
 fn hybrid_replays_only_failed_work_with_a_single_cpu_lane() -> Result<()> {
     let cancel = AtomicBool::new(false);
-    let report = run(&accelerated(1), &[difficulty(34)], &cancel, |_, _| {
-        bail!("lost device")
-    })?;
+    let report = run(
+        &accelerated(1),
+        &[difficulty(34)],
+        (&cancel, &Progress::default()),
+        |_, _| bail!("lost device"),
+    )?;
     ensure!(report.warning.is_some(), "failure must be visible");
     ensure!(
         report.outcomes == [exhaustion(16)],
@@ -313,7 +349,12 @@ fn hybrid_replays_only_failed_work_with_a_single_cpu_lane() -> Result<()> {
 #[test]
 fn mixed_execution_accounts_for_disjoint_attempts_on_both_devices() -> Result<()> {
     let cancel = AtomicBool::new(false);
-    let report = run(&accelerated(2), &[difficulty(34)], &cancel, cpu::hash_batch)?;
+    let report = run(
+        &accelerated(2),
+        &[difficulty(34)],
+        (&cancel, &Progress::default()),
+        cpu::hash_batch,
+    )?;
     ensure!(report.warning.is_none(), "valid reference device");
     ensure!(
         report.cpu_hashes > 0 && report.gpu_hashes > 0,
@@ -328,17 +369,40 @@ fn mixed_execution_accounts_for_disjoint_attempts_on_both_devices() -> Result<()
 }
 
 #[test]
+fn cpu_progress_is_visible_while_the_device_still_owns_its_half() -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    let progress = Progress::default();
+    let device = |challenge: &Challenge, inputs: &[[u8; 15]]| {
+        let start = Instant::now();
+        while progress.counts().0 < 8 {
+            ensure!(start.elapsed() < Duration::from_secs(5), "CPU not visible");
+            thread::yield_now();
+        }
+        ensure!(progress.counts() == (8, 0, 512), "premature GPU credit");
+        cpu::hash_batch(challenge, inputs)
+    };
+    let control = (&cancel, &progress);
+    let report = run(&accelerated(1), &[difficulty(34)], control, device)?;
+    ensure!(report.warning.is_none(), "CPU stalled behind the device");
+    ensure!(progress.counts() == (8, 8, 1_024), "incomplete mixed work");
+    Ok(())
+}
+
+#[test]
 fn counts_only_the_submitted_prefix_when_cancelled_mid_batch() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let task = difficulty(34);
-    let report = run(&accelerated(0), &[task], &cancel, |challenge, inputs| {
+    let progress = Progress::default();
+    let device = |challenge: &Challenge, inputs: &[[u8; 15]]| {
         let (sent, _) = inputs.split_at(2);
         let hashes = cpu::hash_batch(challenge, sent)?;
         cancel.store(true, Ordering::Release);
         Ok(hashes)
-    })?;
+    };
+    let report = run(&accelerated(0), &[task], (&cancel, &progress), device)?;
     ensure!(report.warning.is_none(), "misreported cancellation");
     ensure!(report.gpu_hashes == 2, "physical submission count");
+    ensure!(progress.counts() == (0, 2, 128), "unsent suffix excluded");
     ensure!(
         report.outcomes == [exhaustion(2)],
         "unsubmitted hashes counted"
@@ -365,11 +429,13 @@ fn full_native_batch_matches_every_rustcrypto_byte() -> Result<()> {
 fn stops_between_batches_and_accounts_only_completed_inputs() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let profile = accelerated(0);
-    let report = run(&profile, &[WORK, SECOND], &cancel, |challenge, inputs| {
+    let progress = Progress::default();
+    let device = |challenge: &Challenge, inputs: &[[u8; 15]]| {
         let computed = cpu::hash_batch(challenge, inputs)?;
         cancel.store(true, Ordering::Release);
         Ok(computed)
-    })?;
+    };
+    let report = run(&profile, &[WORK, SECOND], (&cancel, &progress), device)?;
     let skipped = Outcome {
         generation: 3,
         id: 44,
@@ -436,7 +502,8 @@ fn native_calibration_respects_caps_and_identifies_the_measured_device() -> Resu
     for rate in [selected.cpu_hps, selected.gpu_hps] {
         ensure!(rate.is_finite() && rate > 0.0, "missing throughput");
     }
-    let report = execute(&selected, &[difficulty(34)], &AtomicBool::new(false))?;
+    let cancel = AtomicBool::new(false);
+    let report = execute(&selected, &[difficulty(34)], &cancel, &Progress::default())?;
     ensure!(
         report.cpu_hashes > 0 && report.gpu_hashes > 0 && report.outcomes == [exhaustion(16)],
         "calibrated profile did not share real work"
@@ -535,7 +602,12 @@ fn device_failure_is_visible_and_safe_to_send_over_lan() -> Result<()> {
 #[ignore = "requires a hardware compute device"]
 fn native_backend_executes_a_combined_assignment() -> Result<()> {
     let profile = accelerated(1);
-    let report = execute(&profile, &[difficulty(34)], &AtomicBool::new(false))?;
+    let report = execute(
+        &profile,
+        &[difficulty(34)],
+        &AtomicBool::new(false),
+        &Progress::default(),
+    )?;
     ensure!(
         report.warning.is_none(),
         "{}",

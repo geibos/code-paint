@@ -1,7 +1,7 @@
 //! Durable local settings, one immutable target and a per-pixel write journal.
 
 use anyhow::{Result, ensure};
-use model::{Pixel, Request};
+use model::{Pixel, Profile, Request};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
@@ -58,6 +58,35 @@ pub enum Mark {
 type Change = (usize, Mark);
 type SavedJob = (Checkpoint, Vec<Mark>);
 
+/// Last requested values to persist alongside the next progress transaction.
+#[derive(Default)]
+pub struct Preferences {
+    /// The next job's author, never the current target's frozen identity.
+    pub author: Option<String>,
+    /// Most recent hardware calibration or fallback.
+    pub profile: Option<Profile>,
+}
+
+impl Preferences {
+    /// Whether there is nothing to persist.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.author.is_none() && self.profile.is_none()
+    }
+}
+
+fn setting<T: Serialize + ?Sized>(
+    connection: &Connection,
+    key: &str,
+    preference: &T,
+) -> Result<()> {
+    let _ = connection.execute(
+        "INSERT OR REPLACE INTO settings VALUES(?1,?2)",
+        params![key, serde_json::to_string(preference)?],
+    )?;
+    Ok(())
+}
+
 /// Database owned by one application process.
 pub struct Store(Connection);
 
@@ -98,12 +127,8 @@ impl Store {
     ///
     /// # Errors
     /// Propagates serialization and database failures.
-    pub fn set<T: Serialize + ?Sized>(&self, key: &str, setting: &T) -> Result<()> {
-        let _ = self.0.execute(
-            "INSERT OR REPLACE INTO settings VALUES(?1,?2)",
-            params![key, serde_json::to_string(setting)?],
-        )?;
-        Ok(())
+    pub fn set<T: Serialize + ?Sized>(&self, key: &str, preference: &T) -> Result<()> {
+        setting(&self.0, key, preference)
     }
 
     /// Get or persist the node UUID, independent of device name or address.
@@ -158,11 +183,27 @@ impl Store {
     /// # Errors
     /// No requests may be dispatched if this fails.
     pub fn record(&mut self, changes: &[Change]) -> Result<()> {
-        if changes.is_empty() {
+        self.apply(changes, &Preferences::default())
+    }
+
+    /// Persist pending preferences and progress together, with one durable commit.
+    ///
+    /// # Errors
+    /// Any failure invalidates the whole batch, including all publication intents.
+    pub fn apply(&mut self, changes: &[Change], settings: &Preferences) -> Result<()> {
+        if changes.is_empty() && settings.is_empty() {
             return Ok(());
         }
         let transaction = self.0.transaction()?;
-        journal::record(&transaction, changes)?;
+        if let Some(author) = &settings.author {
+            setting(&transaction, "author", author)?;
+        }
+        if let Some(profile) = &settings.profile {
+            setting(&transaction, "profile", profile)?;
+        }
+        if !changes.is_empty() {
+            journal::record(&transaction, changes)?;
+        }
         transaction.commit()?;
         Ok(())
     }

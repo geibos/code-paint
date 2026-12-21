@@ -1,19 +1,19 @@
+use self::throughput::Throughput;
 use crate::{
     Options,
     control::{describe, destination},
     executor::{Completion, Executor},
-    paint::Pipeline,
+    network::{Flights, MAX_BATCH},
+    paint::{Journal, Pipeline},
     power::{self, Demand, Inhibitor},
     prepare::Prepared,
 };
 use anyhow::{Context as _, Result, ensure};
-use cluster::{Command, Event, Link};
+use cluster::{Event, Link};
 use engine::{Job, Metrics};
 use model::{Action, Node, Phase, Profile, Snapshot};
-use num_traits::ToPrimitive as _;
 use std::future::pending;
 use std::{
-    collections::BTreeMap,
     net::Ipv4Addr,
     time::{Duration, Instant},
 };
@@ -29,49 +29,19 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 
-pub(crate) struct Throughput {
-    since: Instant,
-    cpu: u64,
-    gpu: u64,
-}
-
-impl Throughput {
-    const fn new(since: Instant) -> Self {
-        Self {
-            since,
-            cpu: 0,
-            gpu: 0,
-        }
-    }
-
-    pub(crate) const fn record(&mut self, cpu: u64, gpu: u64) {
-        self.cpu = self.cpu.saturating_add(cpu);
-        self.gpu = self.gpu.saturating_add(gpu);
-    }
-
-    fn sample(&mut self, node: &mut Node) {
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.since);
-        if elapsed >= Duration::from_secs(1) {
-            let rate = |count: u64| count.to_f64().unwrap_or_default() / elapsed.as_secs_f64();
-            node.cpu_hps = rate(self.cpu);
-            node.gpu_hps = rate(self.gpu);
-            *self = Self::new(now);
-        }
-    }
-}
+mod throughput;
 
 type PreviewOrigin = (Phase, bool);
 type Session = (Ipv4Addr, Option<Link>, Snapshot);
 
 pub(crate) struct Runtime {
     pub options: Options,
-    pub store: Store,
+    pub store: Journal,
     pub view: Snapshot,
     pub local_node: Node,
     pub interface: Ipv4Addr,
     pub link: Option<Link>,
-    pub deadlines: BTreeMap<String, Instant>,
+    pub deadlines: Flights,
     pub executor: Executor,
     pub metrics: Metrics,
     pub meter: Throughput,
@@ -91,7 +61,6 @@ pub(crate) struct Runtime {
     pub next_node: usize,
     pub retries: u32,
     pub invalid: u8,
-    pub remote_active: bool,
 }
 
 #[expect(
@@ -110,7 +79,10 @@ impl Runtime {
         let view = initial_view(&options, &store, &local_node)?;
         let cached = store.get("profile")?;
         let mut app = Self::build(options, store, local_node, (interface, Some(link), view))?;
-        app.log(format!("Discovery on {interface} · trusted LAN only"));
+        app.log(format!(
+            "LAN v{} · discovery on {interface} · trusted LAN only",
+            cluster::VERSION
+        ));
         app.calibrate(cached)?;
         Ok(app)
     }
@@ -133,12 +105,12 @@ impl Runtime {
         let (interface, link, view) = connected;
         Ok(Self {
             options,
-            store,
+            store: Journal::new(store),
             view,
             local_node,
             interface,
             link,
-            deadlines: BTreeMap::new(),
+            deadlines: Flights::default(),
             executor: Executor::new()?,
             metrics: Metrics::new()?,
             meter: Throughput::new(Instant::now()),
@@ -158,7 +130,6 @@ impl Runtime {
             next_node: 0,
             retries: 0,
             invalid: 0,
-            remote_active: false,
         })
     }
 }
@@ -245,37 +216,36 @@ impl Runtime {
         self.view.status = self.view.logs.last().cloned().unwrap_or_default();
     }
 
-    pub(crate) fn send(&self, command: Command) -> bool {
-        self.link
-            .as_ref()
-            .is_some_and(|link| link.commands.try_send(command).is_ok())
-    }
-
     pub(crate) fn calibrate(&mut self, cached: Option<Profile>) -> Result<()> {
         ensure!(
             !self.executor.busy() && matches!(self.view.phase, Phase::Idle | Phase::Stopped),
             "Stop current work before calibration"
         );
         self.view.phase = Phase::Calibrating;
+        self.local_node.capacity = 0;
+        self.advertise();
         self.status("Checking compute devices and local profile");
         self.executor
             .calibrate(self.options.threads, !self.options.no_gpu, cached);
         Ok(())
     }
 
-    fn set_profile(&mut self, profile: Profile) -> Result<()> {
+    fn set_profile(&mut self, profile: Profile) {
         self.executor.calibrated();
+        self.local_node.busy = self.executor.busy();
+        self.local_node.active_rate = 0.0;
         if self.options.threads.is_none() && !self.options.no_gpu {
-            self.store.set("profile", &profile)?;
+            self.store.profile(&profile);
         }
         self.local_node.profile = profile;
-        self.local_node.capacity = capacity(&self.local_node.profile);
+        // CPU lanes process points sequentially. Their count limits concurrency,
+        // not how many cheap points can be queued in one network round trip.
+        self.local_node.capacity = MAX_BATCH;
         if let Some(warning) = self.local_node.profile.warning.clone() {
             self.log(warning);
         }
         self.ready();
         self.advertise();
-        Ok(())
     }
     fn ready(&mut self) {
         if !self.conflict {
@@ -289,14 +259,14 @@ impl Runtime {
     }
     fn completed(&mut self, event: Completion) -> Result<()> {
         match event {
-            Completion::Calibrated(calibration) => self.set_profile(calibration?)?,
-            Completion::Computed { key, run } => {
+            Completion::Calibrated(calibration) => self.set_profile(calibration?),
+            Completion::Computed { key, batch, run } => {
                 let active = self.executor.finish(&key);
                 self.local_node.busy = self.executor.busy();
                 if active {
                     match run {
-                        Ok(execution) => self.return_batch(execution)?,
-                        Err(error) => self.reject_batch(&error),
+                        Ok(execution) => self.return_batch(batch, execution),
+                        Err(error) => self.reject_batch(batch, &error),
                     }
                 } else {
                     self.advertise();
@@ -306,21 +276,10 @@ impl Runtime {
         Ok(())
     }
 
-    fn reject_batch(&mut self, error: &anyhow::Error) {
-        self.view.errors = self.view.errors.saturating_add(1);
-        let _ = self.deadlines.remove(&self.local_node.id);
-        if self.view.coordinator {
-            if let Some(job) = &mut self.job {
-                job.revoke(&self.local_node.id);
-            }
-        } else {
-            self.cancel_leases();
-        }
-        self.status(format!("Compute batch failed: {error:#}"));
-        self.advertise();
-    }
-
     pub(crate) fn advertise(&mut self) {
+        if self.view.coordinator {
+            self.local_node.job_active = self.view.phase == Phase::Running;
+        }
         if let Some(local) = self
             .view
             .nodes
@@ -329,7 +288,9 @@ impl Runtime {
         {
             local.clone_from(&self.local_node);
         }
-        let _ = self.send(Command::Stats(self.local_node.clone()));
+        if let Some(link) = &self.link {
+            let _ = link.advertise(self.local_node.clone());
+        }
     }
 
     fn publish(&mut self, sender: &watch::Sender<Snapshot>) {
@@ -339,7 +300,11 @@ impl Runtime {
         if let Some(since) = self.active_since {
             self.view.elapsed = since.elapsed().as_secs_f64();
         }
-        self.meter.sample(&mut self.local_node);
+        self.meter.sample(
+            &mut self.local_node,
+            self.executor.counters(),
+            Instant::now(),
+        );
         self.advertise();
         self.refresh_metrics();
         let _previous = sender.send_replace(self.view.clone());
@@ -367,23 +332,40 @@ impl Runtime {
         mut commands: mpsc::Receiver<Action>,
         snapshots: watch::Sender<Snapshot>,
     ) -> Result<()> {
+        let outcome = self.drive(&mut commands, &snapshots).await;
+        self.cancel_publications();
+        self.cancel_leases();
+        let drained = self.shutdown_writes().await;
+        if let Err(error) = outcome {
+            drained.with_context(|| format!("Event loop failed: {error:#}"))?;
+            return Err(error);
+        }
+        drained
+    }
+
+    async fn drive(
+        &mut self,
+        commands: &mut mpsc::Receiver<Action>,
+        snapshots: &watch::Sender<Snapshot>,
+    ) -> Result<()> {
         let mut frame = time::interval(Duration::from_millis(250));
         let mut clock = time::interval(Duration::from_millis(15));
         frame.set_missed_tick_behavior(MissedTickBehavior::Skip);
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        self.publish(&snapshots);
+        self.publish(snapshots);
         let mut timers = (frame, clock);
         self.power_state();
-        while self.cycle(&mut commands, &snapshots, &mut timers).await? {
+        while self.cycle(commands, snapshots, &mut timers).await? {
             self.power_state();
         }
-        self.cancel_publications();
-        self.cancel_leases();
-        self.shutdown_writes().await
+        Ok(())
     }
 
     fn power_state(&mut self) {
-        let demand = if !self.view.coordinator && self.view.phase == Phase::Idle {
+        let demand = if !self.view.coordinator
+            && matches!(self.view.phase, Phase::Idle | Phase::Running)
+            && self.deadlines.is_empty()
+        {
             Demand::BetweenBatches
         } else {
             power::hold(self.view.phase)
@@ -467,7 +449,7 @@ impl Runtime {
     }
 
     fn needs_tick(&self) -> bool {
-        self.view.phase == Phase::Running
+        (self.view.coordinator && self.view.phase == Phase::Running)
             || self.pause_until.is_some()
             || self.pending_resume.is_some()
             || self.drain_writes()
@@ -490,6 +472,7 @@ impl Runtime {
             _ = frame.tick() => self.publish(snapshots),
             done = self.executor.events.recv() => self.after_compute(done.context("Compute thread stopped")?)?,
             Some(prepared) = self.pending.join_next() => self.preparation_done(prepared?)?,
+            Some(done) = self.store.next() => self.committed(done)?,
             _ = clock.tick(), if active => self.advance_clock()?,
             message = receive(link) => self.after_network(message.context("Cluster channel closed")?)?,
             ready = Pipeline::next(self.pipeline.as_mut()), if self.view.phase==Phase::Running => self.progress(ready?)?,
@@ -498,17 +481,9 @@ impl Runtime {
     }
 }
 
-pub(crate) fn capacity(profile: &Profile) -> u32 {
-    if profile.gpu {
-        64
-    } else {
-        u32::try_from(profile.threads.saturating_mul(4).clamp(1, 64)).unwrap_or(64)
-    }
-}
-
 async fn receive(link: Option<&mut Link>) -> Option<Event> {
     match link {
-        Some(active) => active.events.recv().await,
+        Some(active) => active.recv().await,
         None => pending().await,
     }
 }

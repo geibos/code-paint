@@ -1,4 +1,9 @@
-use crate::{author, paint::Pipeline, runtime::Runtime};
+use crate::{
+    author,
+    control::{describe, destination},
+    paint::{Pipeline, Saved},
+    runtime::Runtime,
+};
 use anyhow::{Context as _, Error, Result, ensure};
 use canvas::{Client, Config};
 use engine::Job;
@@ -10,8 +15,8 @@ use std::{
 use storage::{Checkpoint, Mark};
 use tokio::task::{self, JoinSet};
 
-type SavedJob = (Checkpoint, Vec<Mark>);
-type Launch = (Job, Client);
+pub(crate) type SavedJob = (Checkpoint, Vec<Mark>);
+pub(crate) type Launch = (Job, Client);
 type Position = (u16, u16);
 type Size = (u32, u32);
 
@@ -320,8 +325,33 @@ impl Runtime {
             "Cannot resume in this state"
         );
         self.view.yes = false;
-        let checkpoint = self.store.load()?.context("No saved job")?;
-        let client = self.saved_client(&checkpoint.0)?;
+        ensure!(self.view.resumable, "No saved job");
+        self.store.start(|store| {
+            let checkpoint = store.load()?.context("No saved job")?;
+            Ok(Saved::Loaded(Box::new(checkpoint)))
+        })?;
+        self.preview_origin = Some((self.view.phase, self.view.dry_run));
+        self.view.phase = Phase::Preparing;
+        self.status("Opening saved job");
+        Ok(())
+    }
+
+    pub(crate) fn loaded(&mut self, checkpoint: SavedJob) -> Result<()> {
+        if self.view.phase != Phase::Preparing || self.blocked() {
+            return Ok(());
+        }
+        let client = match self.saved_client(&checkpoint.0) {
+            Ok(client) => client,
+            Err(error) => {
+                if self.recovering {
+                    self.pause(Phase::Stopped)?;
+                } else {
+                    self.abort_preview();
+                }
+                self.status(format!("Cannot resume: {error:#}"));
+                return Ok(());
+            }
+        };
         self.begin_prepare(&checkpoint.0.request);
         let _task = self.pending.spawn(Prepared::resume(client, checkpoint));
         Ok(())
@@ -413,6 +443,10 @@ impl Runtime {
             "Prepare a placement first"
         );
         let ready = self.prepared.as_ref().context("Missing placement")?;
+        ensure!(
+            ready.resume.is_some() || !self.store.busy(),
+            "Waiting for local journal"
+        );
         let dry = ready.preview.request.dry_run;
         ensure!(!ready.config.read_only, "Canvas is closed");
         if !dry {
@@ -443,15 +477,45 @@ impl Runtime {
         Ok(())
     }
 
-    fn commit_selection(&mut self, choice: &Selection) -> Result<Launch> {
+    fn commit_selection(&mut self, choice: &Selection) -> Result<()> {
         let next = self.prepared.take().context("Missing prepared job")?;
-        let resume = next.resume.is_some();
         let endpoint = self.endpoint(next.preview.request.dry_run);
-        let (job, client) = next.into_job(choice.index, &self.view.author, endpoint)?;
-        if !resume {
-            self.store.replace(job.saved(), choice.replace)?;
+        let index = choice.index;
+        if next.resume.is_some() {
+            let launch = next.into_job(index, &self.view.author, endpoint)?;
+            return self.install_job(launch);
         }
-        Ok((job, client))
+        let artist = self.view.author.clone();
+        let replace = choice.replace;
+        self.store.start(move |store| {
+            let launch = next.into_job(index, &artist, endpoint)?;
+            store.replace(launch.0.saved(), replace)?;
+            Ok(Saved::Replaced(Box::new(launch)))
+        })?;
+        self.view.phase = Phase::Preparing;
+        self.view.preview = None;
+        self.status("Saving placement");
+        Ok(())
+    }
+
+    pub(crate) fn replaced(&mut self, launch: Launch) -> Result<()> {
+        if self.view.phase == Phase::Preparing && !self.blocked() {
+            return self.install_job(launch);
+        }
+        // Stop/Esc can win the race with committing an authorized replacement.
+        // Retain the new checkpoint, but never start it on a late acknowledgement.
+        self.preview_origin = None;
+        self.job = None;
+        self.pipeline = None;
+        self.view.resumable = true;
+        self.view.job = describe(launch.0.saved())?;
+        self.view.saved_destination = destination(launch.0.saved());
+        launch.0.report(&mut self.view);
+        if !self.conflict {
+            self.view.phase = Phase::Stopped;
+            self.status("Placement saved · resume to start");
+        }
+        Ok(())
     }
 
     #[expect(
@@ -468,10 +532,8 @@ impl Runtime {
         let authorization = self.authorize(&choice);
         self.view.yes = false;
         authorization?;
-        let launch = self
-            .commit_selection(&choice)
-            .inspect_err(|_| self.abort_preview())?;
-        self.install_job(launch)
+        self.commit_selection(&choice)
+            .inspect_err(|_| self.abort_preview())
     }
 
     fn install_job(&mut self, (job, client): Launch) -> Result<()> {
@@ -497,6 +559,13 @@ mod tests {
     use std::path::Path;
     use storage::Store;
 
+    async fn finish_resume(app: &mut Runtime) -> Result<()> {
+        let loaded = app.store.next().await.context("read checkpoint")?;
+        app.committed(loaded)?;
+        let joined = app.pending.join_next().await;
+        app.preparation_done(joined.context("missing preparation")??)
+    }
+
     async fn recovered_pass() -> Result<Runtime> {
         let mut app = Runtime::isolated(Store::open(Path::new(":memory:"))?)?;
         let (config, board) = Client::dry().snapshot().await?;
@@ -506,16 +575,47 @@ mod tests {
         saved.author = "Original".into();
         saved.ends_at = config.ends_at;
         saved.board_size = (board.width, board.height);
-        app.store.replace(&saved, false)?;
-        app.store.record(&[(0, Mark::Accepted)])?;
+        app.store.idle()?.replace(&saved, false)?;
+        app.store.idle()?.record(&[(0, Mark::Accepted)])?;
         app.view.phase = Phase::Paused;
         app.view.resumable = true;
         app.recovering = true;
         app.prepare_saved()?;
-        let joined = app.pending.join_next().await;
-        let prepared = joined.context("missing preparation")??;
-        app.preparation_done(prepared)?;
+        finish_resume(&mut app).await?;
         Ok(app)
+    }
+
+    async fn dry_placement() -> Result<Prepared> {
+        let client = Client::dry();
+        let (config, board) = client.snapshot().await?;
+        let mut target = frozen_job();
+        target.request.dry_run = true;
+        let preview = restore_preview(&target, &board)?.into();
+        Ok(Prepared {
+            client,
+            config,
+            board,
+            preview,
+            targets: vec![target.pixels],
+            resume: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn stop_while_saving_never_auto_starts_an_authorized_dry_placement() -> Result<()> {
+        let mut app = Runtime::isolated(Store::open(Path::new(":memory:"))?)?;
+        app.view.phase = Phase::Preparing;
+        app.preparation_done(Ok(dry_placement().await?))?;
+        app.start(0, true, false)?;
+        app.action(Action::Stop).await?;
+        let saved = app.store.next().await.context("checkpoint write")?;
+        app.committed(saved)?;
+        ensure!(app.view.phase == Phase::Stopped, "late start after Stop");
+        ensure!(app.pipeline.is_none(), "late subscription after Stop");
+        let (checkpoint, _) = app.store.idle()?.load()?.context("saved placement")?;
+        ensure!(checkpoint.request.dry_run, "saved a public target");
+        ensure!(app.view.resumable, "checkpoint not offered for review");
+        Ok(())
     }
 
     #[tokio::test]
@@ -534,7 +634,11 @@ mod tests {
             app.pause_until.is_none(),
             "cancel must not schedule retries"
         );
-        ensure!(app.store.unfinished()?, "cancel dropped the checkpoint");
+        app.shutdown_writes().await?;
+        ensure!(
+            app.store.idle()?.unfinished()?,
+            "cancel dropped the checkpoint"
+        );
         Ok(())
     }
 
@@ -542,10 +646,12 @@ mod tests {
     async fn manual_resume_requires_confirmation_and_rejects_stale_escape() -> Result<()> {
         let mut app = recovered_pass().await?;
         app.action(Action::Pause).await?;
+        while let Some(done) = app.store.next().await {
+            app.committed(done)?;
+        }
         app.view.yes = true;
         app.action(Action::Resume).await?;
-        let joined = app.pending.join_next().await;
-        app.preparation_done(joined.context("missing placement")??)?;
+        finish_resume(&mut app).await?;
         ensure!(app.view.phase == Phase::Ready, "manual resume auto-started");
         ensure!(
             app.view.status.starts_with("Resume:") && app.view.status.contains("Original"),

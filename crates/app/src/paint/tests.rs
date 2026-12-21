@@ -1,4 +1,4 @@
-use super::{Feed, Gate, Pipeline, Receipt};
+use super::{Feed, Gate, Pipeline, Receipt, Report, Saved};
 use crate::Runtime;
 use anyhow::{Context as _, Result, ensure};
 use canvas::{Client, Reply, Update};
@@ -10,10 +10,18 @@ use core::{
     time::Duration,
 };
 use engine::{Job, Solution};
-use model::{Board, Challenge, Phase, Pixel};
-use std::{path::Path, sync::Arc, time::Instant};
+use model::{Action, Board, Challenge, Phase, Pixel, Request};
+use std::{
+    path::Path,
+    sync::{Arc, mpsc::sync_channel},
+    time::Instant,
+};
 use storage::{Checkpoint, Mark, Store};
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+};
 
 fn refused_handshake(update: Update) -> Result<Runtime> {
     let mut app = pending_pair()?;
@@ -68,16 +76,22 @@ fn pair() -> Checkpoint {
         ..Pixel::default()
     };
     Checkpoint {
+        request: Request {
+            position: Some((0, 0)),
+            dry_run: true,
+            ..Request::default()
+        },
         board_size: (2, 1),
+        size: (2, 1),
         pixels: vec![first, Pixel { x: 1, ..first }],
         ..Checkpoint::default()
     }
 }
 
-fn pending_pair() -> Result<Runtime> {
+fn open_pair() -> Result<Runtime> {
     let mut app = Runtime::isolated(Store::open(Path::new(":memory:"))?)?;
     let saved = pair();
-    app.store.replace(&saved, false)?;
+    app.store.idle()?.replace(&saved, false)?;
     let board = Board {
         width: 2,
         height: 1,
@@ -85,12 +99,20 @@ fn pending_pair() -> Result<Runtime> {
         heat: None,
     };
     let mut job = Job::restore(saved, vec![Mark::Open; 2], &board)?;
-    job.transition(0, Mark::Pending);
-    job.transition(1, Mark::Pending);
+    let _priced = job.fetch(2);
     app.job = Some(job);
     app.pipeline = Some(Pipeline::new(Client::dry()));
     app.view.phase = Phase::Running;
-    app.flush()?;
+    app.view.resumable = true;
+    Ok(app)
+}
+
+fn pending_pair() -> Result<Runtime> {
+    let mut app = open_pair()?;
+    let job = app.job.as_mut().context("job")?;
+    job.transition(0, Mark::Pending);
+    job.transition(1, Mark::Pending);
+    app.store.idle()?.record(&job.changes())?;
     Ok(app)
 }
 
@@ -147,6 +169,261 @@ async fn receipt_wakes_a_stalled_publisher_and_stops_on_limit() -> Result<()> {
         app.ensure_rate_limit().is_err(),
         "the wakeup must preserve the backoff"
     );
+    Ok(())
+}
+
+fn ready_pair() -> Result<Runtime> {
+    let mut app = open_pair()?;
+    let first = submission(&app, 0)?;
+    let second = submission(&app, 1)?;
+    app.pipeline
+        .as_mut()
+        .context("pipeline")?
+        .verified
+        .extend([first, second]);
+    Ok(app)
+}
+
+fn logging_pair() -> Result<Runtime> {
+    let mut app = ready_pair()?;
+    app.advance()?;
+    app.flush()?;
+    Ok(app)
+}
+
+async fn acknowledge(app: &mut Runtime) -> Result<()> {
+    let done = app.store.next().await.context("journal task")?;
+    app.committed(done)
+}
+
+async fn pause_before_commit(app: &mut Runtime) -> Result<()> {
+    enqueue(app, 0, Reply::Accepted)?;
+    let ready = Pipeline::next(app.pipeline.as_mut()).await?;
+    app.progress(ready)?;
+    ensure!(
+        app.job.as_ref().context("job")?.accepted() == 1,
+        "lost result"
+    );
+    app.action(Action::Pause).await?;
+    ensure!(
+        app.view.phase == Phase::Paused,
+        "pause must not wait for commit"
+    );
+    ensure!(app.drain_writes(), "do not let resume race storage");
+    ensure!(
+        app.action(Action::Finish).await.is_err(),
+        "cannot erase active journal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn slow_storage_keeps_pause_and_results_responsive() -> Result<()> {
+    let mut app = pending_pair()?;
+    let (release, wait) = sync_channel(1);
+    app.store.start(move |store| {
+        wait.recv_timeout(Duration::from_secs(5))?;
+        store.record(&[(1, Mark::Pending)])?;
+        Ok(Saved::Progress)
+    })?;
+    pause_before_commit(&mut app).await?;
+    release.send(())?;
+    app.shutdown_writes().await?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
+    ensure!(
+        marks == [Mark::Accepted, Mark::Pending],
+        "receipt not drained"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn intent_batch_waits_for_its_commit_and_quit_reopens_unsent_points() -> Result<()> {
+    let mut app = logging_pair()?;
+    let pipe = app.pipeline.as_ref().context("pipeline")?;
+    ensure!(
+        pipe.writes.is_empty(),
+        "POST started before durable acknowledgement"
+    );
+    let done = app.store.next().await.context("intent batch")??;
+    let _saved = app.store.accept(done)?;
+    let (_, before) = app.store.idle()?.load()?.context("checkpoint")?;
+    ensure!(
+        before == [Mark::Pending; 2],
+        "all intents committed together"
+    );
+    app.shutdown_writes().await?;
+    let (_, after) = app.store.idle()?.load()?.context("checkpoint")?;
+    ensure!(after == [Mark::Open; 2], "quit lost an unsent intent");
+    Ok(())
+}
+
+fn matching_first() -> Board {
+    Board {
+        width: 2,
+        height: 1,
+        rgb: vec![[1; 3], [0; 3]],
+        heat: None,
+    }
+}
+
+#[tokio::test]
+async fn board_is_rechecked_between_logging_and_publication() -> Result<()> {
+    let mut app = logging_pair()?;
+    let (_sender, receiver) = mpsc::channel(1);
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    pipe.feed = Feed::new(receiver);
+    pipe.feed.install(matching_first());
+    acknowledge(&mut app).await?;
+    let queued = app.pipeline.as_ref().context("pipeline")?;
+    ensure!(
+        queued.writes.len() == 1,
+        "only the unchanged target should publish"
+    );
+    app.shutdown_writes().await?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
+    ensure!(
+        marks == [Mark::Matched, Mark::Open],
+        "matched target resubmitted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pause_during_intent_commit_drains_reopening_before_finish() -> Result<()> {
+    let mut app = logging_pair()?;
+    app.action(Action::Pause).await?;
+    acknowledge(&mut app).await?;
+    ensure!(
+        app.action(Action::Finish).await.is_err(),
+        "reopening not ordered"
+    );
+    acknowledge(&mut app).await?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
+    ensure!(
+        marks == [Mark::Open; 2],
+        "cancelled intents became ambiguous"
+    );
+    app.action(Action::Finish).await?;
+    acknowledge(&mut app).await?;
+    ensure!(!app.store.idle()?.unfinished()?, "finished job survived");
+    ensure!(app.view.phase == Phase::Idle, "finish not reflected in UI");
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_follows_final_commit_and_resets_only_unresolved_points() -> Result<()> {
+    let mut app = pending_pair()?;
+    let job = app.job.as_mut().context("job")?;
+    job.transition(0, Mark::Unresolved);
+    job.transition(1, Mark::Accepted);
+    let (_sender, receiver) = mpsc::channel(1);
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    pipe.feed = Feed::new(receiver);
+    pipe.feed.install(matching_first());
+    app.complete_pass()?;
+    ensure!(app.action(Action::Retry).await.is_err(), "early retry");
+    acknowledge(&mut app).await?;
+    app.action(Action::Retry).await?;
+    app.shutdown_writes().await?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
+    ensure!(marks == [Mark::Open, Mark::Accepted], "bad retry set");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_intent_transaction_stops_pass_without_submitting() -> Result<()> {
+    let mut app = ready_pair()?;
+    app.store.idle()?.finish()?;
+    app.advance()?;
+    app.flush()?;
+    acknowledge(&mut app).await?;
+    ensure!(app.view.phase == Phase::Stopped, "journal error ignored");
+    ensure!(
+        app.pipeline.is_none() && app.job.is_none(),
+        "uncommitted pass retained"
+    );
+    ensure!(app.pause_until.is_none(), "automatic retry on disk error");
+    ensure!(
+        app.view.status.contains("journal"),
+        "missing persistence diagnostic"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_journal_drains_late_limits_without_overwriting_pending() -> Result<()> {
+    let mut app = pending_pair()?;
+    enqueue(&mut app, 0, Reply::Limited(Duration::from_secs(120)))?;
+    enqueue(&mut app, 1, Reply::Accepted)?;
+    app.store.record(vec![(2, Mark::Matched)])?;
+    acknowledge(&mut app).await?;
+    ensure!(app.job.is_none(), "kept failed job");
+    ensure!(app.drain_writes(), "dropped in-flight HTTP requests");
+    ensure!(app.action(Action::Resume).await.is_err(), "early resume");
+    let ready = Pipeline::next(app.pipeline.as_mut()).await?;
+    app.progress(ready)?;
+    app.shutdown_writes().await?;
+    ensure!(app.ensure_rate_limit().is_err(), "Retry-After lost");
+    ensure!(app.pause_until.is_none(), "scheduled a failed pass");
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
+    ensure!(marks == [Mark::Pending; 2], "failed job wrote receipts");
+    Ok(())
+}
+
+/// cancel-safe: yes; timeout drops the test listener and any accepted socket.
+async fn refuse_quote(listener: TcpListener) -> Result<()> {
+    let (mut socket, _) = listener.accept().await?;
+    let mut request = BufReader::new(&mut socket).lines();
+    while let Some(line) = request.next_line().await? {
+        if line.is_empty() {
+            break;
+        }
+    }
+    let reply = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\n\r\n";
+    socket.write_all(reply).await?;
+    Ok(())
+}
+
+fn start_quote(app: &mut Runtime, client: Client) -> Result<oneshot::Receiver<()>> {
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    let (sent, received) = oneshot::channel();
+    let _task = pipe.requests.spawn(async move {
+        let quote = client.challenge(Pixel::default()).await;
+        let _ = sent.send(());
+        Report::Quote(0, Duration::ZERO, quote)
+    });
+    Ok(received)
+}
+
+#[tokio::test]
+async fn failed_journal_waits_for_late_get_before_manual_resume() -> Result<()> {
+    use tokio::time::timeout;
+    let mut app = pending_pair()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+    let received = start_quote(&mut app, client)?;
+    app.store.record(vec![(2, Mark::Matched)])?;
+    acknowledge(&mut app).await?;
+    ensure!(app.action(Action::Resume).await.is_err(), "raced GET");
+    timeout(Duration::from_secs(3), refuse_quote(listener)).await??;
+    timeout(Duration::from_secs(3), received).await??;
+    app.tick()?;
+    ensure!(!app.drain_writes(), "GET did not drain");
+    ensure!(app.ensure_rate_limit().is_err(), "lost GET Retry-After");
+    ensure!(app.pause_until.is_none(), "unexpected retry");
+    Ok(())
+}
+
+#[tokio::test]
+async fn preference_bursts_keep_the_last_values_at_shutdown() -> Result<()> {
+    let mut app = pending_pair()?;
+    for artist in ["one", "two", "three"] {
+        app.action(Action::SetName(artist.into())).await?;
+    }
+    app.shutdown_writes().await?;
+    let artist = app.store.idle()?.get::<String>("author")?;
+    ensure!(artist.as_deref() == Some("three"), "last preference lost");
     Ok(())
 }
 
@@ -277,7 +554,7 @@ async fn stop_before_first_poll_reopens_unsent_intent() -> Result<()> {
     pipe.submit(sent, "invalid!".into(), None);
     app.pause(Phase::Stopped)?;
     app.shutdown_writes().await?;
-    let (_, marks) = app.store.load()?.context("checkpoint")?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
     ensure!(
         marks == [Mark::Open, Mark::Pending],
         "only the unsent intent reopens"
@@ -293,7 +570,7 @@ async fn cluster_flag_prevents_submission_before_event_handling() -> Result<()> 
     let blocked = Arc::new(AtomicBool::new(true));
     pipe.submit(sent, "invalid!".into(), Some(blocked));
     app.shutdown_writes().await?;
-    let (_, marks) = app.store.load()?.context("checkpoint")?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
     ensure!(
         marks == [Mark::Open, Mark::Pending],
         "stale leader must not send"
@@ -308,7 +585,7 @@ async fn stop_accounts_for_late_receipts_without_resuming() -> Result<()> {
     enqueue(&mut app, 1, Reply::Limited(Duration::from_secs(60)))?;
     app.pause(Phase::Stopped)?;
     app.shutdown_writes().await?;
-    let (_, marks) = app.store.load()?.context("checkpoint")?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
     ensure!(
         marks == [Mark::Accepted, Mark::Open],
         "both outcomes committed"
@@ -330,7 +607,7 @@ async fn server_failure_keeps_uncertain_intent_and_late_success() -> Result<()> 
     ensure!(app.view.phase == Phase::Paused, "server outage pauses work");
     ensure!(app.pause_until.is_some(), "bounded automatic recovery");
     app.shutdown_writes().await?;
-    let (_, marks) = app.store.load()?.context("checkpoint")?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
     ensure!(
         marks == [Mark::Pending, Mark::Accepted],
         "never requeue an ambiguous POST"
@@ -365,7 +642,8 @@ async fn rejection_stops_on_repeat_and_exposes_reason() -> Result<()> {
         "recurring rejection stops the pass"
     );
     ensure!(app.view.status.contains("bad proof"), "show the rejection");
-    let (_, marks) = app.store.load()?.context("checkpoint")?;
+    app.shutdown_writes().await?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
     ensure!(marks == [Mark::Unresolved; 2], "no automatic replay");
     Ok(())
 }

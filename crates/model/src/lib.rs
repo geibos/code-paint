@@ -9,6 +9,6 @@ mod session;
 mod tests;
 
 pub use canvas::{Board, Pixel};
-pub use compute::{Challenge, Node, Outcome, Profile, Work};
+pub use compute::{BatchKey, Challenge, Node, Outcome, Profile, WINDOW, Work};
 pub use placement::{Candidate, Order, Preview, Request};
 pub use session::{Action, Phase, Snapshot};

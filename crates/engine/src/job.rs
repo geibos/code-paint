@@ -1,6 +1,6 @@
 use crate::placement::Placement;
 use anyhow::{Context as _, Result, ensure};
-use model::{Board, Challenge, Outcome, Pixel, Snapshot, Work};
+use model::{BatchKey, Board, Challenge, Outcome, Pixel, Snapshot, Work};
 use std::collections::{BTreeMap, VecDeque};
 use std::mem;
 use storage::{Checkpoint, Mark};
@@ -17,9 +17,25 @@ struct Portion {
     work: Work,
 }
 
+impl Portion {
+    fn cost(&self) -> u64 {
+        u64::from(self.work.attempts).saturating_mul(u64::from(self.work.challenge.kib))
+    }
+}
+
 struct Lease {
     node: String,
-    portion: Portion,
+    portions: Vec<Portion>,
+}
+
+impl Lease {
+    fn matches(&self, node: &str, replies: &[Outcome]) -> bool {
+        self.node == node
+            && self.portions.len() == replies.len()
+            && self.portions.iter().zip(replies).all(|(portion, reply)| {
+                portion.work.id == reply.id && portion.work.generation == reply.generation
+            })
+    }
 }
 
 /// Untrusted candidate for local verification before logging write intent.
@@ -99,7 +115,8 @@ pub struct Job {
     generation: u64,
     fetch_queue: VecDeque<usize>,
     ready: VecDeque<Portion>,
-    leased: BTreeMap<u64, Lease>,
+    leased: BTreeMap<BatchKey, Lease>,
+    next_id: u64,
     changes: Vec<Change>,
     accepted: usize,
     matched: usize,
@@ -140,6 +157,7 @@ impl Job {
             fetch_queue: VecDeque::new(),
             ready: VecDeque::new(),
             leased: BTreeMap::new(),
+            next_id: 0,
             changes: Vec::new(),
             accepted: 0,
             matched: 0,
@@ -210,10 +228,10 @@ impl Job {
     pub const fn pending(&self) -> usize {
         self.pending
     }
-    /// Number of active leases across all local and remote workers.
+    /// Number of points in active batches, counted against the prefetch limit.
     #[must_use]
     pub fn leased(&self) -> usize {
-        self.leased.len()
+        self.leased.values().map(|lease| lease.portions.len()).sum()
     }
 
     /// Prepared work not yet assigned.
@@ -221,6 +239,13 @@ impl Job {
     pub fn available(&self) -> usize {
         self.ready.len()
     }
+    /// Worst-case cost (attempts × KiB) of the next indivisible slice.
+    /// A reserve can wait if this would overrun the active worker's deadline.
+    #[must_use]
+    pub fn next_cost(&self) -> Option<u64> {
+        self.ready.front().map(Portion::cost)
+    }
+
     /// No work remains except explicit retries.
     #[must_use]
     pub const fn complete(&self) -> bool {
@@ -251,6 +276,9 @@ impl Job {
             && point.matching != matched
         {
             point.matching = matched;
+            if matched && point.mark == Mark::Open {
+                self.retire_ready(index);
+            }
             self.on_board = if matched {
                 self.on_board.saturating_add(1)
             } else {
@@ -258,6 +286,15 @@ impl Job {
             };
         }
     }
+    // Remove a priced match before the scheduler divides the backlog into shares.
+    // Leased and in-flight points are reconciled by their own completion paths.
+    fn retire_ready(&mut self, index: usize) {
+        if let Some(position) = self.ready.iter().position(|portion| portion.index == index) {
+            let _ = self.ready.remove(position);
+            self.transition(index, Mark::Matched);
+        }
+    }
+
     /// Whether to skip work that already matches on the current snapshot.
     pub fn skip_matching(&mut self, index: usize) -> bool {
         let matched = self
@@ -284,6 +321,9 @@ impl Job {
     }
     /// Stage a priced pixel for the next available computing device.
     pub fn offer(&mut self, index: usize, challenge: Challenge) {
+        if self.skip_matching(index) {
+            return;
+        }
         let Some(pixel) = self.pixel(index) else {
             return;
         };
@@ -305,36 +345,38 @@ impl Job {
     /// Limit a batch by the sum of attempts × KiB across its actual slices.
     /// A single indivisible slice may exceed the estimate, never the lease deadline.
     pub fn assign_within(&mut self, node: &str, limit: usize, mut budget: u64) -> Vec<Work> {
-        let mut batch = Vec::new();
-        while batch.len() < limit.min(64) {
-            let Some(mut portion) = self.next_portion(&mut budget, batch.len()) else {
+        let count = limit.min(64).min(self.available());
+        let mut portions = Vec::with_capacity(count);
+        while portions.len() < count {
+            let Some(portion) = self.next_portion(&mut budget, portions.len()) else {
                 break;
             };
-            portion.work.id = rand::random();
-            let _ = self.leased.insert(
-                portion.work.id,
-                Lease {
-                    node: node.to_owned(),
-                    portion,
-                },
-            );
-            batch.push(portion.work);
+            portions.push(portion);
         }
+        let Some(first) = portions.first() else {
+            return Vec::new();
+        };
+        let key = BatchKey::from(&first.work);
+        let batch = portions.iter().map(|portion| portion.work).collect();
+        let lease = Lease {
+            node: node.to_owned(),
+            portions,
+        };
+        let _ = self.leased.insert(key, lease);
         batch
     }
 
     fn next_portion(&mut self, budget: &mut u64, assigned: usize) -> Option<Portion> {
-        while let Some(portion) = self.ready.pop_front() {
-            if self.skip_matching(portion.index) {
-                continue;
-            }
-            let cost = u64::from(portion.work.attempts)
-                .saturating_mul(u64::from(portion.work.challenge.kib));
+        while let Some(mut portion) = self.ready.pop_front() {
+            let cost = portion.cost();
             if assigned > 0 && cost > *budget {
                 self.ready.push_front(portion);
                 break;
             }
             if self.charge_slice(portion.index) {
+                // At most SLICES IDs per target during this generation, even on reissue.
+                self.next_id = self.next_id.saturating_add(1);
+                portion.work.id = self.next_id;
                 *budget = budget.saturating_sub(cost);
                 return Some(portion);
             }
@@ -362,14 +404,33 @@ impl Job {
             if lease.node != node {
                 return true;
             }
-            self.reclaim(lease.portion);
+            for portion in lease.portions.drain(..) {
+                self.reclaim(portion);
+            }
             false
         });
         self.leased = leased;
     }
 
+    /// Reclaim just the failed batch, leaving this node's other work untouched.
+    pub fn revoke_batch(&mut self, node: &str, key: BatchKey) {
+        if self
+            .leased
+            .get(&key)
+            .is_some_and(|lease| lease.node == node)
+            && let Some(lease) = self.leased.remove(&key)
+        {
+            for portion in lease.portions {
+                self.reclaim(portion);
+            }
+        }
+    }
+
     fn reclaim(&mut self, portion: Portion) {
         let index = portion.index;
+        if self.skip_matching(index) {
+            return;
+        }
         let Some(point) = self.points.get_mut(index) else {
             return;
         };
@@ -382,22 +443,38 @@ impl Job {
         }
     }
 
-    /// Check the current generation, lease ID and owner without consuming the lease.
+    /// Accept only a full, ordered response to a single active lease. A reply
+    /// without solutions still consumes that lease, but never its sibling.
     #[must_use]
-    pub fn owns(&self, node: &str, reply: &Outcome) -> bool {
-        reply.generation == self.generation
-            && self
+    pub fn resolve_batch(
+        &mut self,
+        node: &str,
+        replies: &[Outcome],
+        mut verify: impl FnMut(Solution),
+    ) -> bool {
+        let Some(key) = replies.first().map(BatchKey::from) else {
+            return false;
+        };
+        if key.generation != self.generation
+            || !self
                 .leased
-                .get(&reply.id)
-                .is_some_and(|lease| lease.node == node)
+                .get(&key)
+                .is_some_and(|lease| lease.matches(node, replies))
+        {
+            return false;
+        }
+        let Some(lease) = self.leased.remove(&key) else {
+            return false;
+        };
+        for (portion, &reply) in lease.portions.into_iter().zip(replies) {
+            if let Some(solution) = self.resolve(portion, reply) {
+                verify(solution);
+            }
+        }
+        true
     }
 
-    /// Accept at most one response per active lease. Verification follows in the coordinator.
-    pub fn resolve(&mut self, node: &str, reply: Outcome) -> Option<Solution> {
-        if !self.owns(node, &reply) {
-            return None;
-        }
-        let portion = self.leased.remove(&reply.id)?.portion;
+    fn resolve(&mut self, portion: Portion, reply: Outcome) -> Option<Solution> {
         let work = portion.work;
         let index = portion.index;
         if self.skip_matching(index) {
@@ -483,6 +560,17 @@ impl Job {
         }
     }
 
+    /// Mark an intent pending after its transaction committed, without journaling it again.
+    pub fn intent_logged(&mut self, index: usize) {
+        let _ = self.update_mark(index, Mark::Pending);
+    }
+
+    /// Number of transitions awaiting handoff to the journal.
+    #[must_use]
+    pub const fn dirty(&self) -> usize {
+        self.changes.len()
+    }
+
     /// Take journal changes. Failure to persist them is fatal to this run.
     pub fn changes(&mut self) -> Vec<Change> {
         mem::take(&mut self.changes)
@@ -490,6 +578,7 @@ impl Job {
     /// User-initiated pass over unresolved points only.
     pub fn retry(&mut self) {
         self.generation = rand::random();
+        self.next_id = 0;
         for index in 0..self.points.len() {
             if let Some(point) = self.points.get_mut(index)
                 && point.mark == Mark::Unresolved

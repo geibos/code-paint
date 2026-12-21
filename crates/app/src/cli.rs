@@ -7,11 +7,15 @@ use std::{
     io::{self, IsTerminal as _, Write as _},
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    sync::LazyLock,
 };
 use storage::Store;
 
+static VERSION: LazyLock<String> =
+    LazyLock::new(|| format!("{} (LAN v{})", env!("CARGO_PKG_VERSION"), cluster::VERSION));
+
 #[derive(Parser)]
-#[command(version, about = "Canvas LAN painter. Only run on a trusted network.")]
+#[command(version = VERSION.as_str(), about = "Canvas LAN painter. Only run on a trusted network.")]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent CLI switches; incompatible modes are constrained by clap"

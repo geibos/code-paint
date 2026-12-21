@@ -328,17 +328,11 @@ impl Browser {
         &mut self,
         event: ServiceEvent,
         updates: &mpsc::Sender<Vec<Leader>>,
-        events: &Events,
     ) -> Result<()> {
         if self.observe(event)? {
             self.block_if_split();
             if self.leaders.is_empty() {
                 self.register()?;
-            }
-            if self.leaders.values().any(|peer| peer.version != VERSION) {
-                let _ = events.try_send(Event::Notice(
-                    "Incompatible coordinator protocol version".into(),
-                ));
             }
             updates.send(self.snapshot()).await?;
         }
@@ -348,17 +342,20 @@ impl Browser {
     pub(crate) async fn run(mut self, updates: mpsc::Sender<Vec<Leader>>, events: Events) {
         if let Err(error) = self.listen(&updates, &events).await {
             let _ = events
-                .send(Event::Notice(format!("mDNS stopped: {error}")))
+                .send(Event::Notice(format!("mDNS stopped: {error}")).into())
                 .await;
         }
     }
 
     fn check_neighbors(&self, events: &Events) {
         if !self.saw_neighbor {
-            let _ = events.try_send(Event::Notice(format!(
-                "No LAN peers on {}; if unexpected, check mDNS multicast",
-                self.lan.address
-            )));
+            let _ = events.try_send(
+                Event::Notice(format!(
+                    "No LAN peers on {}; if unexpected, check mDNS multicast",
+                    self.lan.address
+                ))
+                .into(),
+            );
         }
     }
 
@@ -368,10 +365,10 @@ impl Browser {
         let mut checked = false;
         loop {
             tokio::select! {
-                change=self.changes.recv_async()=> self.change(change.context("browser disconnected")?,updates,events).await?,
+                change=self.changes.recv_async()=> self.change(change.context("browser disconnected")?,updates).await?,
                 event=self.monitor.recv_async()=>{
                     if let DaemonEvent::Error(error)=event? {
-                        let _=events.try_send(Event::Notice(format!("mDNS error: {error}")));
+                        let _=events.try_send(Event::Notice(format!("mDNS error: {error}")).into());
                     }
                 }
                 ()=&mut check,if !checked=>{

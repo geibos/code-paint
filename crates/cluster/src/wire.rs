@@ -3,8 +3,8 @@ use crate::{
     protocol::{self, frame::Payload},
 };
 use anyhow::{Context as _, Result, ensure};
-use model::{Challenge, Node, Outcome, Pixel, Profile, Work};
-use std::time::Duration;
+use model::{BatchKey, Challenge, Node, Outcome, Pixel, Profile, WINDOW, Work};
+use std::{mem, time::Duration};
 use tokio::time::Instant;
 
 pub(crate) fn valid_id(identity: &str) -> bool {
@@ -35,14 +35,29 @@ pub(crate) fn validate(node: &Node) -> Result<()> {
         profile.threads <= 256 && node.capacity <= 4096,
         "invalid compute capacity"
     );
-    let speeds = [node.cpu_hps, node.gpu_hps, profile.cpu_hps, profile.gpu_hps];
+    ensure!(metadata(profile), "invalid profile text");
+    validate_measurements(node)
+}
+
+fn validate_measurements(node: &Node) -> Result<()> {
+    let profile = &node.profile;
+    ensure!(
+        usize::try_from(node.inflight)? <= WINDOW && (0.0..=1.0).contains(&node.utilization),
+        "invalid compute window"
+    );
+    let speeds = [
+        node.cpu_hps,
+        node.gpu_hps,
+        profile.cpu_hps,
+        profile.gpu_hps,
+        node.active_rate,
+    ];
     ensure!(
         speeds
             .into_iter()
             .all(|speed| (0.0..=1.0e15).contains(&speed)),
         "invalid speed"
     );
-    ensure!(metadata(profile), "invalid profile text");
     Ok(())
 }
 
@@ -62,25 +77,37 @@ pub(crate) fn peer(node: &Node) -> protocol::Peer {
         gpu_hps: node.gpu_hps,
         busy: node.busy,
         capacity: node.capacity,
+        utilization: node.utilization,
+        active_rate: node.active_rate,
+        inflight: node.inflight,
+        job_active: node.job_active,
     }
 }
 
-fn decode_peer(remote: protocol::Peer) -> Result<Node> {
-    let profile = Profile {
+fn decode_profile(remote: &mut protocol::Peer) -> Result<Profile> {
+    Ok(Profile {
         threads: remote.threads.try_into()?,
         gpu: remote.gpu,
         cpu_hps: remote.calibrated_cpu,
         gpu_hps: remote.calibrated_gpu,
-        device: remote.device,
-        fingerprint: remote.fingerprint,
-        warning: remote.warning,
-    };
+        device: mem::take(&mut remote.device),
+        fingerprint: mem::take(&mut remote.fingerprint),
+        warning: remote.warning.take(),
+    })
+}
+
+fn decode_peer(mut remote: protocol::Peer) -> Result<Node> {
+    let profile = decode_profile(&mut remote)?;
     Ok(Node {
         id: remote.id,
         name: remote.name,
         connected: true,
         busy: remote.busy,
         capacity: remote.capacity,
+        utilization: remote.utilization,
+        active_rate: remote.active_rate,
+        inflight: remote.inflight,
+        job_active: remote.job_active,
         cpu_hps: remote.cpu_hps,
         gpu_hps: remote.gpu_hps,
         rtt_ms: 0.0,
@@ -236,17 +263,28 @@ fn matches_work(work: &Work, outcome: &Outcome) -> bool {
 }
 
 impl Lease {
+    pub(crate) fn key(&self) -> Option<BatchKey> {
+        self.work.first().map(BatchKey::from)
+    }
+
+    pub(crate) fn overlaps(&self, batch: &[Work]) -> bool {
+        self.work.iter().any(|work| {
+            batch
+                .iter()
+                .any(|other| work.generation == other.generation && work.id == other.id)
+        })
+    }
+
     pub(crate) fn accepts(&self, outcomes: &[Outcome]) -> bool {
+        // check_work already established distinct IDs within the lease.
         self.deadline > Instant::now()
             && !outcomes.is_empty()
-            && outcomes.len() <= self.work.len()
-            && outcomes.iter().enumerate().all(|(index, outcome)| {
-                !outcomes
-                    .iter()
-                    .take(index)
-                    .any(|other| other.id == outcome.id)
-                    && self.work.iter().any(|work| matches_work(work, outcome))
-            })
+            && outcomes.len() == self.work.len()
+            && self
+                .work
+                .iter()
+                .zip(outcomes)
+                .all(|(work, answer)| matches_work(work, answer))
     }
 }
 

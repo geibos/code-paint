@@ -1,5 +1,5 @@
-use crate::Job;
-use model::{Board, Challenge, Outcome, Pixel};
+use crate::{Job, Solution};
+use model::{BatchKey, Board, Challenge, Outcome, Pixel, Work};
 use storage::{Checkpoint, Mark};
 
 fn board() -> Board {
@@ -80,26 +80,32 @@ fn cost_limit_keeps_the_expensive_tail_unleased_and_uncharged() {
     );
 }
 
+fn candidate(job: &mut Job, node: &str, answer: Outcome) -> Option<Solution> {
+    let mut found = None;
+    let accepted = job.resolve_batch(node, &[answer], |solution| found = Some(solution));
+    assert_eq!(accepted, found.is_some(), "single candidate batch");
+    found
+}
+
 #[test]
 fn old_session_and_duplicate_lose_lease() {
-    let mut job =
-        Job::restore(checkpoint(), vec![Mark::Open; 2], &board()).expect("valid open checkpoint");
-    assert_eq!(job.fetch(2), vec![0], "matching pixel already done");
-    job.offer(0, CHALLENGE);
-    let first = job.assign("one", 1).pop().expect("first lease");
+    let (mut job, mut outcome) = active_lease();
     job.revoke("one");
     let second = job.assign("two", 1).pop().expect("reissued lease");
-    let mut outcome = Outcome {
-        generation: first.generation,
-        id: first.id,
-        nonce: Some(first.start),
-        hashes: 1,
-    };
-    assert!(job.resolve("one", outcome).is_none(), "old work superseded");
+    assert!(
+        candidate(&mut job, "one", outcome).is_none(),
+        "old work superseded"
+    );
     outcome.id = second.id;
     outcome.nonce = Some(second.start);
-    assert!(job.resolve("two", outcome).is_some(), "new result accepted");
-    assert!(job.resolve("two", outcome).is_none(), "duplicate ignored");
+    assert!(
+        candidate(&mut job, "two", outcome).is_some(),
+        "new result accepted"
+    );
+    assert!(
+        candidate(&mut job, "two", outcome).is_none(),
+        "duplicate ignored"
+    );
 }
 
 fn active_lease() -> (Job, Outcome) {
@@ -108,33 +114,102 @@ fn active_lease() -> (Job, Outcome) {
     assert_eq!(job.fetch(1), vec![0], "first pixel needs a lease");
     job.offer(0, CHALLENGE);
     let work = job.assign("one", 1).pop().expect("active lease");
-    let reply = Outcome {
+    (job, answer_for(work))
+}
+
+fn answer_for(work: Work) -> Outcome {
+    Outcome {
         generation: work.generation,
         id: work.id,
         nonce: Some(work.start),
         hashes: 1,
-    };
-    (job, reply)
+    }
 }
 
 #[test]
 fn stale_reply_keeps_current_lease() {
     let (mut job, reply) = active_lease();
-    let stale = Outcome {
-        generation: !reply.generation,
-        ..reply
+    let mut stale = reply;
+    stale.generation = !reply.generation;
+    let mut unknown = reply;
+    unknown.id = !reply.id;
+    assert!(candidate(&mut job, "one", stale).is_none(), "stale pass");
+    assert!(candidate(&mut job, "one", unknown).is_none(), "unknown");
+    assert!(candidate(&mut job, "two", reply).is_none(), "wrong owner");
+    assert_eq!(job.leased(), 1, "lease remains active");
+    assert!(
+        candidate(&mut job, "one", reply).is_some(),
+        "current reply valid"
+    );
+    assert_eq!(job.leased(), 0, "lease consumed");
+}
+
+fn sibling_leases() -> (Job, Work, Work) {
+    let mut canvas = board();
+    canvas.rgb.fill([0; 3]);
+    let mut job = Job::restore(checkpoint(), vec![Mark::Open; 2], &canvas).expect("job");
+    for target in job.fetch(2) {
+        job.offer(target, CHALLENGE);
+    }
+    let first = job.assign("one", 1)[0];
+    let second = job.assign("one", 1)[0];
+    let _ = job.changes();
+    (job, first, second)
+}
+
+#[test]
+fn only_a_current_decline_spends_the_revocation_budget() {
+    let (mut job, first, _) = sibling_leases();
+    let key = BatchKey::from(&first);
+    let mut stale = key;
+    stale.generation = !key.generation;
+    job.revoke_batch("two", key);
+    job.revoke_batch("one", stale);
+    assert_eq!(job.leased(), 2, "wrong owner or generation ignored");
+    job.revoke_batch("one", key);
+    job.revoke_batch("one", key);
+    assert_eq!(job.leased(), 1, "only the first batch returned");
+    let charged = Mark::Budget {
+        slices: 1,
+        conflicts: 0,
+        revoked: 1,
     };
-    let unknown = Outcome {
-        id: !reply.id,
-        ..reply
-    };
-    assert!(!job.owns("one", &stale), "wrong generation");
-    assert!(!job.owns("one", &unknown), "unknown lease");
-    assert!(!job.owns("two", &reply), "wrong owner");
-    assert!(job.resolve("one", stale).is_none(), "stale reply rejected");
-    assert!(job.owns("one", &reply), "lease remains active");
-    assert!(job.resolve("one", reply).is_some(), "current reply valid");
-    assert!(!job.owns("one", &reply), "lease consumed");
+    assert_eq!(job.changes(), vec![(0, charged)], "one charge");
+}
+
+#[test]
+fn rejecting_one_batch_preserves_sibling_and_replacement() {
+    let (mut job, first, second) = sibling_leases();
+    let key = BatchKey::from(&first);
+    job.revoke_batch("one", key);
+    let replay = job.assign("one", 1)[0];
+    assert_eq!(replay.pixel, first.pixel, "the failed pixel is reissued");
+    assert_ne!(replay.id, first.id, "stale responses will not match");
+    job.revoke_batch("one", key);
+    let answer = answer_for(second);
+    assert!(
+        candidate(&mut job, "one", answer).is_some(),
+        "sibling still eligible"
+    );
+    assert_eq!(job.leased(), 1, "replacement not released by stale failure");
+}
+
+#[test]
+fn logged_intent_skips_duplicate_journal_and_tracks_pending_receipt() {
+    let (mut job, reply) = active_lease();
+    let proof = candidate(&mut job, "one", reply).expect("candidate");
+    let _ = job.changes();
+    job.intent_logged(proof.index);
+    assert_eq!(job.pending(), 1, "pending receipt");
+    assert_eq!(job.dirty(), 0, "intent is already durable");
+    job.transition(proof.index, Mark::Accepted);
+    assert_eq!(job.pending(), 0, "receipt accounted for");
+    assert_eq!(job.dirty(), 1, "one receipt to write");
+    assert_eq!(
+        job.changes(),
+        vec![(0, Mark::Accepted)],
+        "no duplicate intent"
+    );
 }
 
 #[test]
@@ -219,13 +294,13 @@ fn revoked_leases_stop_after_repeated_disconnects() {
 fn conflicts_survive_recovery() {
     let (mut job, mut reply) = active_lease();
     for _ in 0..2 {
-        assert!(job.resolve("one", reply).is_some(), "valid lease");
+        assert!(candidate(&mut job, "one", reply).is_some(), "valid lease");
         job.transition(0, Mark::Pending);
         job.conflict(0);
         job = resume(job);
         reply = next_lease(&mut job);
     }
-    assert!(job.resolve("one", reply).is_some(), "last attempt");
+    assert!(candidate(&mut job, "one", reply).is_some(), "last attempt");
     job.transition(0, Mark::Pending);
     job.conflict(0);
     assert!(job.complete(), "last conflict ends automatic retries");
@@ -238,7 +313,7 @@ fn interrupted_assignment_and_rate_limits_spend_slices() {
     for _ in 0..3 {
         job = resume(job);
         let reply = next_lease(&mut job);
-        assert!(job.resolve("one", reply).is_some(), "valid lease");
+        assert!(candidate(&mut job, "one", reply).is_some(), "valid lease");
         job.transition(0, Mark::Pending);
         job.transition(0, Mark::Open);
     }
@@ -255,7 +330,10 @@ fn exhaust_slice(job: &mut Job) {
         nonce: None,
         hashes: work.attempts,
     };
-    assert!(job.resolve("worker", reply).is_none(), "no candidate found");
+    assert!(
+        job.resolve_batch("worker", &[reply], |_| panic!("unexpected candidate")),
+        "a full, unsuccessful search spends the slice"
+    );
 }
 
 #[test]

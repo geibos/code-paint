@@ -1,5 +1,5 @@
 use crate::{
-    CONNECT, DEAD, Lan, MAX_PEERS, Shared, Signal, VERSION,
+    CONNECT, DEAD, HEARTBEAT, Lan, MAX_PEERS, MEASUREMENTS, Shared, Signal, VERSION,
     protocol::{
         self,
         cluster_client::ClusterClient,
@@ -14,15 +14,15 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use model::Node;
+use model::{Node, WINDOW};
 use std::{error::Error, fmt, net::SocketAddr, sync::Arc};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc::{self, error::TrySendError},
     task::JoinSet,
-    time::{Instant, timeout},
+    time::{Instant, Interval, MissedTickBehavior, interval, timeout},
 };
-use tokio_stream::{StreamExt as _, adapters::Map, wrappers::ReceiverStream};
+use tokio_stream::{StreamExt as _, adapters::FilterMap, wrappers::ReceiverStream};
 use tonic::{
     Request, Response, Status, Streaming,
     transport::{Channel, Endpoint},
@@ -77,6 +77,38 @@ pub(crate) fn enqueue<Message>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Tick {
+    Heartbeat,
+    Stats,
+}
+
+pub(crate) struct Timers {
+    heartbeat: Interval,
+    measurements: Interval,
+}
+
+impl Timers {
+    pub(crate) fn new() -> Self {
+        let mut heartbeat = interval(HEARTBEAT);
+        let mut measurements = interval(MEASUREMENTS);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        measurements.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        Self {
+            heartbeat,
+            measurements,
+        }
+    }
+
+    /// Cancel-safe: interval ticks are consumed only when their branch wins.
+    pub(crate) async fn next(&mut self) -> Tick {
+        tokio::select! {
+            _=self.heartbeat.tick()=>Tick::Heartbeat,
+            _=self.measurements.tick()=>Tick::Stats,
+        }
+    }
+}
+
 #[derive(Default)]
 enum Probe {
     #[default]
@@ -124,7 +156,6 @@ impl Heartbeat {
     pub(crate) fn tick<Message>(
         &mut self,
         output: &mpsc::Sender<Message>,
-        local: &Node,
         encode: impl Fn(Payload) -> Message,
     ) -> Result<()> {
         ensure!(!output.is_closed(), Disconnect::Closed);
@@ -143,10 +174,6 @@ impl Heartbeat {
         }
         self.nonce = nonce;
         self.probe = Probe::Queued(Instant::now());
-        // Leave room for a pong and a mandatory result or cancellation.
-        if output.capacity() > 2 {
-            let _ = enqueue(output, || encode(Payload::Stats(wire::peer(local))))?;
-        }
         Ok(())
     }
 
@@ -163,24 +190,39 @@ impl Heartbeat {
     }
 }
 
+// Measurements are best effort: leave room for both leases and a control frame.
+pub(crate) fn stats<Message>(
+    output: &mpsc::Sender<Message>,
+    local: &Node,
+    encode: impl FnOnce(Payload) -> Message,
+) -> Result<()> {
+    if output.capacity() > WINDOW + 1 {
+        let _ = enqueue(output, || encode(Payload::Stats(wire::peer(local))))?;
+    }
+    Ok(())
+}
+
 type Queued = (protocol::Frame, Option<Instant>);
 type Pending = Result<Queued, Status>;
 type ResponseFrame = Result<protocol::Frame, Status>;
-type Encode = fn(Pending) -> ResponseFrame;
+type Encode = fn(Pending) -> Option<ResponseFrame>;
 pub(crate) type ResponseTx = mpsc::Sender<Pending>;
 
 // Deduct time spent waiting for tonic's HTTP/2 flow-control window. The
 // receiver's monotonic clock does not share an epoch with the coordinator.
-pub(crate) fn before_send(pending: Pending) -> ResponseFrame {
-    let (mut message, deadline) = pending?;
+pub(crate) fn before_send(pending: Pending) -> Option<ResponseFrame> {
+    let (mut message, deadline) = match pending {
+        Ok(queued) => queued,
+        Err(status) => return Some(Err(status)),
+    };
     if let (Some(until), Some(Payload::Assign(batch))) = (deadline, &mut message.payload) {
         let left = until.saturating_duration_since(Instant::now()).as_millis();
         batch.ttl_ms = u32::try_from(left).unwrap_or_default().min(batch.ttl_ms);
         if batch.ttl_ms == 0 {
-            message.payload = Some(Payload::Cancel(true));
+            return None;
         }
     }
-    Ok(message)
+    Some(Ok(message))
 }
 
 pub(crate) struct Join {
@@ -192,7 +234,7 @@ pub(crate) struct Join {
 pub(crate) enum Incoming {
     Join(Box<Join>),
     Conflict,
-    Incompatible,
+    Incompatible(u32),
 }
 
 struct Admission(mpsc::Sender<Incoming>, Arc<Shared>);
@@ -200,7 +242,7 @@ struct Admission(mpsc::Sender<Incoming>, Arc<Shared>);
 impl Admission {
     fn accept(&self, first: protocol::Frame) -> Result<Node, Status> {
         if first.version != VERSION {
-            let _ = self.0.try_send(Incoming::Incompatible);
+            let _ = self.0.try_send(Incoming::Incompatible(first.version));
             return Err(Status::failed_precondition("incompatible protocol version"));
         }
         let Ok(Payload::Hello(peer)) = wire::payload(first, "") else {
@@ -218,7 +260,7 @@ impl Admission {
 
 #[tonic::async_trait]
 impl Cluster for Admission {
-    type JoinStream = Map<ReceiverStream<Pending>, Encode>;
+    type JoinStream = FilterMap<ReceiverStream<Pending>, Encode>;
 
     async fn join(
         &self,
@@ -237,7 +279,9 @@ impl Cluster for Admission {
             output,
         })))?;
         let encode: Encode = before_send;
-        Ok(Response::new(ReceiverStream::new(responses).map(encode)))
+        Ok(Response::new(
+            ReceiverStream::new(responses).filter_map(encode),
+        ))
     }
 
     async fn report(

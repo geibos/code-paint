@@ -64,6 +64,37 @@ pub struct Profile {
     pub warning: Option<String>,
 }
 
+/// Limit on independent batches outstanding for one session, including the active one.
+pub const WINDOW: usize = 2;
+
+/// Unique identity within a coordinator session. The first work ID follows the batch
+/// through the executor and the ordered outcome list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BatchKey {
+    /// Current pass.
+    pub generation: u64,
+    /// First work ID in the original ordered batch.
+    pub first: u64,
+}
+
+impl From<&Work> for BatchKey {
+    fn from(work: &Work) -> Self {
+        Self {
+            generation: work.generation,
+            first: work.id,
+        }
+    }
+}
+
+impl From<&Outcome> for BatchKey {
+    fn from(outcome: &Outcome) -> Self {
+        Self {
+            generation: outcome.generation,
+            first: outcome.id,
+        }
+    }
+}
+
 /// A cluster participant and its latest reported statistics.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Node {
@@ -86,4 +117,12 @@ pub struct Node {
     pub busy: bool,
     /// Advertised capacity for work in a batch.
     pub capacity: u32,
+    /// Fraction of the observation window spent executing batches, from zero to one.
+    pub utilization: f64,
+    /// Measured throughput during execution, in KiB times hashes per second.
+    pub active_rate: f64,
+    /// Batches currently assigned, including the one executing.
+    pub inflight: u32,
+    /// Whether the coordinator has a running job.
+    pub job_active: bool,
 }

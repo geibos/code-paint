@@ -108,7 +108,7 @@ async fn offline_pass_restores_without_the_source_file() -> Result<()> {
     let _finished =
         tokio::try_join!(app.run(input, sender), operator.exercise(&path)).context("dry run")?;
     ensure!(
-        !app.store.unfinished()?,
+        !app.store.idle()?.unfinished()?,
         "finished jobs must not remain resumable"
     );
     Ok(())

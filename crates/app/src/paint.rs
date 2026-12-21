@@ -7,13 +7,16 @@ use core::time::Duration;
 use engine::{Job, Solution};
 use feed::{Action, Feed};
 use gate::{BlockFlag, Gate};
+use journal::Done;
+pub(crate) use journal::{Journal, Saved};
 use model::{Board, Challenge, Phase};
-use std::{collections::VecDeque, future::pending, time::Instant};
+use std::{collections::VecDeque, future::pending, mem, time::Instant};
 use storage::Mark;
 use tokio::{task::JoinSet, time::timeout};
 
 mod feed;
 mod gate;
+mod journal;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +41,8 @@ pub(crate) struct Pipeline {
     writes: JoinSet<Receipt>,
     candidates: VecDeque<Solution>,
     verified: VecDeque<Solution>,
+    logging: Vec<Solution>,
+    approved: Vec<Solution>,
     pricing: usize,
     verifying: usize,
 }
@@ -74,12 +79,14 @@ impl Pipeline {
             writes: JoinSet::new(),
             candidates: VecDeque::new(),
             verified: VecDeque::new(),
+            logging: Vec::new(),
+            approved: Vec::new(),
             pricing: 0,
             verifying: 0,
         }
     }
 
-    // JoinSet::join_next is cancel safe: pause and conflict handling can preempt this wait.
+    /// cancel-safe: yes; `JoinSet::join_next` leaves every unreceived completion queued.
     pub(crate) async fn next(source: Option<&mut Self>) -> Result<Ready> {
         let Some(pipeline) = source else {
             return pending().await;
@@ -90,6 +97,10 @@ impl Pipeline {
             Some(report)=pipeline.requests.join_next()=>Ok(Ready(Completion::Work(report?))),
             else=>pending().await,
         }
+    }
+
+    pub(crate) const fn pricing(&self) -> usize {
+        self.pricing
     }
 
     pub(crate) fn verify(&mut self, candidate: Solution) {
@@ -117,9 +128,16 @@ impl Pipeline {
             .saturating_sub(self.writes.len())
             .saturating_sub(self.candidates.len())
             .saturating_sub(self.verified.len())
+            .saturating_sub(self.logging.len())
+            .saturating_sub(self.approved.len())
     }
 
     fn prefetch(&mut self, job: &mut Job) {
+        // A stalled disk may delay the next drain. Service work already admitted
+        // but do not keep pulling new points from the entire frozen image.
+        if job.dirty() >= BUFFER {
+            return;
+        }
         let count = PRICE_WINDOW
             .saturating_sub(self.pricing)
             .min(self.capacity(job));
@@ -170,11 +188,39 @@ impl Pipeline {
                 break;
             };
             if solution.work.generation == job.generation() && !job.skip_matching(solution.index) {
-                job.transition(solution.index, Mark::Pending);
                 selected.push(solution);
             }
         }
         selected
+    }
+
+    fn approve(&mut self) {
+        if !self.logging.is_empty() {
+            self.approved = mem::take(&mut self.logging);
+        }
+    }
+
+    fn publish(&mut self, job: &mut Job, link: Option<&Link>) {
+        // A refresh or a WS edit could have arrived during the commit.
+        for solution in mem::take(&mut self.approved) {
+            if solution.work.generation == job.generation() && !job.skip_matching(solution.index) {
+                job.intent_logged(solution.index);
+                self.submit(
+                    solution,
+                    job.saved().author.clone(),
+                    link.map(Link::block_flag),
+                );
+            }
+        }
+    }
+
+    fn withdraw(&mut self, job: &mut Job) {
+        // Even a still-running commit can land after Stop. Its compensating
+        // changes are serialized behind it, never ahead of it.
+        for solution in self.logging.drain(..).chain(self.approved.drain(..)) {
+            job.intent_logged(solution.index);
+            job.transition(solution.index, Mark::Open);
+        }
     }
 }
 
@@ -183,6 +229,47 @@ impl Pipeline {
     reason = "Runtime's coordinator pipeline is separate from UI and LAN lifecycle methods"
 )]
 impl Runtime {
+    pub(crate) fn committed(&mut self, done: Result<Done>) -> Result<()> {
+        let saved = match self.store.accept(done?) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.journal_failed(&error);
+                return Ok(());
+            }
+        };
+        match saved {
+            Saved::Progress => {
+                if let Some(pipe) = &mut self.pipeline {
+                    pipe.approve();
+                }
+            }
+            Saved::Loaded(checkpoint) => return self.loaded(*checkpoint),
+            Saved::Replaced(launch) => return self.replaced(*launch),
+            Saved::Completed => self.pass_finished(),
+            Saved::Cleared => self.cleared(),
+        }
+        self.tick()
+    }
+
+    fn journal_failed(&mut self, error: &Error) {
+        // Detach the failed pass before cancellation can stage any more marks.
+        // Keep only the pipeline until outstanding HTTP limits have been read.
+        let _failed = self.job.take();
+        self.cancel_publications();
+        self.cancel_leases();
+        self.abort_preview();
+        self.pending_resume = None;
+        self.active_since = None;
+        if !self.drain_writes() {
+            self.pipeline = None;
+        }
+        if self.view.coordinator && !self.conflict {
+            self.view.phase = Phase::Stopped;
+        }
+        self.view.errors = self.view.errors.saturating_add(1);
+        self.status(format!("Local journal failed: {error:#}"));
+    }
+
     pub(crate) fn progress(&mut self, ready: Ready) -> Result<()> {
         match ready.0 {
             Completion::Write(receipt) => self.record_receipt(receipt)?,
@@ -263,14 +350,9 @@ impl Runtime {
             .pipeline
             .as_mut()
             .context("Missing Canvas connection")?;
-        let batch = pipe.batch(job);
-        // No POST is spawned until the entire batch's pending intents are durable.
-        if !batch.is_empty() {
-            self.store.record(&job.changes())?;
-        }
-        for solution in batch {
-            let blocked = self.link.as_ref().map(Link::block_flag);
-            pipe.submit(solution, job.saved().author.clone(), blocked);
+        pipe.publish(job, self.link.as_ref());
+        if !self.store.busy() {
+            pipe.logging = pipe.batch(job);
         }
         pipe.check_proofs();
         pipe.prefetch(job);
@@ -372,20 +454,46 @@ impl Runtime {
         Ok(())
     }
 
-    pub(crate) fn cancel_publications(&self) {
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        if self.store.busy() {
+            return Ok(());
+        }
+        let Some(job) = &mut self.job else {
+            return Ok(());
+        };
+        let mut changes = job.changes();
         if let Some(pipe) = &self.pipeline {
+            changes.extend(
+                pipe.logging
+                    .iter()
+                    .map(|proof| (proof.index, Mark::Pending)),
+            );
+        }
+        if !changes.is_empty() {
+            self.store.record(changes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel_publications(&mut self) {
+        if let Some(pipe) = &mut self.pipeline {
             pipe.gate.stop();
+            if let Some(job) = &mut self.job {
+                pipe.withdraw(job);
+            }
         }
     }
 
     pub(crate) fn drain_writes(&self) -> bool {
-        self.pipeline
-            .as_ref()
-            .is_some_and(|pipe| !pipe.writes.is_empty() || pipe.requests.len() > pipe.verifying)
+        self.store.busy()
+            || self
+                .pipeline
+                .as_ref()
+                .is_some_and(|pipe| !pipe.writes.is_empty() || pipe.requests.len() > pipe.verifying)
     }
 
     fn collect_receipts(&mut self) -> Result<()> {
-        if !self.drain_writes() {
+        if self.pipeline.is_none() {
             return Ok(());
         }
         while let Some(done) = self
@@ -395,7 +503,10 @@ impl Runtime {
         {
             self.record_receipt(done?)?;
         }
-        if self.view.phase != Phase::Running {
+        if matches!(
+            self.view.phase,
+            Phase::Stopped | Phase::Paused | Phase::Conflict | Phase::Idle
+        ) {
             self.finish_pause()?;
         }
         Ok(())
@@ -426,13 +537,17 @@ impl Runtime {
     }
 
     pub(crate) async fn shutdown_writes(&mut self) -> Result<()> {
-        if self.drain_writes() {
-            self.view.phase = Phase::Stopped;
-            if let Ok(drained) = timeout(SHUTDOWN_GRACE, self.finish_writes()).await {
-                drained?;
-            }
+        self.cancel_publications();
+        self.view.phase = Phase::Stopped;
+        let receipts = timeout(SHUTDOWN_GRACE, self.finish_writes()).await;
+        // Only HTTP is subject to the grace period. Never abandon a SQLite
+        // transaction (or unlock the state directory while one is running).
+        self.flush()?;
+        while let Some(done) = self.store.next().await {
+            let _saved = self.store.accept(done?)?;
+            self.flush()?;
         }
-        self.flush()
+        receipts.unwrap_or(Ok(()))
     }
 
     /// cancel-safe: yes; unreceived writes keep their durable pending intent.
@@ -448,15 +563,7 @@ impl Runtime {
 
     fn record_receipt(&mut self, receipt: Receipt) -> Result<()> {
         match receipt {
-            Receipt::Unsent(index) => {
-                let job = self.job.as_mut().context("Missing job")?;
-                job.transition(index, Mark::Open);
-                if self.view.phase == Phase::Running {
-                    self.pause(Phase::Paused)?;
-                    self.status("Publication cancelled · resume manually");
-                }
-                Ok(())
-            }
+            Receipt::Unsent(index) => self.unsent(index),
             Receipt::Sent {
                 solution,
                 duration,
@@ -464,8 +571,33 @@ impl Runtime {
             } => {
                 self.metrics
                     .api(duration, matches!(response, Ok(Reply::Accepted)));
+                if self.job.is_none() && self.view.phase != Phase::Running {
+                    return self.detached_response(response);
+                }
                 self.receipt(solution, response)
             }
+        }
+    }
+
+    fn unsent(&mut self, index: usize) -> Result<()> {
+        if let Some(job) = &mut self.job {
+            job.transition(index, Mark::Open);
+        }
+        if self.view.phase == Phase::Running {
+            self.pause(Phase::Paused)?;
+            self.status("Publication cancelled · resume manually");
+        }
+        Ok(())
+    }
+
+    fn detached_response(&mut self, response: Result<Reply>) -> Result<()> {
+        // Never write a late success or rejection over the durable Pending
+        // marker once the transaction history is no longer trustworthy.
+        match response {
+            Ok(Reply::Limited(wait)) => self.backoff("Canvas rate limit", Some(wait)),
+            Ok(Reply::Closed(reason)) => self.stop_canvas(&format!("Canvas closed: {reason}")),
+            Ok(Reply::Accepted | Reply::Conflict | Reply::Invalid(_) | Reply::Server(_)) => Ok(()),
+            Err(error) => self.request_failed(&error),
         }
     }
 
@@ -580,21 +712,37 @@ impl Runtime {
 
     fn complete_pass(&mut self) -> Result<()> {
         self.flush()?;
+        if self.store.busy() {
+            return Ok(());
+        }
+        if self.job.as_ref().context("Missing job")?.unresolved() > 0 {
+            self.pass_finished();
+            return Ok(());
+        }
+        self.store.start(|store| {
+            store.finish()?;
+            Ok(Saved::Completed)
+        })
+    }
+
+    fn pass_finished(&mut self) {
         self.cancel_leases();
         if let Some(started) = self.active_since.take() {
             self.view.elapsed = started.elapsed().as_secs_f64();
         }
-        self.view.phase = Phase::Finished;
+        if !self.conflict {
+            self.view.phase = Phase::Finished;
+        }
         self.view.synced = false;
+        self.pending_resume = None;
+        self.pause_until = None;
         self.view.resumable = self.job.as_ref().is_some_and(|job| job.unresolved() > 0);
         if self.view.resumable {
             self.status("Pass complete · retry unresolved or finish");
         } else {
             self.pipeline = None;
-            self.store.finish()?;
             self.status("Pass complete");
         }
-        Ok(())
     }
 }
 

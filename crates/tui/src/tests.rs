@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
 use crossterm::event::{Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers};
-use model::{Action, Candidate, Phase, Preview, Request, Snapshot};
+use model::{Action, Candidate, Node, Phase, Preview, Request, Snapshot};
 use ratatui::{Terminal, backend::TestBackend, buffer::Cell, style::Color};
 use tokio::sync::{mpsc, watch};
 
@@ -449,6 +449,129 @@ fn worker_hides_canvas_and_blocks_new_jobs() -> Result<()> {
     let text = user.screen(90, 26)?.text;
     ensure!(text.contains("Worker") && text.contains("Searching for coordinator"));
     ensure!(!text.contains("Canvas") && !text.contains("Open image"));
+    Ok(())
+}
+
+fn computing() -> Node {
+    Node {
+        name: "local".into(),
+        connected: true,
+        busy: true,
+        job_active: true,
+        cpu_hps: 12.5,
+        gpu_hps: 37.5,
+        utilization: 0.75,
+        inflight: 2,
+        active_rate: 98_765.0,
+        ..Node::default()
+    }
+}
+
+fn cluster() -> Snapshot {
+    let mut waiting = Node {
+        name: "next".into(),
+        busy: false,
+        inflight: 1,
+        ..computing()
+    };
+    waiting.profile.cpu_hps = 900.0;
+    let idle = Node {
+        name: "free".into(),
+        connected: true,
+        ..Node::default()
+    };
+    let offline = Node {
+        name: "lost".into(),
+        connected: false,
+        ..computing()
+    };
+    let mut snapshot = running();
+    snapshot.nodes = vec![computing(), waiting, idle, offline];
+    snapshot
+}
+
+#[test]
+fn telemetry_worker_keeps_running_between_batches_and_shows_local_averages() -> Result<()> {
+    let mut user = Operator::new(Snapshot {
+        nodes: vec![computing(), computing()],
+        ..Snapshot::default()
+    });
+    for (busy, inflight, state, slots) in [(true, 2, "busy", "2/2"), (false, 0, "waiting", "0/2")] {
+        let local = user.snapshot.nodes.first_mut().context("local node")?;
+        local.busy = busy;
+        local.inflight = inflight;
+        let text = user.screen(50, 15)?.text;
+        let title = text.lines().next().context("title")?;
+        ensure!(title.contains("Running"), "{text}");
+        for field in [state, slots, "75%", "CPU 12.5", "GPU 37.5 H/s"] {
+            ensure!(text.contains(field), "{text}");
+        }
+    }
+    let local = user.snapshot.nodes.first_mut().context("local node")?;
+    local.job_active = false;
+    let idle = user.screen(50, 15)?.text;
+    ensure!(idle.contains("Idle") && idle.contains("idle"), "{idle}");
+    Ok(())
+}
+
+#[test]
+fn telemetry_never_substitutes_calibration_or_rounds_partial_activity_to_an_endpoint() -> Result<()>
+{
+    let mut local = computing();
+    local.cpu_hps = 0.0;
+    local.gpu_hps = 0.0;
+    local.profile.cpu_hps = 900.0;
+    let mut user = Operator::new(Snapshot {
+        nodes: vec![local],
+        ..Snapshot::default()
+    });
+    for (fraction, active) in [(0.003, "<1%"), (0.998, ">99%"), (1.0, "100%")] {
+        let node = user.snapshot.nodes.first_mut().context("local node")?;
+        node.utilization = fraction;
+        let text = user.screen(50, 15)?.text;
+        ensure!(text.contains(active) && text.contains("busy"), "{text}");
+        ensure!(
+            text.contains("CPU 0.0") && text.contains("GPU 0.0 H/s"),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn telemetry_node_rows_keep_state_rates_active_time_and_slots_after_resize() -> Result<()> {
+    let mut user = Operator::new(cluster());
+    ensure!(user.key('3').is_none());
+    for (width, height) in [(50, 15), (140, 46)] {
+        let text = user.screen(width, height)?.text;
+        let row = |name: &str| text.lines().find(|line| line.contains(name));
+        ensure!(text.contains("Active") && text.contains("Slots"), "{text}");
+        let local = row("local").context("busy node")?;
+        ensure!(local.contains("busy") && local.contains("2/2"), "{text}");
+        let next = row("next").context("waiting node")?;
+        for field in ["waiting", "1/2", "75%", "12.5", "37.5"] {
+            ensure!(next.contains(field), "{text}");
+        }
+        let idle = row("free").context("idle node")?;
+        ensure!(idle.contains("idle") && idle.contains("0/2"), "{text}");
+        let lost = row("lost").context("offline node")?;
+        ensure!(lost.contains("offline") && !lost.contains("2/2"), "{text}");
+        ensure!(!lost.contains("75%") && !lost.contains("12.5"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn telemetry_cluster_uses_connected_rolling_rates_even_when_waiting() -> Result<()> {
+    let text = Operator::new(cluster()).screen(80, 24)?.text;
+    ensure!(
+        text.contains("Avg 100.0 H/s") && text.contains("Cal. 900.0 H/s"),
+        "{text}"
+    );
+    ensure!(
+        text.contains("CPU 25.0") && text.contains("GPU 75.0 H/s"),
+        "{text}"
+    );
     Ok(())
 }
 

@@ -1,6 +1,38 @@
 use super::Metrics;
-use model::Snapshot;
+use model::{Node, Snapshot};
 use std::time::Duration;
+
+fn active(cpu_hps: f64, gpu_hps: f64) -> Node {
+    Node {
+        connected: true,
+        busy: true,
+        job_active: true,
+        cpu_hps,
+        gpu_hps,
+        ..Node::default()
+    }
+}
+
+#[test]
+fn cluster_rate_counts_waiting_but_not_offline_nodes() {
+    let mut metrics = Metrics::new().expect("histograms");
+    let mut screen = Snapshot::default();
+    let mut waiting = active(200.0, 300.0);
+    waiting.busy = false;
+    let mut offline = active(0.0, 5000.0);
+    offline.connected = false;
+    screen.nodes.extend([active(150.0, 0.0), waiting, offline]);
+    let frame = metrics
+        .last
+        .checked_add(Duration::from_secs(1))
+        .expect("next frame");
+    metrics.refresh_at(&mut screen, frame);
+    assert_eq!(
+        screen.compute_history,
+        [650],
+        "count each online device once"
+    );
+}
 
 #[test]
 fn a_late_frame_does_not_shift_the_next_second() {

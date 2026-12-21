@@ -1,4 +1,4 @@
-use super::{Checkpoint, Mark, Store};
+use super::{Checkpoint, Mark, Preferences, Store};
 use model::{Order, Pixel, Request};
 use std::path::Path;
 use tempfile::tempdir;
@@ -120,6 +120,23 @@ fn check_finish(store: &mut Store) {
         Some("pilot"),
         "finish retains preferences"
     );
+}
+
+#[test]
+fn refused_journal_batch_cannot_commit_its_preferences_or_intents() {
+    let mut store = Store::open(Path::new(":memory:")).expect("create database");
+    store.replace(&checkpoint(), false).expect("start job");
+    store.set("author", "original").expect("save author");
+    let settings = Preferences {
+        author: Some("updated".into()),
+        ..Preferences::default()
+    };
+    let invalid = [(0, Mark::Pending), (2, Mark::Matched)];
+    assert!(store.apply(&invalid, &settings).is_err(), "invalid index");
+    let (_, marks) = store.load().expect("load job").expect("target");
+    assert_eq!(marks, [Mark::Open; 2], "no partial intent");
+    let artist = store.get::<String>("author").expect("read preference");
+    assert_eq!(artist.as_deref(), Some("original"), "no partial update");
 }
 
 #[test]

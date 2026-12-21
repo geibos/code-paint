@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 
 use catppuccin::{Color, PALETTE};
-use model::{Node, Phase, Snapshot};
+use model::{Node, Phase, Snapshot, WINDOW};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -77,8 +77,12 @@ fn rate(speed: f64) -> String {
     }
 }
 
-const fn phase(phase_name: Phase) -> &'static str {
-    match phase_name {
+fn phase(snapshot: &Snapshot) -> &'static str {
+    let active = |node: &Node| node.connected && (node.job_active || node.busy);
+    match snapshot.phase {
+        Phase::Idle if !snapshot.coordinator && snapshot.nodes.first().is_some_and(active) => {
+            "Running"
+        }
         Phase::Idle => "Idle",
         Phase::Calibrating => "Calibrating",
         Phase::Preparing => "Preparing",
@@ -168,7 +172,7 @@ fn header(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
     let title = Line::from(vec![
         " code-paint ".bg(MINT).fg(INK).bold(),
         format!("  {label}  ").fg(tint).bold(),
-        phase(snapshot.phase).fg(color).bold(),
+        phase(snapshot).fg(color).bold(),
         format!("  {role}  {}", clean(&snapshot.name)).fg(MUTED),
     ]);
     frame.render_widget(title, row(area, 0));
@@ -261,7 +265,7 @@ const fn heading(snapshot: &Snapshot, number: usize) -> (&'static str, Color) {
         1 if !snapshot.coordinator => ("1 Worker", MINT),
         1 => ("1 Job", MINT),
         2 => ("2 Compute", SKY),
-        3 => ("3 Nodes", IRIS),
+        3 => ("3 Nodes · rolling avg H/s · active time", IRIS),
         4 => ("4 Network · ms", SKY),
         5 => ("5 Canvas", GOLD),
         _ => ("6 Event log", MINT),
@@ -297,14 +301,27 @@ fn paint(frame: &mut Frame, slot: (Rect, usize), snapshot: &Snapshot, state: &St
 }
 
 fn worker(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
-    let local = format!("Local node  {}", clean(&snapshot.name));
+    if let Some(local) = snapshot.nodes.first() {
+        worker_activity(frame, area, local);
+    }
     let latency = format!("LAN p50/p95/p99  {} ms", latency(snapshot.lan_ms));
     let elapsed = clock(Some(snapshot.elapsed));
     let timer = format!("Elapsed {elapsed}   Reconnects {}", snapshot.reconnects);
-    line(frame, row(area, 0), local, MINT);
-    line(frame, row(area, 1), clean(&snapshot.status), TEXT);
     line(frame, row(area, 2), latency, SKY);
     line(frame, row(area, 3), timer, MUTED);
+    line(frame, row(area, 4), clean(&snapshot.status), TEXT);
+}
+
+fn worker_activity(frame: &mut Frame, area: Rect, node: &Node) {
+    let mut summary = Line::from(node_status(node));
+    if node.connected {
+        let active = active_time(node);
+        summary.push_span(format!("   Active {active}   Slots {}", slots(node)));
+        let (cpu, gpu) = (rate(node.cpu_hps), rate(node.gpu_hps));
+        let sources = format!("Avg CPU {cpu}   GPU {gpu} H/s");
+        line(frame, row(area, 1), sources, TEXT);
+    }
+    line(frame, row(area, 0), summary, TEXT);
 }
 
 fn gauge(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
@@ -363,7 +380,7 @@ fn compute(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
         calibrated += node.profile.cpu_hps + node.profile.gpu_hps;
     }
     let measured = rate(calibrated);
-    let total = format!("Total {} H/s   Cal. {measured} H/s", rate(cpu + gpu));
+    let total = format!("Avg {} H/s   Cal. {measured} H/s", rate(cpu + gpu));
     let sources = format!("CPU {}   GPU {} H/s", rate(cpu), rate(gpu));
     let capacity = if snapshot.estimated_ps > 0.0 {
         format!("{:.2} px/s", snapshot.estimated_ps)
@@ -465,23 +482,17 @@ fn canvas(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     graph(frame, area, &snapshot.accepted_history, GOLD);
 }
 
-const WIDTHS: [Constraint; 7] = [
-    Constraint::Fill(1),
-    Constraint::Length(7),
-    Constraint::Length(7),
-    Constraint::Length(7),
-    Constraint::Length(7),
-    Constraint::Length(6),
-    Constraint::Length(4),
-];
-const COLUMNS: [&str; 7] = [
-    "Node / ID",
-    "State",
-    "CPU H/s",
-    "GPU H/s",
-    "Σ H/s",
-    "RTT ms",
-    "Free",
+type Column = (&'static str, Constraint);
+const COLUMNS: [Column; 9] = [
+    ("Node / ID", Constraint::Fill(1)),
+    ("State", Constraint::Length(7)),
+    ("CPU H/s", Constraint::Length(7)),
+    ("GPU H/s", Constraint::Length(7)),
+    ("Active", Constraint::Length(6)),
+    ("Slots", Constraint::Length(5)),
+    ("Σ H/s", Constraint::Length(7)),
+    ("RTT ms", Constraint::Length(6)),
+    ("Max", Constraint::Length(3)),
 ];
 
 fn nodes(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
@@ -493,22 +504,45 @@ fn nodes(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
     let visible = usize::from(area.height.saturating_sub(if detailed { 3 } else { 1 }));
     let skip = state.node.saturating_add(1).saturating_sub(visible);
     let reports = snapshot.nodes.iter().enumerate().skip(skip).take(visible);
-    let rows = reports.map(|(index, node)| node_row(node, index, state));
-    let heading = Row::new(COLUMNS).style(Style::new().fg(IRIS.into()).bold());
-    frame.render_widget(Table::new(rows, WIDTHS).header(heading), area);
+    let columns = if area.width < 70 { 6 } else { COLUMNS.len() };
+    let layout = COLUMNS.into_iter().take(columns);
+    let rows =
+        reports.map(|(index, node)| node_row(node, columns).style(node_style(node, index, state)));
+    let heading = Row::new(layout.clone().map(|(title, _)| title))
+        .fg(IRIS)
+        .bold();
+    let widths = layout.map(|(_, width)| width);
+    frame.render_widget(Table::new(rows, widths).header(heading), area);
     if detailed && let Some(node) = snapshot.nodes.get(state.node) {
         details(frame, area, node);
     }
 }
 
-const fn node_status(node: &Node) -> &'static str {
+fn node_status(node: &Node) -> Span<'static> {
     if !node.connected {
-        "offline"
+        "offline".fg(CORAL)
     } else if node.busy {
-        "busy"
+        "busy".fg(MINT)
+    } else if node.job_active {
+        "waiting".fg(GOLD)
     } else {
-        "idle"
+        "idle".fg(MUTED)
     }
+}
+
+fn active_time(node: &Node) -> String {
+    let pct = node.utilization * 100.0;
+    if pct > 0.0 && pct < 1.0 {
+        "<1%".into()
+    } else if pct > 99.0 && pct < 100.0 {
+        ">99%".into()
+    } else {
+        format!("{pct:.0}%")
+    }
+}
+
+fn slots(node: &Node) -> String {
+    format!("{}/{WINDOW}", node.inflight)
 }
 
 fn node_style(node: &Node, index: usize, state: &State) -> Style {
@@ -521,26 +555,35 @@ fn node_style(node: &Node, index: usize, state: &State) -> Style {
     }
 }
 
-fn node_row(node: &Node, index: usize, state: &State) -> Row<'static> {
+fn node_row(node: &Node, columns: usize) -> Row<'static> {
     let short: String = node.id.chars().take(6).collect();
     let name = format!("{} {}", clean(&node.name), clean(&short));
+    let identity = [Span::raw(name), node_status(node)];
+    if !node.connected {
+        return Row::new(identity);
+    }
+    let rates = [
+        rate(node.cpu_hps),
+        rate(node.gpu_hps),
+        active_time(node),
+        slots(node),
+    ];
+    let extra = (columns == COLUMNS.len()).then(|| extra_metrics(node));
+    let metrics = rates.into_iter().chain(extra.into_iter().flatten());
+    Row::new(identity.into_iter().chain(metrics.map(Span::raw)))
+}
+
+fn extra_metrics(node: &Node) -> [String; 3] {
     let rtt = if node.rtt_ms > 0.0 {
         format!("{:.1}", node.rtt_ms)
     } else {
         "--".into()
     };
-    let total = rate(node.cpu_hps + node.gpu_hps);
-    let (cpu, gpu) = (rate(node.cpu_hps), rate(node.gpu_hps));
-    Row::new([
-        name,
-        node_status(node).into(),
-        cpu,
-        gpu,
-        total,
+    [
+        rate(node.cpu_hps + node.gpu_hps),
         rtt,
         node.capacity.to_string(),
-    ])
-    .style(node_style(node, index, state))
+    ]
 }
 
 fn details(frame: &mut Frame, area: Rect, node: &Node) {

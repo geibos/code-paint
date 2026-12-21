@@ -1,4 +1,9 @@
-use crate::{author, paint::Pipeline, prepare::Prepared, runtime::Runtime};
+use crate::{
+    author,
+    paint::{Pipeline, Saved},
+    prepare::Prepared,
+    runtime::Runtime,
+};
 use anyhow::{Context as _, Error, Result, ensure};
 use engine::Metrics;
 use model::{Action, Order, Phase};
@@ -56,12 +61,16 @@ impl Runtime {
                 action,
                 Action::Prepare(_)
                     | Action::Resume
+                    | Action::Retry
                     | Action::Finish
                     | Action::Join
                     | Action::Calibrate
             )
         {
-            ensure!(!self.drain_writes(), "Waiting for pending Canvas receipts");
+            ensure!(
+                !self.drain_writes(),
+                "Waiting for Canvas receipts or local journal"
+            );
         }
         Ok(())
     }
@@ -87,15 +96,15 @@ impl Runtime {
 
     fn set_name(&mut self, raw: &str) -> Result<()> {
         let chosen = author(raw).map_err(Error::msg)?;
-        self.store.set("author", &chosen)?;
+        self.store.author(&chosen);
         self.view.author = chosen;
         if let Some((saved, _)) = self.prepared.as_ref().and_then(Prepared::saved) {
             self.status(format!(
-                "Resume: original author {} · new name saved for next job",
+                "Resume: original author {} · new name set for next job",
                 saved.author
             ));
         } else {
-            self.status("Artist name saved for the next job");
+            self.status("Artist name set for the next job");
         }
         Ok(())
     }
@@ -165,13 +174,20 @@ impl Runtime {
             "Stop first"
         );
         self.abort_preview();
-        self.store.finish()?;
+        self.store.start(|store| {
+            store.finish()?;
+            Ok(Saved::Cleared)
+        })
+    }
+
+    pub(crate) fn cleared(&mut self) {
         self.view.resumable = false;
         self.job = None;
         self.pipeline = None;
-        self.view.phase = Phase::Idle;
-        self.status("Checkpoint cleared");
-        Ok(())
+        if !self.conflict {
+            self.view.phase = Phase::Idle;
+            self.status("Checkpoint cleared");
+        }
     }
 
     fn cancel_preview(&mut self) -> Result<()> {
@@ -261,22 +277,6 @@ impl Runtime {
         Ok(())
     }
 
-    pub(crate) fn flush(&mut self) -> Result<()> {
-        if let Some(job) = &mut self.job
-            && let Err(error) = self.store.record(&job.changes())
-        {
-            // changes() drains the journal. Never continue with uncommitted state.
-            self.job = None;
-            self.pipeline = None;
-            self.pause_until = None;
-            self.active_since = None;
-            self.view.phase = Phase::Stopped;
-            self.view.synced = false;
-            return Err(error);
-        }
-        Ok(())
-    }
-
     pub(crate) fn pause(&mut self, phase: Phase) -> Result<()> {
         self.cancel_publications();
         self.cancel_leases();
@@ -294,7 +294,7 @@ impl Runtime {
             self.pipeline = None;
             self.job = None;
         }
-        self.view.resumable = self.view.coordinator && self.store.unfinished()?;
+        self.view.resumable &= self.view.coordinator;
         Ok(())
     }
 }

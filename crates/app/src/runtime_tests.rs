@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use storage::{Checkpoint, Mark, Store};
+use tokio::time::timeout;
 
 #[test]
 fn idle_runtime_does_not_poll_the_fast_timer() {
@@ -37,25 +38,82 @@ fn broken_range() -> Work {
     }
 }
 
-#[tokio::test]
-async fn failed_batch_leaves_worker_available() {
+fn connected_worker() -> Runtime {
     let store = Store::open(Path::new(":memory:")).expect("database");
     let mut app = Runtime::isolated(store).expect("runtime");
     app.view.coordinator = false;
-    app.view.phase = Phase::Running;
+    app.view.phase = Phase::Idle;
     app.local_node.profile.threads = 1;
-    app.remote_active = true;
+    app.local_node.capacity = 4;
+    app.network(cluster::Event::Online(model::Node {
+        id: "coordinator".into(),
+        connected: true,
+        ..model::Node::default()
+    }))
+    .expect("connect coordinator");
+    app
+}
+
+#[tokio::test]
+async fn failed_batch_leaves_worker_available() {
+    let mut app = connected_worker();
     let until = Instant::now()
         .checked_add(Duration::from_secs(5))
         .expect("lease");
-    let _ = app.deadlines.insert(app.local_node.id.clone(), until);
-    app.executor
-        .dispatch(&app.local_node.profile, vec![broken_range()], until);
-    let report = app.executor.events.recv().await.expect("compute result");
+    app.network(cluster::Event::Assigned {
+        items: vec![broken_range()],
+        until,
+    })
+    .expect("accept work");
+    let report = timeout(Duration::from_secs(2), app.executor.events.recv())
+        .await
+        .expect("compute deadline")
+        .expect("compute result");
     app.completed(report).expect("one task cannot end a worker");
-    assert_eq!(app.view.phase, Phase::Idle, "ready for the next assignment");
+    assert_eq!(app.view.phase, Phase::Running, "job remains active");
+    assert!(!app.local_node.busy, "ready for the next assignment");
+    assert_eq!(app.local_node.inflight, 0, "release failed batch");
     assert_eq!(app.view.errors, 1, "operator sees compute failure");
     assert!(app.deadlines.is_empty(), "no stale reservation");
+}
+
+#[tokio::test]
+async fn waiting_worker_stays_in_the_job_without_polling() {
+    let mut app = connected_worker();
+    let mut peer = app
+        .view
+        .nodes
+        .iter()
+        .find(|peer| peer.id == "coordinator")
+        .expect("coordinator")
+        .clone();
+    peer.job_active = true;
+    app.network(cluster::Event::Stats(peer.clone()))
+        .expect("active");
+    assert_eq!(app.view.phase, Phase::Running, "coordinator has work");
+    assert!(!app.local_node.busy, "nothing executing yet");
+    assert!(!app.needs_tick(), "waiting for assignment is event driven");
+    peer.job_active = false;
+    app.network(cluster::Event::Stats(peer)).expect("paused");
+    assert_eq!(app.view.phase, Phase::Idle, "no active job after pause");
+}
+
+#[tokio::test]
+async fn recalibration_withdraws_capacity_until_the_executor_is_available() {
+    let mut app = connected_worker();
+    app.calibrate(None).expect("recalibrate");
+    assert_eq!(
+        app.local_node.capacity, 0,
+        "decline new work before enqueue"
+    );
+    app.cancel_leases();
+    let done = timeout(Duration::from_secs(5), app.executor.events.recv())
+        .await
+        .expect("calibration deadline")
+        .expect("calibration");
+    app.completed(done).expect("calibrated profile");
+    assert!(app.local_node.capacity > 0, "restore capacity");
+    assert!(!app.local_node.busy, "calibration is not an active lease");
 }
 
 fn saved_portrait() -> Checkpoint {

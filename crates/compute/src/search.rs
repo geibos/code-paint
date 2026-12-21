@@ -28,16 +28,75 @@ pub struct Execution {
     pub warning: Option<String>,
 }
 
+/// Live counters for one assignment. Reads share the final report's per-pixel
+/// counters; neither device needs an extra atomic increment per hash.
+#[derive(Default)]
+pub struct Progress {
+    pixels: OnceLock<Vec<Counts>>,
+}
+
+struct Counts {
+    kib: u32,
+    cpu: AtomicU32,
+    gpu: AtomicU32,
+}
+
+impl Progress {
+    /// Completed CPU hashes, accepted GPU hashes and their total cost in KiB.
+    /// Each pixel has at most 4,096 attempts; a batch has at most 64 pixels.
+    #[must_use]
+    pub fn counts(&self) -> (u64, u64, u64) {
+        let mut cpu = 0_u64;
+        let mut gpu = 0_u64;
+        let mut units = 0_u64;
+        if let Some(pixels) = self.pixels.get() {
+            for pixel in pixels {
+                let host = u64::from(pixel.cpu.load(Ordering::Relaxed));
+                let device = u64::from(pixel.gpu.load(Ordering::Relaxed));
+                cpu = cpu.saturating_add(host);
+                gpu = gpu.saturating_add(device);
+                let hashes = host.saturating_add(device);
+                units = units.saturating_add(hashes.saturating_mul(u64::from(pixel.kib)));
+            }
+        }
+        (cpu, gpu, units)
+    }
+
+    fn begin(&self, work: &[Work]) -> Result<&[Counts]> {
+        ensure!(work.len() <= 64, "Too many work items");
+        let pixels = work
+            .iter()
+            .map(|task| Counts {
+                kib: task.challenge.kib,
+                cpu: AtomicU32::new(0),
+                gpu: AtomicU32::new(0),
+            })
+            .collect();
+        ensure!(self.pixels.set(pixels).is_ok(), "Progress already used");
+        self.pixels
+            .get()
+            .map(Vec::as_slice)
+            .context("Missing progress")
+    }
+}
+
 /// Evaluate a bounded assignment on the calling thread and scoped CPU workers.
 /// Checks cancellation between CPU hashes and between GPU submissions.
 ///
 /// # Errors
-/// Returns an error for an invalid assignment, insufficient memory or CPU failure.
-/// A failed accelerator is reported in [`Execution::warning`] and its work replayed on CPU.
-pub fn execute(profile: &Profile, work: &[Work], cancel: &AtomicBool) -> Result<Execution> {
+/// Returns an error for an invalid assignment, reused progress tracker, insufficient
+/// memory or CPU failure. A failed accelerator is reported in [`Execution::warning`]
+/// and its work replayed on CPU.
+pub fn execute(
+    profile: &Profile,
+    work: &[Work],
+    cancel: &AtomicBool,
+    progress: &Progress,
+) -> Result<Execution> {
+    let control = (cancel, progress);
     if !profile.gpu {
         gpu::release();
-        return run(profile, work, cancel, gpu::dispatch);
+        return run(profile, work, control, gpu::dispatch);
     }
     if !work.is_empty()
         && !cancel.load(Ordering::Acquire)
@@ -48,11 +107,11 @@ pub fn execute(profile: &Profile, work: &[Work], cancel: &AtomicBool) -> Result<
             threads: profile.threads.max(1),
             ..Profile::default()
         };
-        let mut report = run(&fallback, work, cancel, gpu::dispatch)?;
+        let mut report = run(&fallback, work, control, gpu::dispatch)?;
         report.warning = (!cancel.load(Ordering::Acquire)).then(|| gpu::fallback(&err));
         return Ok(report);
     }
-    run(profile, work, cancel, |challenge, inputs| {
+    run(profile, work, control, |challenge, inputs| {
         gpu::search(challenge, inputs, cancel)
     })
 }
@@ -62,14 +121,14 @@ type Dispatch<'call> = dyn FnMut(&Challenge, &[[u8; 15]]) -> Result<cpu::Digests
 pub(super) fn run(
     profile: &Profile,
     work: &[Work],
-    cancel: &AtomicBool,
+    (cancel, progress): (&AtomicBool, &Progress),
     mut dispatch: impl FnMut(&Challenge, &[[u8; 15]]) -> Result<cpu::Digests>,
 ) -> Result<Execution> {
     ensure!(
         profile.threads <= MAX_THREADS && (profile.gpu || profile.threads > 0),
         "Invalid compute profile"
     );
-    let slots = assignments(work)?;
+    let slots = assignments(work, progress)?;
     let warning = if !cancel.load(Ordering::Acquire)
         && let Some(max_cost) = work.iter().map(|task| task.challenge.kib).max()
     {
@@ -99,19 +158,19 @@ fn finish(slots: Vec<Slot<'_>>, warning: Option<String>) -> Execution {
     report
 }
 
-fn assignments(work: &[Work]) -> Result<Vec<Slot<'_>>> {
-    ensure!(work.len() <= 64, "Too many work items");
+fn assignments<'work>(work: &'work [Work], progress: &'work Progress) -> Result<Vec<Slot<'work>>> {
+    let pixels = progress.begin(work)?;
     let mut seen = HashSet::with_capacity(work.len());
     work.iter()
-        .map(|task| {
+        .zip(pixels)
+        .map(|(task, counts)| {
             cpu::validate_work(task)?;
             ensure!(seen.insert(task.id), "Duplicate work ID: {}", task.id);
             Ok(Slot {
                 task,
                 next: AtomicU32::new(0),
                 found: OnceLock::new(),
-                cpu: AtomicU32::new(0),
-                gpu: AtomicU32::new(0),
+                counts,
             })
         })
         .collect()
@@ -121,8 +180,7 @@ struct Slot<'work> {
     task: &'work Work,
     next: AtomicU32,
     found: OnceLock<u64>,
-    cpu: AtomicU32,
-    gpu: AtomicU32,
+    counts: &'work Counts,
 }
 
 impl Slot<'_> {
@@ -144,8 +202,8 @@ impl Slot<'_> {
     }
 
     fn finish(self, report: &mut Execution) -> Outcome {
-        let cpu = self.cpu.into_inner();
-        let gpu = self.gpu.into_inner();
+        let cpu = self.counts.cpu.load(Ordering::Relaxed);
+        let gpu = self.counts.gpu.load(Ordering::Relaxed);
         report.cpu_hashes = report.cpu_hashes.saturating_add(u64::from(cpu));
         report.gpu_hashes = report.gpu_hashes.saturating_add(u64::from(gpu));
         Outcome {
@@ -175,7 +233,7 @@ impl Attempt<'_> {
     fn compute(self, cpu: &mut Lane<'_>) -> Result<()> {
         let challenge = &self.slot.task.challenge;
         let digest = cpu.hash(challenge, &self.input())?;
-        let _ = self.slot.cpu.fetch_add(1, Ordering::Relaxed);
+        let _ = self.slot.counts.cpu.fetch_add(1, Ordering::Relaxed);
         if cpu::matches(&digest, challenge.bits) {
             self.record();
         }
@@ -318,7 +376,7 @@ impl<'work> Plan<'work> {
         let hits = self.check(completed, digests, verifier)?;
         // Commit only after checking this submission: a partial failure must be replayable.
         for attempt in completed {
-            let _ = attempt.slot.gpu.fetch_add(1, Ordering::Relaxed);
+            let _ = attempt.slot.counts.gpu.fetch_add(1, Ordering::Relaxed);
         }
         for hit in hits {
             hit.record();

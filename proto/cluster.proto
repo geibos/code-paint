@@ -21,7 +21,11 @@ message Frame {
     Peer stats = 6;
     uint64 ping = 7;
     uint64 pong = 8;
-    bool cancel = 9;
+    // Revoke all assignments through this session's last issued lease.
+    uint64 cancel = 9;
+    // Worker refusal and coordinator expiry affect exactly one lease.
+    uint64 decline = 10;
+    uint64 expire = 11;
   }
 }
 
@@ -39,6 +43,10 @@ message Peer {
   double gpu_hps = 11;
   bool busy = 12;
   uint32 capacity = 13;
+  double utilization = 14;
+  double active_rate = 15;
+  uint32 inflight = 16;
+  bool job_active = 17;
 }
 
 message Assignment {
