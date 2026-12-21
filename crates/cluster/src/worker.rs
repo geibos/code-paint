@@ -130,7 +130,7 @@ impl Session {
             Payload::Ping(token) => self.heartbeat.respond(&self.output, token, |payload| {
                 wire::frame(&self.token, payload)
             })?,
-            Payload::Pong(token) => return Ok(Some(Event::Heartbeat(self.heartbeat.pong(token)?))),
+            Payload::Pong(token) => return self.heartbeat.pong(token, leader).map(Some),
             Payload::Results(_) | Payload::Hello(_) | Payload::Decline(_) | Payload::Pull(_) => {
                 anyhow::bail!("unexpected coordinator message")
             }
@@ -165,7 +165,7 @@ impl Session {
         frame: protocol::Frame,
     ) -> Result<()> {
         match self.receive(leader, frame)? {
-            Some(event @ (Event::Stats(_) | Event::Heartbeat(_))) => engine.measurements(event),
+            Some(event @ (Event::Stats(_) | Event::Heartbeat { .. })) => engine.measurements(event),
             Some(_) if engine.shared.blocked.load(Ordering::Acquire) => self.replies.clear()?,
             Some(event) if matches!(&event, Event::Assigned { items: batch, .. } if batch.is_empty()) =>
             {

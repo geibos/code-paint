@@ -19,4 +19,4 @@ pub use flow::{Queues, Stage, WaitReason};
 pub use http::{HttpStats, RequestStats, StatusCounts};
 pub use images::{ImageControl, ImageState, ImageStatus, PaintMode};
 pub use placement::{Candidate, Order, Preview, Request};
-pub use session::{Action, Phase, Snapshot};
+pub use session::{Action, Phase, RttHistory, Snapshot};

@@ -25,6 +25,7 @@ mod recovery;
 mod supply;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 const PRICE_WINDOW: usize = 16;
 const WRITE_WINDOW: usize = 64;
@@ -36,7 +37,6 @@ const VERIFIED_LIMIT: usize = 448;
 // Stop admitting new marks during a stalled transaction. Already admitted
 // points can still retire, bounded by their respective queues.
 const PROGRESS_WATERMARK: usize = 2048;
-const CONFLICT_WINDOW: Duration = Duration::from_secs(1);
 const MAX_RETRIES: u32 = 4;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -46,6 +46,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 )]
 pub(crate) struct Pipeline {
     feed: Feed,
+    trace: Option<trace::Trace>,
     reads: Gate,
     pub client: Client,
     requests: JoinSet<Report>,
@@ -65,7 +66,6 @@ pub(crate) struct Pipeline {
     posts: HttpWindow,
     // The feed owns one snapshot slot, moving from configuration to RGB.
     reading: Option<Operation>,
-    conflict_since: Option<Instant>,
     pricing: usize,
     verifying: usize,
 }
@@ -128,6 +128,7 @@ impl Pipeline {
         let ceiling = client.request_ceiling();
         Self {
             feed: Feed::new(client.listen()),
+            trace: None,
             reads: Gate::default(),
             client,
             requests: JoinSet::new(),
@@ -146,7 +147,6 @@ impl Pipeline {
             window: HttpWindow::new(PRICE_WINDOW, ceiling),
             posts: HttpWindow::new(WRITE_WINDOW, ceiling),
             reading: None,
-            conflict_since: None,
             pricing: 0,
             verifying: 0,
         }
@@ -177,26 +177,12 @@ impl Pipeline {
         self.feed.can_compute()
     }
 
-    fn trigger_checks(&mut self, job: &Job) {
-        if job.only_deferred()
-            || self
-                .conflict_since
-                .is_some_and(|start| start.elapsed() >= CONFLICT_WINDOW)
-        {
-            self.feed.request_refresh();
-        }
-        if self.recovery.due() {
-            self.feed.audit();
-        }
-    }
-
     fn synchronize(&mut self, job: &mut Job) -> Action {
-        self.trigger_checks(job);
         let action = self.feed.poll(job);
         if !matches!(action, Action::Ready | Action::Background) {
             return action;
         }
-        let confirmed = self.feed.confirm_ready();
+        let confirmed = self.feed.confirm_ready(job);
         if confirmed != Action::Ready {
             return confirmed;
         }
@@ -207,9 +193,7 @@ impl Pipeline {
     fn reconcile(&mut self, job: &mut Job) {
         if self.feed.take_refreshed() {
             self.checked = true;
-            self.recovery.reconcile(job);
-            job.release_deferred();
-            self.conflict_since = None;
+            job.reconcile_exhausted();
         }
         self.checked |= self.feed.take_review();
     }
@@ -564,7 +548,9 @@ impl Runtime {
             return self.recover();
         }
         self.collect_reports()?;
-        if self.view.phase != Phase::Running {
+        if self.view.phase != Phase::Running
+            || self.pipeline.as_ref().is_some_and(Pipeline::finishing)
+        {
             return Ok(());
         }
         self.synchronize()?;
@@ -615,10 +601,11 @@ impl Runtime {
             pipe.window.suspend();
             pipe.posts.suspend();
         }
-        self.view.deferred = job.deferred();
+        self.view.deferred = job.deferred().saturating_add(pipe.feed.unknown());
         pipe.feed
             .sync_detail()
             .clone_into(&mut self.view.sync_detail);
+        self.trace_sync(action);
         self.handle_sync(action)
     }
 
@@ -627,6 +614,7 @@ impl Runtime {
             Action::Disconnected => {
                 self.view.reconnects = self.view.reconnects.saturating_add(1);
                 self.backoff("Canvas stream disconnected", None)?;
+                self.next_sync = Some("barrier · WS reconnect");
             }
             Action::Forbidden => self.stop_canvas("Canvas WebSocket forbidden (HTTP 403)")?,
             Action::Limited(wait) => self.backoff("Canvas WebSocket rate limit", Some(wait))?,
@@ -646,8 +634,7 @@ impl Runtime {
         if self.view.synced {
             return self.advance();
         }
-        // A soft read pauses new prices, intents and publications. The bounded
-        // verify queue can still absorb the cost of previously priced work.
+        // A pending stream control prevents new publications until inspected.
         if let Some(pipe) = &mut self.pipeline
             && pipe.can_compute()
         {
@@ -831,7 +818,9 @@ impl Runtime {
         self.view.bits = config.base_bits;
         self.view.kib = config.pow_kib;
         let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
-        pipe.read_board(plan, self.link.as_ref().map(Link::block_flag));
+        if !pipe.feed.discard_config() {
+            pipe.read_board(plan, self.link.as_ref().map(Link::block_flag));
+        }
         Ok(())
     }
 
@@ -858,6 +847,7 @@ impl Runtime {
     }
 
     pub(crate) fn cancel_publications(&mut self) {
+        self.end_sync("cancelled");
         if let Some(pipe) = &mut self.pipeline {
             pipe.feed.gate().stop();
             pipe.reads.stop();
@@ -961,10 +951,21 @@ impl Runtime {
             Receipt::Unsent(solution, reason) => return self.unsent(solution, reason),
             Receipt::Sent(solution, call) => (solution, call),
         };
-        let timing = call.timing();
+        self.record_publication(&call);
+        if self.job.is_none() && self.view.phase != Phase::Running {
+            return self.detached_response(call.response);
+        }
+        self.receipt(solution, call.response)
+    }
+
+    fn record_publication(&mut self, call: &Timed<Reply>) {
         let outcome = post_outcome(&call.response);
-        self.record_http(Operation::Publish, timing, outcome);
-        if let Some(pipe) = &mut self.pipeline {
+        self.record_http(Operation::Publish, call.timing(), outcome);
+        // A conflicting color says nothing about transport capacity. Do not
+        // count it as an acceptance or penalize both windows for one point.
+        if outcome != HttpOutcome::Status(409)
+            && let Some(pipe) = &mut self.pipeline
+        {
             pipe.posts.completed(call.completed, call.service, outcome);
             if outcome != HttpOutcome::Success {
                 pipe.window.rejected();
@@ -973,10 +974,6 @@ impl Runtime {
         if let Ok(Reply::Conflict(conflict)) = &call.response {
             record_conflict(&mut self.view.http, conflict);
         }
-        if self.job.is_none() && self.view.phase != Phase::Running {
-            return self.detached_response(call.response);
-        }
-        self.receipt(solution, call.response)
     }
 
     fn unsent(&mut self, solution: Solution, reason: Denied) -> Result<()> {
@@ -1053,9 +1050,10 @@ impl Runtime {
             .context("Missing Canvas connection")?;
         let _unseen = pipe.feed.take_unobserved(pixel);
         let job = self.job.as_mut().context("Missing job")?;
+        let before = job.deferred();
         job.conflict(index);
-        if job.deferred() > 0 {
-            let _ = pipe.conflict_since.get_or_insert_with(Instant::now);
+        if job.deferred() > before {
+            pipe.feed.conflict(index);
         }
         self.view.conflicts = self.view.conflicts.saturating_add(1);
         Ok(())
@@ -1098,10 +1096,29 @@ impl Runtime {
         } else {
             format!("{label} failed")
         };
+        if matches!(operation, Operation::Config | Operation::Board) {
+            self.end_sync(&message);
+            if self.retry_disputed_read(error) {
+                return Ok(());
+            }
+        }
         if forbidden(error) {
             return self.stop_canvas(&message);
         }
         self.backoff(&message, retry_after(error))
+    }
+
+    fn retry_disputed_read(&mut self, error: &Error) -> bool {
+        if self.view.phase != Phase::Running || canvas::transport_failure(error).is_none() {
+            return false;
+        }
+        if let Some(pipe) = &mut self.pipeline
+            && pipe.feed.retry_check()
+        {
+            self.view.errors = self.view.errors.saturating_add(1);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn limit(&mut self, wait: Duration) {
@@ -1122,6 +1139,7 @@ impl Runtime {
             return Ok(());
         }
         self.pause(Phase::Paused)?;
+        self.next_sync = Some("barrier · HTTP recovery");
         self.retries = self.retries.saturating_add(1);
         if self.retries > MAX_RETRIES {
             self.status(format!("{reason} · paused, resume manually"));

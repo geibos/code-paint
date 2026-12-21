@@ -18,8 +18,6 @@ type Retry = (Instant, usize);
 pub(super) struct Recovery {
     prices: VecDeque<Retry>,
     retried: BTreeSet<usize>,
-    unknown: Vec<usize>,
-    first: Option<Instant>,
 }
 
 impl Recovery {
@@ -37,20 +35,6 @@ impl Recovery {
         }
         self.prices.push_back((now, index));
         true
-    }
-
-    pub(super) fn due(&self) -> bool {
-        self.unknown.len() >= MAX_FAULTS
-            || self
-                .first
-                .is_some_and(|time| time.elapsed() >= Duration::from_secs(1))
-    }
-
-    pub(super) fn reconcile(&mut self, job: &mut Job) {
-        self.first = None;
-        for index in self.unknown.drain(..) {
-            job.confirm_miss(index);
-        }
     }
 }
 
@@ -121,8 +105,7 @@ impl Runtime {
         let pixel = job.pixel(index).context("Unknown pending point")?;
         let _ = pipe.feed.take_unobserved(pixel);
         job.defer_intent(index);
-        pipe.recovery.unknown.push(index);
-        let _ = pipe.recovery.first.get_or_insert(now);
+        pipe.feed.uncertain(index);
         Ok(())
     }
 }

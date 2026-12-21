@@ -459,8 +459,9 @@ fn replayed_pair() -> Job {
     let _budgets = job.changes();
     job.observe(second);
     job.observe(Pixel::default());
-    job.release_deferred();
-    job.release_deferred();
+    for index in [0, 1, 0, 1] {
+        job.release_conflict(index);
+    }
     job.observe(Pixel {
         rgb: [0; 3],
         ..second
@@ -506,11 +507,11 @@ fn reconcile_exhausted_work_only_if_the_final_replay_color_matches() {
     let pixel = job.pixel(0).expect("first target");
     job.observe(pixel);
     job.observe(Pixel::default());
-    job.release_deferred();
+    job.reconcile_exhausted();
     assert_eq!(job.unresolved(), 1, "latest color is wrong");
     let mut matched = exhausted_job();
     matched.observe(pixel);
-    matched.release_deferred();
+    matched.reconcile_exhausted();
     assert_eq!(matched.unresolved(), 0, "no retry for a match");
     assert!(matched.complete(), "no new attempt");
 }
@@ -570,7 +571,7 @@ fn conflict_on_last_slice_needs_manual_retry() {
     };
     let mut job = Job::restore(checkpoint(), vec![spent, Mark::Matched], &board()).expect("job");
     reject_next(&mut job);
-    job.release_deferred();
+    job.release_conflict(0);
     assert!(job.complete(), "the slice budget also limits conflicts");
     assert!(!job.only_deferred(), "no refresh for a finished job");
     assert_eq!(job.unresolved(), 1, "only manual retry is possible");

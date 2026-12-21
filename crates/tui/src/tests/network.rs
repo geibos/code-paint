@@ -5,6 +5,99 @@ use model::{
 
 use super::{Key, Operator, loaded_cluster, running};
 
+fn peers() -> Operator {
+    let mut snapshot = running();
+    let remote = |identity: &str| model::Node {
+        id: identity.into(),
+        name: "render".into(),
+        ..super::next_node()
+    };
+    snapshot.nodes = vec![super::computing(), remote("alpha"), remote("bravo")];
+    snapshot.rtt_history = [
+        ("alpha".into(), [Some(8.0), None, Some(0.025)].into()),
+        ("bravo".into(), [Some(2.0), Some(4.0), None].into()),
+    ]
+    .into();
+    Operator::new(snapshot)
+}
+
+#[test]
+fn peer_history_follows_arrow_selection_and_disconnects() -> Result<()> {
+    let mut user = peers();
+    ensure!(user.key('3').is_none());
+    let local = user.screen(50, 15)?.text;
+    ensure!(!local.contains("RTT ms"), "{local}");
+    ensure!(user.press(Key::Down).is_none());
+    for (width, height) in [(50, 15), (78, 24), (140, 46)] {
+        let text = user.screen(width, height)?.text;
+        check_rows(
+            &text,
+            &["RTT ms", "last 0.025", "peak 8.0", "█×▁", "scheduler"],
+        )?;
+    }
+    ensure!(user.press(Key::Down).is_none() && user.key('z').is_none());
+    let bravo = user.screen(50, 15)?.text;
+    check_rows(&bravo, &["last --", "peak 4.0", "▄█×", "bravo"])?;
+    ensure!(!bravo.contains("0.025"), "{bravo}");
+    ensure!(user.press(Key::Up).is_none());
+    check_rows(&user.screen(50, 15)?.text, &["last 0.025", "alpha"])
+}
+
+#[test]
+fn peer_history_waits_for_fresh_samples_after_disconnect() -> Result<()> {
+    let mut user = peers();
+    ensure!(user.key('3').is_none() && user.press(Key::Down).is_none());
+    ensure!(user.press(Key::Down).is_none() && user.key('z').is_none());
+    for connected in [false, true] {
+        user.snapshot.nodes[2].connected = connected;
+        check_rows(&user.screen(50, 15)?.text, &["last --", "peak 4.0", "▄█×"])?;
+    }
+    let _ = user
+        .snapshot
+        .rtt_history
+        .insert("bravo".into(), [Some(4.0), None, Some(2.0)].into());
+    check_rows(&user.screen(50, 15)?.text, &["last 2.0", "peak 4.0", "█×▄"])
+}
+
+#[test]
+fn compact_peer_plot_keeps_all_sixty_samples_and_marks_the_gap() -> Result<()> {
+    let mut user = peers();
+    let history = [Some(8.0), None]
+        .into_iter()
+        .chain([Some(1.0); 58])
+        .collect();
+    let _ = user.snapshot.rtt_history.insert("alpha".into(), history);
+    ensure!(user.key('3').is_none() && user.press(Key::Down).is_none());
+    for width in [50, 80] {
+        let text = user.screen(width, 15)?.text;
+        ensure!(text.matches('▁').count() == 58, "{text}");
+        check_rows(&text, &["█×", "60/60", "last 1.0", "peak 8.0", "scheduler"])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_log_keeps_latest_sync_duration_and_browses_drops_separately() -> Result<()> {
+    let mut user = coordinator();
+    user.snapshot.drops = vec!["+14s 409 check".into(), "+26s timer refresh".into()];
+    let start = "13:21:42.921Z +26s Sync start 409 background deferred 142";
+    let end = "13:21:43.123Z +27s Sync interrupted 409 background after 202 ms: reload";
+    user.snapshot.logs = vec!["older".into(), start.into(), end.into()];
+    ensure!(user.key('6').is_none() && user.key('z').is_none());
+    let latest = user.screen(50, 15)?.text;
+    check_rows(&latest, &["+26s timer", "13:21:43.123Z +27s", "409"])?;
+    check_rows(&latest, &["background", "202 ms", "reload"])?;
+    ensure!(user.press(Key::Up).is_none() && user.press(Key::PageUp).is_none());
+    let earlier = user.screen(50, 15)?.text;
+    check_rows(
+        &earlier,
+        &["+14s 409", "13:21:42.921Z +26s", "deferred 142"],
+    )?;
+    ensure!(!earlier.contains("reload") && !earlier.contains("timer refresh"));
+    ensure!(user.press(Key::PageDown).is_none() && user.press(Key::Down).is_none());
+    check_rows(&user.screen(50, 15)?.text, &["202 ms", "timer refresh"])
+}
+
 fn pricing() -> RequestStats {
     let slots = Stage {
         used: 128,

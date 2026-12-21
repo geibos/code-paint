@@ -422,6 +422,40 @@ async fn idle_quotes_leave_room_for_the_simulator_control_channel() -> Result<()
 }
 
 #[tokio::test]
+async fn simulator_bounds_board_delay_and_resets_it_independently() -> Result<()> {
+    use tokio::time::Instant;
+    let server = Server::start(None).await?;
+    let client = &server.client;
+    let prior = client.snapshot().await?.1;
+    server.control(json!({"board_delay_ms": 25})).await?;
+    let start = Instant::now();
+    let (_, delayed) = timeout(DEADLINE, client.snapshot()).await??;
+    ensure!(
+        start.elapsed() >= Duration::from_millis(25),
+        "missing board delay"
+    );
+    ensure!(delayed.rgb == prior.rgb, "changed pixels during delay");
+    reset_board_delay(&server).await
+}
+
+async fn reset_board_delay(server: &Server) -> Result<()> {
+    let next = Pixel {
+        rgb: [3, 6, 7],
+        ..PIXEL
+    };
+    server
+        .control(json!({"board_delay_ms": 0, "pixel": next}))
+        .await?;
+    ensure!(
+        server.client.snapshot().await?.1.matches(next),
+        "reset lost the edit"
+    );
+    let excessive = server.control(json!({"board_delay_ms": 30_001})).await;
+    ensure!(excessive.is_err(), "unbounded delay");
+    Ok(())
+}
+
+#[tokio::test]
 async fn simulator_pricing_delay_is_independent_and_persistent() -> Result<()> {
     use tokio::time::Instant;
     let server = Server::start(None).await?;

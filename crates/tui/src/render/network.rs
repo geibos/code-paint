@@ -2,6 +2,7 @@ mod diagnostics;
 
 use core::fmt::Write as _;
 use core::iter::once;
+use std::collections::VecDeque;
 
 use model::{HttpStats, Phase, RequestStats, Snapshot, Stage, StatusCounts};
 use ratatui::{
@@ -123,7 +124,7 @@ fn slots(stage: Stage) -> Span<'static> {
     format!("{}/{}", stage.used, stage.limit).fg(color)
 }
 
-fn millis(samples: u64, duration: f64) -> String {
+pub(super) fn millis(samples: u64, duration: f64) -> String {
     if samples == 0 {
         "--".into()
     } else if duration > 0.0 && duration < 0.001 {
@@ -137,6 +138,90 @@ fn millis(samples: u64, duration: f64) -> String {
     } else {
         format!("{duration:.1}")
     }
+}
+
+fn bar(sample: Option<f64>, peak: f64) -> char {
+    let Some(delay) = sample else { return '×' };
+    for (level, glyph) in (1..=7).zip("▁▂▃▄▅▆▇".chars()) {
+        if delay * 8.0 <= peak * f64::from(level) {
+            return glyph;
+        }
+    }
+    '█'
+}
+
+type Heartbeats = VecDeque<Option<f64>>;
+
+fn peer_label(samples: &Heartbeats, last: Option<f64>, peak: Option<f64>) -> String {
+    let reading =
+        |sample: Option<f64>| sample.map_or_else(|| "--".into(), |delay| millis(1, delay));
+    let mut label = format!(
+        "RTT ms  last {}  peak {}  {}/60",
+        reading(last),
+        reading(peak),
+        samples.len()
+    );
+    if samples.contains(&None) {
+        label.push_str("  × gap");
+    }
+    label
+}
+
+fn plot(frame: &mut Frame, area: Rect, samples: impl Iterator<Item = Option<f64>>, peak: f64) {
+    let bars: String = samples.map(|sample| bar(sample, peak)).collect();
+    line(frame, area, Line::from(bars).right_aligned(), SKY);
+}
+
+fn peer_plot(frame: &mut Frame, area: Rect, samples: &Heartbeats, peak: f64) {
+    let series = samples.iter().copied();
+    if area.height == 1 {
+        plot(frame, area, series, peak);
+    } else {
+        line(frame, row(area, 0), "Older", MUTED);
+        line(frame, row(area, 1), "Newer", MUTED);
+        plot(frame, row(area, 0), series.clone().take(30), peak);
+        plot(frame, row(area, 1), series.skip(30), peak);
+    }
+}
+
+fn peer_chart(frame: &mut Frame, area: Rect, samples: &Heartbeats, last: Option<f64>) -> Rect {
+    let peak = samples.iter().flatten().copied().reduce(f64::max);
+    let label = peer_label(samples, last, peak);
+    let width = usize::from(area.width);
+    let scale = peak.unwrap_or_default();
+    // A short dashboard has only three rows: headings, selected peer, RTT.
+    if area.height < 6 {
+        let bottom = row(area, area.height.saturating_sub(1));
+        let space = width.saturating_sub(label.len().saturating_add(2));
+        let skip = samples.len().saturating_sub(space);
+        line(frame, bottom, label, IRIS);
+        plot(frame, bottom, samples.iter().copied().skip(skip), scale);
+        return middle(area, 0, 1);
+    }
+    let height = if samples.len() > width { 3 } else { 2 };
+    let rest = middle(area, 0, height);
+    let chart = middle(area, rest.height, 0);
+    line(frame, row(chart, 0), label, IRIS);
+    peer_plot(frame, middle(chart, 1, 0), samples, scale);
+    rest
+}
+
+pub(super) fn peer(frame: &mut Frame, area: Rect, snapshot: &Snapshot, index: usize) -> Rect {
+    let Some(node) = snapshot.nodes.get(index) else {
+        return area;
+    };
+    if let Some(samples) = snapshot
+        .rtt_history
+        .get(&node.id)
+        .filter(|history| !history.is_empty())
+    {
+        let last = samples.back().copied().flatten().filter(|_| node.connected);
+        return peer_chart(frame, area, samples, last);
+    }
+    let status = if node.connected { "waiting" } else { "offline" };
+    let bottom = row(area, area.height.saturating_sub(1));
+    line(frame, bottom, format!("RTT ms  --  {status}"), MUTED);
+    middle(area, 0, 1)
 }
 
 fn request_rate(speed: f64) -> String {

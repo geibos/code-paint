@@ -343,7 +343,7 @@ fn quarantined_foreground_can_flush_while_the_rest_is_queued() {
     assert!(job.only_deferred(), "do not wait on dormant targets");
     assert!(job.fetch(8).is_empty(), "wait for replay");
     job.observe(job.pixel(0).expect("conflicting pixel"));
-    job.release_deferred();
+    job.release_conflict(0);
     refreshed(&mut job, Instant::now(), Maintenance::Working);
     assert_eq!(job.fetch(8), [2, 3], "covered conflict skips reprice");
 }

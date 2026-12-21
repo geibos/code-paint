@@ -1,12 +1,14 @@
 //! Merge periodic reads into the live feed. Mandatory snapshots drain writes and replay WS edits.
-use super::gate::Gate;
+use super::{gate::Gate, trace::Cause};
 use canvas::Update;
+use checks::{Checks, Point};
 use core::time::Duration;
 use engine::Job;
 use model::{Board, Pixel};
 use std::{collections::VecDeque, mem, time::Instant};
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 
+mod checks;
 #[cfg(test)]
 mod tests;
 
@@ -34,8 +36,16 @@ pub(super) enum Action {
 enum Trigger {
     Connect,
     Reload,
-    Conflict,
-    Audit,
+    Overflow,
+    Reconnect,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    Timer,
+    Review,
+    Points(Instant),
 }
 
 enum Stage {
@@ -109,38 +119,39 @@ pub(super) struct Feed {
     buffered: VecDeque<Pixel>,
     refreshed: bool,
     review: Review,
+    scope: Scope,
+    checks: Checks,
+    counts: (usize, usize),
+    serial: u64,
+    connection: &'static str,
     consecutive_reads: u8,
     unobserved: Vec<Pixel>,
-}
-
-const fn audit_detail(step: &Stage) -> &'static str {
-    match step {
-        Stage::Discard => "check: discard",
-        Stage::Drain => "check: drain",
-        Stage::Reading => "check: read",
-        Stage::Applying(_) => "check: apply",
-        Stage::Replay => "check: replay",
-    }
 }
 
 impl Trigger {
     const fn detail(self, stage: &Stage) -> &'static str {
         match (self, stage) {
-            (Self::Audit, step) => audit_detail(step),
             (Self::Connect, Stage::Drain) => "connect: drain",
             (Self::Connect, Stage::Reading) => "connect: read",
             (Self::Connect, Stage::Applying(_)) => "connect: apply",
             (Self::Connect, Stage::Replay) => "connect: replay",
-            (Self::Connect | Self::Reload, Stage::Discard) => "reload: discard",
-            (Self::Reload, Stage::Drain) => "reload: drain",
-            (Self::Reload, Stage::Reading) => "reload: read",
-            (Self::Reload, Stage::Applying(_)) => "reload: apply",
-            (Self::Reload, Stage::Replay) => "reload: replay",
-            (Self::Conflict, Stage::Discard) => "409: discard",
-            (Self::Conflict, Stage::Drain) => "409: drain",
-            (Self::Conflict, Stage::Reading) => "409: read",
-            (Self::Conflict, Stage::Applying(_)) => "409: apply",
-            (Self::Conflict, Stage::Replay) => "409: replay",
+            (_, Stage::Discard) => "reload: discard",
+            (_, Stage::Drain) => "reload: drain",
+            (_, Stage::Reading) => "reload: read",
+            (_, Stage::Applying(_)) => "reload: apply",
+            (_, Stage::Replay) => "reload: replay",
+        }
+    }
+}
+
+impl Scope {
+    const fn labels(self, counts: (usize, usize)) -> (&'static str, &'static str) {
+        match (self, counts) {
+            (Self::Review, _) => ("review: read", "review: apply"),
+            (Self::Timer, _) => ("timer: read", "timer: apply"),
+            (_, (_, 0)) => ("409: read", "409: apply"),
+            (_, (0, _)) => ("uncertain: read", "uncertain: apply"),
+            _ => ("409+uncertain: read", "409+uncertain: apply"),
         }
     }
 }
@@ -156,9 +167,18 @@ impl Feed {
             buffered: VecDeque::new(),
             refreshed: false,
             review: Review::Idle,
+            scope: Scope::default(),
+            checks: Checks::default(),
+            counts: (0, 0),
+            serial: 0,
+            connection: "barrier · connect",
             consecutive_reads: 0,
             unobserved: Vec::new(),
         }
+    }
+
+    pub(super) const fn set_connection_reason(&mut self, label: &'static str) {
+        self.connection = label;
     }
 
     pub(super) const fn gate(&self) -> &Gate {
@@ -171,9 +191,7 @@ impl Feed {
 
     // A notification not inspected yet could be a reload, even behind a burst of pixels.
     pub(super) fn can_compute(&self) -> bool {
-        (self.background_active() || matches!(self.state, State::Sync(Trigger::Conflict, _)))
-            && self.stream.is_empty()
-            && !self.stream.is_closed()
+        self.background_active() && self.stream.is_empty() && !self.stream.is_closed()
     }
 
     #[cfg(test)]
@@ -197,16 +215,34 @@ impl Feed {
         true
     }
 
-    pub(super) fn audit(&mut self) {
-        if matches!(self.state, State::Live(_)) || self.background_active() {
-            self.begin(Trigger::Audit);
+    // Retry a failed selective read once without discarding the live WS
+    // stream. Validation, access, throttling and hard reloads use the usual gates.
+    pub(super) fn retry_check(&mut self) -> bool {
+        let Scope::Points(last_full) = self.scope else {
+            return false;
+        };
+        if !self.background_active() || self.stream.is_closed() || !self.checks.retry() {
+            return false;
         }
+        self.state = State::Live(last_full);
+        true
     }
 
-    pub(super) fn request_refresh(&mut self) {
-        if matches!(self.state, State::Live(_)) || self.background_active() {
-            self.begin(Trigger::Conflict);
-        }
+    pub(super) fn conflict(&mut self, index: usize) {
+        self.checks.add(Point::Conflict(index));
+    }
+
+    pub(super) fn uncertain(&mut self, index: usize) {
+        self.checks.add(Point::Uncertain(index));
+    }
+
+    pub(super) const fn unknown(&self) -> usize {
+        self.checks.unknown()
+    }
+
+    #[cfg(test)]
+    pub(super) fn age_checks(&mut self) {
+        self.checks.age();
     }
 
     // This edge belongs to the last poll. Later WS arrivals belong to the next one.
@@ -214,29 +250,79 @@ impl Feed {
         mem::take(&mut self.refreshed)
     }
 
-    pub(super) fn confirm_ready(&mut self) -> Action {
+    pub(super) fn confirm_ready(&mut self, job: &mut Job) -> Action {
         if self.stream.is_closed() {
             self.gate.suspend();
             self.state = State::Terminal;
             self.refreshed = false;
             return Action::Disconnected;
         }
+        // A hard reload drains all writes before reading. Its replacement
+        // covers even a group interrupted mid-merge. Release only after the
+        // final WS liveness check, never from an obsolete snapshot.
+        if self.refreshed {
+            self.checks.start();
+        }
+        if matches!(self.state, State::Live(_)) && self.checks.len() != 0 {
+            self.checks.finish(job);
+        }
         Action::Ready
+    }
+
+    pub(super) fn discard_config(&mut self) -> bool {
+        if let State::Sync(trigger, Stage::Discard) = self.state {
+            self.state = State::Sync(trigger, Stage::Drain);
+            return true;
+        }
+        false
     }
 
     pub(super) fn sync_detail(&self) -> &'static str {
         match &self.state {
             State::Connecting(_) => "connect: ws",
             State::Sync(trigger, stage) => trigger.detail(stage),
-            State::Background(_, None) => "timer: read",
-            State::Background(_, Some(_)) => "timer: apply",
+            State::Background(_, None) => self.scope.labels(self.counts).0,
+            State::Background(_, Some(_)) => self.scope.labels(self.counts).1,
             State::Live(_) if !self.stream.is_empty() => "replay",
             State::Live(_) => "",
             State::Terminal => "stopped",
         }
     }
 
+    fn activity_label(&self, action: Action) -> Option<&'static str> {
+        Some(match self.state {
+            State::Connecting(_) | State::Sync(Trigger::Connect, _) => self.connection,
+            State::Sync(Trigger::Reload, _) => "barrier · WS reload",
+            State::Sync(Trigger::Reconnect, _) => "barrier · WS reconnect",
+            State::Sync(Trigger::Overflow, _) => "barrier · replay overflow",
+            State::Live(_) if action == Action::Wait => "barrier · WS backlog",
+            State::Live(_) | State::Terminal => return None,
+            State::Background(..) => match self.scope {
+                Scope::Timer => "background · periodic",
+                Scope::Review => "background · repair review",
+                Scope::Points(_) => "background · disputed pixels",
+            },
+        })
+    }
+
+    pub(super) fn activity(&self, action: Action) -> Option<Cause> {
+        let label = self.activity_label(action)?;
+        let counts = if self.background_active() {
+            self.counts
+        } else {
+            (0, 0)
+        };
+        Some(Cause {
+            label,
+            serial: self.serial,
+            counts,
+        })
+    }
+
     fn begin(&mut self, trigger: Trigger) {
+        if !matches!(trigger, Trigger::Connect) {
+            self.serial = self.serial.wrapping_add(1);
+        }
         self.gate.suspend();
         self.refreshed = false;
         self.buffered.clear();
@@ -343,7 +429,8 @@ impl Feed {
                 Ok(Update::Connected) if matches!(self.state, State::Connecting(_)) => {
                     self.begin(Trigger::Connect);
                 }
-                Ok(Update::Connected | Update::Reload) => self.invalidate(),
+                Ok(Update::Connected) => self.begin(Trigger::Reconnect),
+                Ok(Update::Reload) => self.invalidate(),
                 Ok(Update::Forbidden) => return Some(Action::Forbidden),
                 Ok(Update::Limited(wait)) => return Some(Action::Limited(wait)),
                 Ok(Update::Pixel(pixel)) => self.pixel(job, pixel),
@@ -361,7 +448,7 @@ impl Feed {
             State::Sync(_, Stage::Reading | Stage::Applying(_) | Stage::Replay) => {
                 // Once ordering cannot be preserved, require a new authoritative snapshot.
                 if self.buffered.len() == REPLAY_LIMIT {
-                    self.invalidate();
+                    self.begin(Trigger::Overflow);
                 } else {
                     self.buffered.push_back(pixel);
                 }
@@ -376,12 +463,20 @@ impl Feed {
     fn apply(&mut self, job: &mut Job) {
         if let State::Background(touched, Some(merge)) = &mut self.state
             && self.stream.is_empty()
-            && merge.apply_chunk(job, Some(touched))
+            && merge.apply_chunk(
+                job,
+                Some(touched),
+                matches!(self.scope, Scope::Points(_)).then_some(&self.checks),
+            )
         {
             self.finish_timer(job);
         }
+        self.replay(job);
+    }
+
+    fn replay(&mut self, job: &mut Job) {
         if let State::Sync(trigger, Stage::Applying(merge)) = &mut self.state
-            && merge.apply_chunk(job, None)
+            && merge.apply_chunk(job, None, None)
         {
             self.state = State::Sync(*trigger, Stage::Replay);
         }
@@ -409,23 +504,29 @@ impl Feed {
                 Action::Disconnected
             }
             State::Sync(_, Stage::Replay) => self.finish_refresh(),
-            State::Live(_) if self.review == Review::Requested => {
-                self.review = Review::Reading;
-                self.start_timer()
-            }
-            State::Live(started)
-                if (!job.complete() || job.watching()) && started.elapsed() >= REFRESH_INTERVAL =>
-            {
-                self.start_timer()
-            }
-            State::Live(_) | State::Background(..) => Action::Ready,
+            State::Live(_) if self.checks.len() != 0 => Action::Ready,
+            State::Live(started) => self.background_due(job, started),
+            State::Background(..) => Action::Ready,
             State::Sync(trigger, Stage::Drain) => self.start_read(trigger, job),
             State::Connecting(_) | State::Sync(..) => Action::Wait,
             State::Terminal => Action::Disconnected,
         }
     }
 
-    fn start_timer(&mut self) -> Action {
+    fn background_due(&mut self, job: &Job, last_full: Instant) -> Action {
+        self.scope = if self.review == Review::Requested {
+            self.review = Review::Reading;
+            Scope::Review
+        } else if (!job.complete() || job.watching()) && last_full.elapsed() >= REFRESH_INTERVAL {
+            Scope::Timer
+        } else if self.checks.due(job) {
+            Scope::Points(last_full)
+        } else {
+            return Action::Ready;
+        };
+        self.serial = self.serial.wrapping_add(1);
+        self.checks.start();
+        self.counts = self.checks.counts();
         self.consecutive_reads = 1;
         self.state = State::Background(Touched::default(), None);
         Action::Background
@@ -439,9 +540,13 @@ impl Feed {
         if self.review == Review::Reading {
             self.review = Review::Complete;
         }
-        job.reconcile_exhausted();
         self.consecutive_reads = 0;
-        self.state = State::Live(Instant::now());
+        self.state = State::Live(if let Scope::Points(last_full) = self.scope {
+            last_full
+        } else {
+            job.reconcile_exhausted();
+            Instant::now()
+        });
     }
 
     fn start_read(&mut self, trigger: Trigger, job: &Job) -> Action {
@@ -466,11 +571,17 @@ impl Feed {
 }
 
 impl Merge {
-    fn apply_chunk(&mut self, job: &mut Job, touched: Option<&Touched>) -> bool {
-        let count = job.saved().pixels.len();
+    fn apply_chunk(
+        &mut self,
+        job: &mut Job,
+        touched: Option<&Touched>,
+        checks: Option<&Checks>,
+    ) -> bool {
+        let count = checks.map_or_else(|| job.saved().pixels.len(), Checks::len);
         let end = self.cursor.saturating_add(TARGET_BUDGET).min(count);
-        for index in self.cursor..end {
-            if let Some(target) = job.pixel(index)
+        for cursor in self.cursor..end {
+            let index = checks.map_or(Some(cursor), |batch| batch.index(cursor));
+            if let Some(target) = index.and_then(|slot| job.pixel(slot))
                 && let Some(offset) = self.board.index(target.x, target.y)
                 && !touched.is_some_and(|edits| edits.contains(offset))
                 && let Some(&rgb) = self.board.rgb.get(offset)

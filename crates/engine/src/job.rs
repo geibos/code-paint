@@ -698,13 +698,11 @@ impl Job {
         }
     }
 
-    /// After applying a fresh snapshot and replaying updates, reprice only misses.
-    pub fn release_deferred(&mut self) {
-        self.reconcile_exhausted();
-        for index in mem::take(&mut self.deferred) {
-            if !self.skip_matching(index) {
-                self.enqueue(index);
-            }
+    /// Release exactly one conflict covered by a fresh observation. Later
+    /// conflicts remain quarantined until a read started after their rejection.
+    pub fn release_conflict(&mut self, index: usize) {
+        if self.deferred.remove(&index) && !self.skip_matching(index) {
+            self.enqueue(index);
         }
     }
 
@@ -783,7 +781,7 @@ impl Job {
         }
     }
 
-    /// A lost POST is still missing after draining writes, a full read and WS replay.
+    /// A lost POST was checked against a fresh read and subsequent WS edits.
     /// This read already authorizes an active defender to correct the miss.
     pub fn confirm_miss(&mut self, index: usize) {
         if !self.skip_matching(index) {

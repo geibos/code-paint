@@ -9,11 +9,12 @@ pub(crate) use demand::bandwidth;
 use engine::Job;
 use flights::Flight;
 pub(crate) use flights::Flights;
-use model::{BatchKey, Node, Outcome, Phase, WINDOW, Work};
+use model::{BatchKey, Node, Outcome, Phase, RttHistory, WINDOW, Work};
 use std::time::{Duration, Instant};
 
 const LEASE: Duration = Duration::from_secs(12);
 const MAX_PEERS: usize = 64;
+const RTT_SAMPLES: usize = 60;
 // Keep the LAN v3 receive limit independent of the scheduler's smaller takes.
 pub(crate) const MAX_BATCH: u32 = 64;
 pub(crate) const PORTION: usize = 16;
@@ -60,17 +61,13 @@ impl Runtime {
     )]
     pub(crate) fn network(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::Notice(message) => self.log(message),
+            Event::Notice(message) => self.event(message),
             Event::Conflict(true) if !self.conflict => self.stop_for_conflict()?,
             Event::Conflict(false) => self.resolve_conflict(),
             Event::Conflict(true) => (),
             Event::Online(node) => self.online(node),
             Event::Stats(node) => self.stats(node),
-            Event::Heartbeat(rtt) => {
-                if self.view.phase == Phase::Running {
-                    self.metrics.lan(rtt.as_secs_f64() * 1_000.0);
-                }
-            }
+            Event::Heartbeat { node, rtt } => self.heartbeat(node, rtt),
             Event::Pull { node, slots } => self.accept_request(&node, slots),
             Event::Offline(identity) => self.offline(&identity),
             Event::Assigned {
@@ -125,7 +122,6 @@ impl Runtime {
             return;
         }
         self.deadlines.disconnect(&peer.id, self.job.as_mut());
-        self.log(format!("{} connected", peer.name));
         peer.connected = true;
         if self.view.coordinator {
             self.deadlines.refresh(&mut peer);
@@ -137,17 +133,40 @@ impl Runtime {
     }
 
     fn register(&mut self, peer: Node) {
+        let message = format!("Node {} connected · {}", peer.id, peer.name);
         let nodes = &mut self.view.nodes;
         if let Some(stored) = nodes.iter_mut().find(|node| node.id == peer.id) {
             *stored = peer;
         } else if nodes.len() <= MAX_PEERS {
             nodes.push(peer);
         } else if let Some(slot) = nodes.iter_mut().find(|node| !node.connected) {
+            let _ = self.view.rtt_history.remove(&slot.id);
             *slot = peer;
         } else {
             return;
         }
+        self.event(message);
         self.advertise();
+    }
+
+    fn heartbeat(&mut self, identity: String, rtt: Duration) {
+        let Some(peer) = self.view.nodes.iter_mut().find(|node| node.id == identity) else {
+            return;
+        };
+        if !peer.connected || identity == self.local_node.id {
+            return;
+        }
+        let millis = rtt.as_secs_f64() * 1_000.0;
+        peer.rtt_ms = millis;
+        let history = self
+            .view
+            .rtt_history
+            .entry(identity)
+            .or_insert_with(|| RttHistory::with_capacity(RTT_SAMPLES));
+        record_rtt(history, Some(millis));
+        if self.view.phase == Phase::Running {
+            self.metrics.lan(millis);
+        }
     }
 
     fn stats(&mut self, mut peer: Node) {
@@ -192,10 +211,16 @@ impl Runtime {
 
     fn replace_coordinator(&mut self) {
         self.cancel_leases();
-        for peer in &mut self.view.nodes {
-            if peer.id != self.local_node.id && peer.connected {
-                mark_offline(peer);
-            }
+        // A worker has at most one live coordinator.
+        if let Some(peer) = self
+            .view
+            .nodes
+            .iter_mut()
+            .find(|node| node.id != self.local_node.id && node.connected)
+        {
+            let history = self.view.rtt_history.get_mut(&peer.id);
+            let message = mark_offline(peer, history);
+            self.event(message);
         }
     }
 
@@ -206,13 +231,13 @@ impl Runtime {
         if !peer.connected || identity == self.local_node.id {
             return;
         }
-        mark_offline(peer);
+        let message = mark_offline(peer, self.view.rtt_history.get_mut(identity));
         if self.view.coordinator {
             self.deadlines.disconnect(identity, self.job.as_mut());
         } else {
             self.cancel_leases();
         }
-        self.log(format!("Node {identity} offline"));
+        self.event(message);
     }
 
     fn ready_for_work(&self) -> bool {
@@ -670,7 +695,14 @@ impl Runtime {
     }
 }
 
-const fn mark_offline(node: &mut Node) {
+fn record_rtt(history: &mut RttHistory, sample: Option<f64>) {
+    if history.len() == RTT_SAMPLES {
+        let _ = history.pop_front();
+    }
+    history.push_back(sample);
+}
+
+fn mark_offline(node: &mut Node, history: Option<&mut RttHistory>) -> String {
     node.connected = false;
     node.busy = false;
     node.inflight = 0;
@@ -680,6 +712,12 @@ const fn mark_offline(node: &mut Node) {
     node.gpu_hps = 0.0;
     node.active_rate = 0.0;
     node.utilization = 0.0;
+    if let Some(series) = history
+        && matches!(series.back(), Some(Some(_)))
+    {
+        record_rtt(series, None);
+    }
+    format!("Node {} offline · {}", node.id, node.name)
 }
 
 #[cfg(test)]

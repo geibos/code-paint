@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +31,9 @@ pub enum Phase {
     Conflict,
 }
 
+/// Chronological Pong round trips in ms, with explicit disconnect markers.
+pub type RttHistory = VecDeque<Option<f64>>;
+
 /// Read-only session state published to the terminal.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[expect(
@@ -56,6 +62,9 @@ pub struct Snapshot {
     pub status: String,
     /// Local and remote cluster participants.
     pub nodes: Vec<Node>,
+    /// Last 60 heartbeat samples per peer ID, in milliseconds; gaps mark disconnects.
+    #[serde(default)]
+    pub rtt_history: BTreeMap<String, RttHistory>,
     /// Recent session log messages.
     pub logs: Vec<String>,
     /// Placement choices shared across updates until a new preview is prepared.

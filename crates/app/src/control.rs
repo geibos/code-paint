@@ -272,6 +272,7 @@ impl Runtime {
         self.options.coordinator = false;
         self.view.resumable = false;
         self.view.nodes.truncate(1);
+        self.view.rtt_history.clear();
         self.conflict = false;
         self.status("Waiting for coordinator");
         Ok(())
@@ -288,6 +289,7 @@ impl Runtime {
         self.view.saved_destination = destination(saved);
         self.view.locked_author.clone_from(&saved.author);
         self.mark_running();
+        self.begin_sync();
         Ok(())
     }
 
@@ -298,6 +300,7 @@ impl Runtime {
         self.view.preview = None;
         self.view.synced = false;
         let start = Instant::now();
+        self.dips.begin(start);
         let elapsed = Duration::try_from_secs_f64(self.view.elapsed).unwrap_or_default();
         self.active_since = Some(start.checked_sub(elapsed).unwrap_or(start));
         self.status(if self.view.dry_run {

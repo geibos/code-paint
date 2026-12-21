@@ -25,6 +25,7 @@ use tokio::{
 };
 
 mod recovery;
+mod sync;
 
 fn refused_handshake(update: Update) -> Result<Runtime> {
     let mut app = pending_pair()?;
@@ -301,17 +302,14 @@ async fn one_conflict_does_not_freeze_its_neighbour() -> Result<()> {
 #[tokio::test]
 async fn conflict_tail_refreshes_once_and_skips_a_new_match() -> Result<()> {
     let (mut app, _stream) = live_pair()?;
-    for index in 0..2 {
-        let job = app.job.as_mut().context("job")?;
-        job.transition(index, Mark::Pending);
-        app.receipt(
-            submission(&app, index)?,
-            Ok(Reply::Conflict(Conflict::default())),
-        )?;
-    }
+    reject(&mut app, 0)?;
+    reject(&mut app, 1)?;
     app.synchronize()?;
     app.synchronize()?;
-    ensure!(!app.view.synced, "refresh the tail");
+    ensure!(
+        app.view.synced,
+        "the tail does not invalidate the rest of the canvas"
+    );
     let pipe = app.pipeline.as_mut().context("pipeline")?;
     ensure!(pipe.requests.len() == 1, "single coalesced refresh");
     pipe.feed.install(matching_first());
@@ -322,26 +320,89 @@ async fn conflict_tail_refreshes_once_and_skips_a_new_match() -> Result<()> {
 }
 
 #[tokio::test]
-async fn soft_refresh_supplies_compute_but_does_not_start_a_post() -> Result<()> {
+async fn a_due_conflict_allows_an_unrelated_post_during_the_read() -> Result<()> {
     let (mut app, _stream) = live_pair()?;
-    app.local_node.profile.threads = 1;
-    app.local_node.capacity = 4;
-    app.advertise();
-    let first = submission(&app, 0)?;
     let other = submission(&app, 1)?;
-    let job = app.job.as_mut().context("job")?;
-    job.offer(0, first.work.challenge);
+    reject(&mut app, 0)?;
     let pipe = app.pipeline.as_mut().context("pipeline")?;
     pipe.approved.push_back(other);
-    pipe.feed.request_refresh();
+    pipe.feed.age_checks();
     app.tick()?;
-    ensure!(!app.view.synced, "read in progress");
-    ensure!(app.local_node.inflight == 1, "priced work issued");
-    let waiting = app.pipeline.as_ref().context("pipeline")?;
-    ensure!(waiting.writes.is_empty(), "no POST");
-    ensure!(waiting.approved.len() == 1, "retain the proof");
-    app.cancel_leases();
+    let active = app.pipeline.as_ref().context("pipeline")?;
+    ensure!(
+        app.view.synced && active.feed.background_active(),
+        "409 halted work"
+    );
+    ensure!(active.writes.len() == 1, "neighbour must publish");
+    ensure!(
+        app.job.as_ref().context("job")?.deferred() == 1,
+        "disputed point leaked"
+    );
+    app.cancel_publications();
     Ok(())
+}
+
+fn reject(app: &mut Runtime, index: usize) -> Result<()> {
+    app.job
+        .as_mut()
+        .context("job")?
+        .transition(index, Mark::Pending);
+    app.receipt(
+        submission(app, index)?,
+        Ok(Reply::Conflict(Conflict::default())),
+    )
+}
+
+#[tokio::test]
+async fn later_conflict_does_not_use_an_older_snapshot() -> Result<()> {
+    let (mut app, _stream) = live_pair()?;
+    reject(&mut app, 0)?;
+    app.pipeline.as_mut().context("pipeline")?.feed.age_checks();
+    app.synchronize()?;
+    reject(&mut app, 1)?;
+    let mut old = matching_first();
+    old.rgb.fill([1; 3]);
+    install_read(&mut app, old)?;
+    let job = app.job.as_ref().context("job")?;
+    ensure!(
+        job.on_board() == 1 && job.deferred() == 1,
+        "late conflict was released or overwritten"
+    );
+    app.synchronize()?;
+    ensure!(app.view.refreshes == 2, "separate follow-up snapshot");
+    install_read(&mut app, matching_first())?;
+    let active = app.job.as_mut().context("job")?;
+    ensure!(active.fetch(2) == [1], "reprice the late miss once");
+    ensure!(active.deferred() == 0, "no residual quarantine");
+    Ok(())
+}
+
+#[tokio::test]
+async fn reloading_during_a_conflict_still_closes_admission() -> Result<()> {
+    let (mut app, sender) = live_pair()?;
+    reject(&mut app, 0)?;
+    app.pipeline.as_mut().context("pipe")?.feed.age_checks();
+    app.synchronize()?;
+    sender.try_send(Update::Reload)?;
+    app.synchronize()?;
+    ensure!(!app.view.synced, "reload must suspend publishing");
+    install_read(&mut app, matching_first())?;
+    ensure!(
+        app.view.refreshes == 2 && !app.view.synced,
+        "reload must supersede the old read"
+    );
+    ensure!(app.view.deferred == 1, "lost quarantine");
+    install_read(&mut app, matching_first())?;
+    ensure!(
+        app.view.synced && app.view.deferred == 0,
+        "recovered on fresh board"
+    );
+    Ok(())
+}
+
+fn install_read(app: &mut Runtime, board: Board) -> Result<()> {
+    app.pipeline.as_mut().context("feed")?.feed.install(board);
+    app.synchronize()
 }
 
 fn ready_pair() -> Result<Runtime> {

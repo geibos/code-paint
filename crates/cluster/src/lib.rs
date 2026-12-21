@@ -48,7 +48,12 @@ pub enum Event {
     /// Latest remote measurements, including the last known RTT for scheduling.
     Stats(Node),
     /// One fresh round-trip sample from a validated pong, delivered best effort.
-    Heartbeat(Duration),
+    Heartbeat {
+        /// Remote node ID established by this stream's handshake.
+        node: String,
+        /// Time between sending the probe and receiving its matching reply.
+        rtt: Duration,
+    },
     /// A live worker requests one refill, replacing any earlier demand.
     Pull {
         /// Stable worker ID.

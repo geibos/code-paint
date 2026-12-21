@@ -11,6 +11,8 @@ use std::{
 use storage::{Checkpoint, Mark, Store};
 use tokio::time::timeout;
 
+mod heartbeat;
+
 fn app() -> Runtime {
     let store = Store::open(Path::new(":memory:")).expect("in-memory state");
     Runtime::isolated(store).expect("isolated runtime")

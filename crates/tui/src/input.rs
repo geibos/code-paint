@@ -1039,6 +1039,7 @@ pub(crate) const HELP: &[&str] = &[
     "1-6 Focus panel          Tab Next panel",
     "z   Expand / restore     h   Hide panel",
     "a   Show all             ↑↓  Nodes / log",
+    "3   ↑↓ select peer · z expand RTT · × gap",
     "↑↓  Network pages when expanded (4, z)",
     "6 z Recent drops · PgUp/PgDn browse",
     "?   Help                 q   Quit",

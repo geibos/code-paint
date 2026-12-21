@@ -30,6 +30,15 @@ struct Window {
 }
 
 impl Dips {
+    pub(super) fn offset(&self, now: Instant) -> Option<u64> {
+        self.start
+            .map(|start| now.saturating_duration_since(start).as_secs())
+    }
+
+    pub(crate) fn begin(&mut self, now: Instant) {
+        let _ = self.start.get_or_insert(now);
+    }
+
     pub(super) fn sample(&mut self, now: Instant, view: &mut Snapshot) {
         if view.phase != Phase::Running {
             self.suspend(now, view);
@@ -72,6 +81,8 @@ impl Dips {
             let _ = write!(line, " · accepted {rate:.0}/s");
         }
         previous.describe_errors(&mut line, failures, view.errors);
+        let reads = view.refreshes.saturating_sub(previous.refreshes);
+        describe_sync(&mut line, view, reads);
         record(view, line);
     }
 }
@@ -80,6 +91,7 @@ impl Dips {
 const fn has_work(view: &Snapshot) -> bool {
     let stages = &view.queues;
     view.queued > 0
+        || view.deferred > 0
         || stages.pricing.used > 0
         || stages.ready.used > 0
         || stages.computing.used > 0
@@ -138,12 +150,11 @@ impl Reading {
         let mut line = format!("+{second}s accepted {base:.0}→{rate:.0}/s");
         self.describe_errors(&mut line, current.failures, current.errors);
         self.describe_lan(&mut line, current);
-        if !view.synced {
-            line.push_str(" · syncing");
-        }
-        if current.refreshes > self.refreshes {
-            line.push_str(" · board refresh");
-        }
+        describe_sync(
+            &mut line,
+            view,
+            current.refreshes.saturating_sub(self.refreshes),
+        );
         backlog(&mut line, view);
         self.price.describe(&mut line, "price", &current.price);
         self.post.describe(&mut line, "POST", &current.post);
@@ -192,6 +203,26 @@ impl Window {
         if slots != self.slots {
             let _ = write!(line, " · {label} slots {}→{slots}", self.slots);
         }
+    }
+}
+
+fn describe_sync(line: &mut String, view: &Snapshot, reads: u64) {
+    if !view.synced {
+        line.push_str(" · syncing");
+    }
+    if !view.sync_detail.is_empty() {
+        let _ = write!(line, " · {}", view.sync_detail);
+        match (view.http.config.slots.used, view.http.board.slots.used) {
+            (1, _) => line.push_str(" config"),
+            (_, 1) => line.push_str(" RGB"),
+            _ => {}
+        }
+        if view.sync_detail.ends_with("drain") {
+            let _ = write!(line, " · pending POST {}", view.http.publish.slots.used);
+        }
+    }
+    if reads > 0 {
+        let _ = write!(line, " · board refresh +{reads}");
     }
 }
 

@@ -24,10 +24,11 @@ async fn delayed_heartbeat_survives_wifi_jitter() -> Result<()> {
     let _ = pool.workers.insert("worker".into(), worker);
     pool.message(&mut engine, "worker".into(), Some(Ok(reply)))
         .await;
-    let Some(Event::Heartbeat(elapsed)) = time::timeout(HEARTBEAT, link.recv()).await? else {
+    let Some(Event::Heartbeat { node, rtt }) = time::timeout(HEARTBEAT, link.recv()).await? else {
         anyhow::bail!("missing heartbeat sample");
     };
-    ensure!(elapsed == Duration::from_secs(7), "lost original ping");
+    ensure!(node == "worker", "wrong worker ID");
+    ensure!(rtt == Duration::from_secs(7), "lost original ping");
     repeated_measurements(&mut pool, &mut engine, &mut link).await
 }
 
@@ -315,7 +316,10 @@ async fn permanently_full_output_expires_without_a_phantom_ping() -> Result<()> 
     let mut worker = Worker::new(output);
     worker.cancel();
     worker.tick()?;
-    ensure!(worker.heartbeat.pong(1).is_err(), "accepted an unsent ping");
+    ensure!(
+        worker.heartbeat.pong(1, "worker").is_err(),
+        "accepted an unsent ping"
+    );
     time::advance(DEAD).await;
     ensure!(worker.tick().is_err(), "peer stuck forever");
     Ok(())

@@ -45,7 +45,6 @@ fn subscription() -> (Sender, Feed) {
 
 fn connected(job: &mut Job) -> (Sender, Feed) {
     let (sender, mut feed) = subscription();
-    feed.request_refresh();
     assert!(!feed.can_compute(), "no prior session");
     assert_eq!(feed.sync_detail(), "connect: ws", "waiting for handshake");
     assert_eq!(
@@ -155,7 +154,7 @@ fn refresh_notification_belongs_to_the_poll_that_finished_replay() {
     assert_eq!(feed.poll(&mut job), Action::Ready, "live edit");
     assert!(!feed.take_refreshed(), "not a new snapshot");
 
-    feed.request_refresh();
+    feed.invalidate();
     assert_eq!(feed.poll(&mut job), Action::Refresh, "next read");
     feed.install(blank());
     assert_eq!(feed.poll(&mut job), Action::Ready, "another snapshot");
@@ -164,42 +163,49 @@ fn refresh_notification_belongs_to_the_poll_that_finished_replay() {
 }
 
 #[test]
-fn conflict_refresh_drains_writes_and_keeps_priced_work_available() {
+fn conflict_check_keeps_the_stream_live_and_reprices_exactly_once() {
     let mut job = job();
     let (_sender, mut feed) = live(&mut job);
-    job.transition(0, Mark::Pending);
-    feed.request_refresh();
-    assert!(!feed.take_refreshed(), "old sync superseded");
+    assert_eq!(job.fetch(1), [0], "initial request");
+    conflict(&mut feed, &mut job, 0);
+    assert_eq!(feed.poll(&mut job), Action::Background, "check the tail");
     assert!(feed.can_compute(), "prior session is still valid");
-    assert_eq!(feed.sync_detail(), "409: drain", "await receipts");
-    assert_eq!(feed.poll(&mut job), Action::Wait, "outstanding writes");
-    job.conflict(0);
-    assert_eq!(feed.poll(&mut job), Action::Refresh, "new quote barrier");
-    assert!(feed.can_compute(), "allow priced work during HTTP");
-    assert_eq!(feed.sync_detail(), "409: read", "one group read");
-    feed.request_refresh();
-    assert_eq!(feed.poll(&mut job), Action::Wait, "coalesce conflicts");
+    assert_eq!(feed.sync_detail(), "409: read", "actual cause");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "no duplicate read");
+    assert!(job.fetch(1).is_empty(), "only disputed point waits");
     feed.install(blank());
-    assert_eq!(feed.poll(&mut job), Action::Ready, "reconciled");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "applied");
+    assert_eq!(feed.confirm_ready(&mut job), Action::Ready, "still live");
+    assert_eq!(job.fetch(2), [0], "reprice only the miss");
     assert_eq!(feed.poll(&mut job), Action::Ready, "no duplicate refresh");
 }
 
+fn conflict(feed: &mut Feed, job: &mut Job, index: usize) {
+    job.intent_logged(index);
+    job.conflict(index);
+    feed.conflict(index);
+}
+
 #[tokio::test]
-async fn soft_refresh_revokes_old_publication_permits() {
+async fn unrelated_publication_permits_survive_conflict_checks() {
     let mut job = job();
-    let (_sender, mut feed) = live(&mut job);
+    let (sender, mut feed) = live(&mut job);
     let old = feed.gate().clone();
-    feed.request_refresh();
-    assert!(old.start(None, async {}).await.is_err(), "suspend at once");
-    assert_eq!(feed.poll(&mut job), Action::Refresh, "read");
+    let _ = job.fetch(1);
+    conflict(&mut feed, &mut job, 0);
+    assert_eq!(feed.poll(&mut job), Action::Background, "read");
+    assert!(
+        old.start(None, async {}).await.is_ok(),
+        "unrelated permit remains valid"
+    );
+    sender
+        .try_send(Update::Pixel(TARGET))
+        .expect("newer WS color");
     feed.install(blank());
-    assert!(feed.can_compute(), "applying soft snapshot");
-    assert!(!feed.take_refreshed(), "still applying");
-    assert!(feed.gate().start(None, async {}).await.is_err(), "no POST");
-    assert_eq!(feed.poll(&mut job), Action::Ready, "reconciled");
-    assert!(feed.take_refreshed(), "release deferred points");
-    assert!(feed.gate().start(None, async {}).await.is_ok(), "new gate");
-    assert!(old.start(None, async {}).await.is_err(), "old gate retired");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "merged");
+    assert_eq!(feed.confirm_ready(&mut job), Action::Ready, "still live");
+    assert!(!feed.take_refreshed(), "not a global sync");
+    assert!(job.complete() && job.fetch(1).is_empty(), "WS match wins");
 }
 
 fn timed_read(job: &mut Job) -> (Sender, Feed) {
@@ -389,53 +395,35 @@ fn ws_after_receipt_wins_without_replaying_the_receipt() {
 }
 
 #[tokio::test]
-async fn conflict_retires_timer_before_starting_one_authoritative_read() {
+async fn conflict_during_timer_waits_for_a_new_read_without_closing_the_gate() {
     let mut job = job();
     let (_sender, mut feed) = timed_read(&mut job);
     let gate = feed.gate().clone();
     assert_eq!(job.fetch(1), [0], "price while reading");
-    job.intent_logged(0);
-    job.conflict(0);
-    feed.request_refresh();
-    assert!(gate.start(None, async {}).await.is_err(), "409 barrier");
-    assert!(feed.can_compute(), "soft barrier");
-    assert_eq!(feed.poll(&mut job), Action::Wait, "GET in flight");
-    feed.request_refresh();
+    conflict(&mut feed, &mut job, 0);
+    assert_eq!(feed.poll(&mut job), Action::Ready, "timer continues");
+    let permit = gate.start(None, async {}).await;
+    assert!(permit.is_ok(), "no global barrier");
     feed.install(painted());
-    assert_eq!(feed.poll(&mut job), Action::Refresh, "fresh GET after 409");
-    assert_eq!(job.on_board(), 0, "discard pre-conflict response");
-    assert!(!feed.take_refreshed(), "no premature release");
+    let fresh = feed.poll(&mut job);
+    assert_eq!(fresh, Action::Background, "new read after 409");
+    assert_eq!(job.deferred(), 1, "later conflict stays deferred");
     feed.install(blank());
     assert_eq!(feed.poll(&mut job), Action::Ready, "reconciled");
-    assert!(feed.take_refreshed(), "fresh conflict snapshot");
-    job.release_deferred();
+    assert_eq!(feed.confirm_ready(&mut job), Action::Ready, "still live");
     assert_eq!(job.fetch(2), [0], "reprice once");
-}
-
-#[test]
-fn conflict_in_coalescing_window_is_not_released_by_timer_completion() {
-    let mut job = job();
-    let (_sender, mut feed) = timed_read(&mut job);
-    job.intent_logged(0);
-    job.conflict(0);
-    feed.install(blank());
-    assert_eq!(feed.poll(&mut job), Action::Ready, "timer merged");
-    assert!(!feed.take_refreshed(), "409 still needs a fresh GET");
-    assert!(job.fetch(1).is_empty(), "deferred point stays quarantined");
-    feed.request_refresh();
-    assert_eq!(feed.poll(&mut job), Action::Refresh, "409 reconciliation");
 }
 
 #[test]
 fn reload_supersedes_a_conflict_while_retiring_the_timer() {
     let mut job = job();
     let (sender, mut feed) = timed_read(&mut job);
-    feed.request_refresh();
+    let _ = job.fetch(1);
+    conflict(&mut feed, &mut job, 0);
     sender.try_send(Update::Reload).expect("hard refresh");
     assert_eq!(feed.poll(&mut job), Action::Wait, "no overlapping GETs");
     assert!(!feed.can_compute(), "no soft work after reload");
     feed.install(painted());
-    feed.request_refresh();
     assert_eq!(feed.poll(&mut job), Action::Refresh, "one hard replacement");
     assert_eq!(feed.sync_detail(), "reload: read", "cannot downgrade");
     assert_eq!(job.on_board(), 0, "obsolete response ignored");
@@ -492,7 +480,7 @@ fn timer_read_becomes_mandatory_on_reload_before_http_returns() {
     sender.try_send(Update::Reload).expect("reload");
     assert!(!feed.can_compute(), "do not issue past unexamined controls");
     assert_eq!(feed.poll(&mut job), Action::Wait, "retire in-flight read");
-    feed.request_refresh();
+    feed.review();
     assert!(!feed.can_compute(), "reload dominates a soft request");
     feed.install(blank());
     assert_eq!(feed.poll(&mut job), Action::Refresh, "hard replacement");
@@ -570,20 +558,16 @@ async fn timer_applies_untouched_neighbors_while_accepting_edits_between_chunks(
 }
 
 #[test]
-fn conflict_during_timer_apply_drops_the_tail_and_drains_remaining_posts() {
+fn conflict_during_timer_apply_does_not_interrupt_its_other_targets() {
     let (mut job, board) = two_chunks();
     let (_sender, mut feed) = timer_chunks(&mut job, board);
-    job.intent_logged(65_791);
     job.intent_logged(65_790);
-    job.conflict(65_791);
-    feed.request_refresh();
-    assert_eq!(feed.poll(&mut job), Action::Wait, "drain other POST");
-    job.conflict(65_790);
-    feed.request_refresh();
-    assert_eq!(feed.poll(&mut job), Action::Refresh, "one group read");
-    assert_eq!(job.on_board(), 1, "no stale tail");
-    assert_eq!(job.deferred(), 2, "keep both conflicts deferred");
-    assert!(!feed.take_refreshed(), "no release before group read");
+    conflict(&mut feed, &mut job, 65_791);
+    assert_eq!(feed.poll(&mut job), Action::Ready, "timer completes");
+    assert_eq!(job.pending(), 1, "unrelated receipt may be outstanding");
+    assert_eq!(job.on_board(), 3, "still merged the timer tail");
+    assert_eq!(job.deferred(), 1, "late conflict remains quarantined");
+    assert!(!feed.take_refreshed(), "not a hard read");
 }
 
 #[tokio::test]
@@ -607,13 +591,13 @@ fn reload_interrupts_chunked_application_before_stale_targets_are_observed() {
     assert_eq!(feed.poll(&mut job), Action::Wait, "first chunk");
     assert!(!feed.can_compute(), "initial apply is mandatory");
     assert_eq!(feed.poll(&mut job), Action::Ready, "second chunk");
-    feed.request_refresh();
-    assert_eq!(feed.poll(&mut job), Action::Refresh, "soft refresh");
+    feed.invalidate();
+    assert_eq!(feed.poll(&mut job), Action::Refresh, "hard refresh");
     *board.rgb.last_mut().expect("final target") = TARGET.rgb;
     feed.install(board);
     sender.try_send(Update::Pixel(TARGET)).expect("edit");
     assert_eq!(feed.poll(&mut job), Action::Wait, "first chunk");
-    assert!(feed.can_compute(), "compute throughout application");
+    assert!(!feed.can_compute(), "reload blocks stale assignments");
     assert_eq!(job.on_board(), 0, "hold edits until last chunk");
     sender.try_send(Update::Reload).expect("reload");
     assert_eq!(feed.poll(&mut job), Action::Refresh, "replace stale board");
@@ -627,7 +611,7 @@ fn read_with_bursts(job: &mut Job, bursts: usize) -> (Sender, Feed) {
     let mut feed = Feed::new(receiver);
     feed.install(blank());
     assert_eq!(feed.poll(job), Action::Ready, "first sync");
-    feed.request_refresh();
+    feed.invalidate();
     assert_eq!(feed.poll(job), Action::Refresh, "fresh read");
     for _ in 0..bursts {
         for _ in 0..UPDATE_BUDGET {
@@ -639,15 +623,15 @@ fn read_with_bursts(job: &mut Job, bursts: usize) -> (Sender, Feed) {
 }
 
 #[test]
-fn soft_replay_is_ordered_and_must_finish_before_release() {
+fn reload_replay_is_ordered_and_must_finish_before_release() {
     let mut job = job();
     let (sender, mut feed) = read_with_bursts(&mut job, 3);
-    assert!(feed.can_compute(), "inspected all notifications");
+    assert!(!feed.can_compute(), "hard refresh in progress");
     assert_eq!(job.on_board(), 0, "HTTP precedes edits");
     feed.install(blank());
     assert_eq!(feed.poll(&mut job), Action::Wait, "bounded replay");
-    assert!(feed.can_compute(), "continue during replay");
-    assert_eq!(feed.sync_detail(), "409: replay", "retain the trigger");
+    assert!(!feed.can_compute(), "hold during replay");
+    assert_eq!(feed.sync_detail(), "reload: replay", "retain the trigger");
     assert!(!feed.take_refreshed(), "no release mid-replay");
     assert_eq!(job.on_board(), 1, "buffered edits follow older board");
     sender
@@ -685,10 +669,77 @@ async fn close_before_release_revokes_publication_and_the_snapshot() {
     let mut job = job();
     let (sender, mut feed) = live(&mut job);
     let gate = feed.gate().clone();
+    let _ = job.fetch(1);
+    conflict(&mut feed, &mut job, 0);
+    assert_eq!(feed.poll(&mut job), Action::Background, "new check");
+    feed.install(painted());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "merged");
+    let _ = job.changes();
     drop(sender);
-    assert_eq!(feed.confirm_ready(), Action::Disconnected, "closed WS");
+    let closed = feed.confirm_ready(&mut job);
+    assert_eq!(closed, Action::Disconnected, "closed WS");
+    assert_eq!(job.deferred(), 1, "no release on rejected snapshot");
+    assert!(
+        job.changes().is_empty(),
+        "no durable match from a rejected snapshot"
+    );
     assert!(!feed.take_refreshed(), "do not release deferred targets");
     assert!(gate.start(None, async {}).await.is_err(), "no first poll");
+}
+
+#[test]
+fn lost_receipt_does_not_become_a_durable_match_after_stream_close() {
+    let mut job = job();
+    let (sender, mut feed) = live(&mut job);
+    let _ = job.fetch(1);
+    job.intent_logged(0);
+    job.defer_intent(0);
+    feed.uncertain(0);
+    feed.age_checks();
+    assert_eq!(feed.poll(&mut job), Action::Background, "check");
+    feed.install(painted());
+    assert_eq!(feed.poll(&mut job), Action::Ready, "merged");
+    drop(sender);
+    let closed = feed.confirm_ready(&mut job);
+    assert_eq!(closed, Action::Disconnected, "WS rejected");
+    assert!(job.changes().is_empty(), "keep the durable intent");
+    assert_eq!(feed.unknown(), 1, "quarantine retained");
+}
+
+#[test]
+fn a_large_group_releases_in_chunks_without_releasing_later_replies() {
+    let (mut job, board) = two_chunks();
+    let (_sender, mut feed) = connected(&mut job);
+    feed.install(board.clone());
+    assert_eq!(feed.poll(&mut job), Action::Wait, "first chunk");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "initial");
+    for index in 0..1025 {
+        conflict(&mut feed, &mut job, index);
+    }
+    assert_eq!(feed.poll(&mut job), Action::Background, "large group");
+    conflict(&mut feed, &mut job, 1025);
+    feed.install(board);
+    assert_eq!(feed.poll(&mut job), Action::Ready, "read merged");
+    assert_eq!(feed.confirm_ready(&mut job), Action::Ready, "first chunk");
+    assert_eq!(job.deferred(), 2, "one covered and one late");
+    assert_eq!(feed.poll(&mut job), Action::Ready, "no new GET");
+    assert_eq!(feed.confirm_ready(&mut job), Action::Ready, "last chunk");
+    assert_eq!(job.deferred(), 1, "late reply not covered");
+}
+
+#[test]
+fn obsolete_config_does_not_require_an_obsolete_rgb() {
+    let mut job = job();
+    let (sender, mut feed) = timed_read(&mut job);
+    sender.try_send(Update::Reload).expect("new board");
+    assert_eq!(feed.poll(&mut job), Action::Wait, "retire old config");
+    assert!(feed.discard_config(), "don't read obsolete RGB");
+    assert_eq!(
+        feed.poll(&mut job),
+        Action::Refresh,
+        "replacement immediately"
+    );
+    assert!(!feed.discard_config(), "keep new configuration");
 }
 
 #[test]
@@ -703,7 +754,7 @@ fn terminal_events_stop_soft_work() {
         sender.try_send(event).expect("terminal event");
         assert_eq!(feed.poll(&mut job), expected, "respect terminal reason");
         feed.install(blank());
-        feed.request_refresh();
+        feed.review();
         assert!(!feed.can_compute(), "no stale work after disconnect");
         assert_ne!(feed.poll(&mut job), Action::Ready, "terminal session");
         assert!(!feed.take_refreshed(), "no release after disconnect");

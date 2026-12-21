@@ -203,6 +203,7 @@ impl Runtime {
             return;
         }
         self.recovering = true;
+        self.next_sync = Some("barrier · collection edit");
         let _task = self
             .pending
             .spawn(Prepared::refresh(change.client, change.checkpoint));

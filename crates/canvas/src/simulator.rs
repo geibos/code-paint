@@ -36,7 +36,8 @@ use tower_http::compression::CompressionLayer;
 ///
 /// `POST /sim` controls the next paint via
 /// `status` (400/403/409/429/5xx) or `drop_after_accept`. Persistent settings include
-/// `read_only`, `delay_ms` for writes and `pricing_delay_ms` for challenges (0–30000 ms).
+/// `read_only`, `delay_ms` for writes, `board_delay_ms` for snapshots and
+/// `pricing_delay_ms` for challenges (0–30000 ms).
 /// Use `expire`, `reload`, `disconnect` (true) or `pixel` (x, y, rgb)
 /// to change state immediately. Drop the future to stop serving.
 ///
@@ -55,7 +56,12 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
 }
 
 async fn board(State(server): State<Shared>) -> Vec<u8> {
-    server.board.rgb().await
+    let delay = server.faults.lock().await.board_delay;
+    let snapshot = server.board.rgb().await;
+    if !delay.is_zero() {
+        sleep(delay).await;
+    }
+    snapshot
 }
 
 async fn heat(State(server): State<Shared>) -> Result<Vec<u8>, StatusCode> {
@@ -114,6 +120,7 @@ struct Faults {
     drop_after_accept: bool,
     delay: Duration,
     pricing_delay: Duration,
+    board_delay: Duration,
     read_only: bool,
 }
 
@@ -123,6 +130,7 @@ struct Command {
     status: Option<u16>,
     delay_ms: Option<u64>,
     pricing_delay_ms: Option<u64>,
+    board_delay_ms: Option<u64>,
     read_only: Option<bool>,
     drop_after_accept: Option<bool>,
     expire: bool,
@@ -135,6 +143,7 @@ impl Command {
     fn valid(&self) -> bool {
         self.delay_ms.is_none_or(|millis| millis <= 30_000)
             && self.pricing_delay_ms.is_none_or(|millis| millis <= 30_000)
+            && self.board_delay_ms.is_none_or(|millis| millis <= 30_000)
             && self
                 .status
                 .is_none_or(|code| matches!(code, 400 | 403 | 409 | 429 | 500..=599))
@@ -164,6 +173,9 @@ impl Command {
         }
         if let Some(millis) = self.pricing_delay_ms {
             faults.pricing_delay = Duration::from_millis(millis);
+        }
+        if let Some(millis) = self.board_delay_ms {
+            faults.board_delay = Duration::from_millis(millis);
         }
     }
 }

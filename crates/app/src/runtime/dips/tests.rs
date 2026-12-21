@@ -49,14 +49,38 @@ fn sync_and_pipeline_changes_are_observations_not_rate_limit_claims() {
     view.http.publish.slots.limit = 8;
     view.queues.publish.used = 19;
     view.http.publish.slots.used = 8;
+    view.sync_detail = "reload: read".into();
     view.synced = false;
     view.accepted_ps = 0.0;
     meter.sample(start + Duration::from_secs(1), &mut view);
     let line = &view.drops[0];
-    assert!(line.contains("sync") && !line.contains("429"), "{line}");
+    check_drop_details(line);
+}
+
+fn check_drop_details(line: &str) {
     assert!(line.contains("price 70→10/s"), "{line}");
     assert!(line.contains("POST slots 16→8"), "{line}");
     assert!(line.contains("POST backlog 11"), "{line}");
+    assert!(line.contains("sync") && !line.contains("429"), "{line}");
+    assert!(line.contains("reload: read"), "missing trigger: {line}");
+}
+
+#[test]
+fn only_uncertain_posts_left_still_explains_a_dip() {
+    let mut meter = Dips::default();
+    let mut view = running();
+    let start = Instant::now();
+    meter.sample(start, &mut view);
+    view.queued = 0;
+    view.deferred = 1;
+    view.accepted_ps = 0.0;
+    view.sync_detail = "uncertain: read".into();
+    view.http.board.slots.used = 1;
+    meter.sample(start + Duration::from_secs(1), &mut view);
+    assert!(
+        view.drops[0].contains("uncertain: read RGB"),
+        "missing receipt check"
+    );
 }
 
 #[test]
@@ -91,6 +115,7 @@ fn paused_between_seconds_keeps_new_failures_without_inventing_a_rate() {
     view.phase = Phase::Paused;
     view.queued = 0;
     view.http.publish.status.limited = 1;
+    view.sync_detail = "409: read".into();
     meter.sample(start + Duration::from_millis(800), &mut view);
     view.accepted_ps = 0.0;
     for phase in [Phase::Paused, Phase::Preparing, Phase::Running] {
@@ -102,6 +127,7 @@ fn paused_between_seconds_keeps_new_failures_without_inventing_a_rate() {
     assert_eq!(view.drops.len(), 1, "a single interruption spans recovery");
     let line = &view.drops[0];
     assert!(line.contains("429 +1") && !line.contains("→0/s"), "{line}");
+    assert!(line.contains("409: read"), "lost the cause on interruption");
 }
 
 #[test]

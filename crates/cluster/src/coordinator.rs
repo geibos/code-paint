@@ -247,7 +247,7 @@ impl Worker {
                 Ok((wire::frame(&self.session, payload), None))
             })?,
             Payload::Pong(token) => {
-                return Ok(Some(Event::Heartbeat(self.heartbeat.pong(token)?).into()));
+                return Ok(Some(self.heartbeat.pong(token, identity)?.into()));
             }
             Payload::Assign(_) | Payload::Hello(_) | Payload::Cancel(_) | Payload::Expire(_) => {
                 anyhow::bail!("unexpected worker message")
@@ -411,7 +411,7 @@ impl Pool {
             None => Err(Disconnect::Closed.into()),
         };
         match received {
-            Ok(Some(Delivery::Event(event @ (Event::Stats(_) | Event::Heartbeat(_))))) => {
+            Ok(Some(Delivery::Event(event @ (Event::Stats(_) | Event::Heartbeat { .. })))) => {
                 engine.measurements(event);
             }
             Ok(Some(event)) => self.emit(engine, event).await,

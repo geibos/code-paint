@@ -99,6 +99,30 @@ async fn merge(app: &mut Runtime, sender: &mpsc::Sender<Update>) -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_unknown_post_does_not_drain_other_inflight_writes() -> Result<()> {
+    let (mut app, _sender) = live_pair()?;
+    let job = app.job.as_mut().context("job")?;
+    job.transition(0, Mark::Pending);
+    job.transition(1, Mark::Pending);
+    let lost = io::Error::from(io::ErrorKind::ConnectionReset);
+    app.receipt(submission(&app, 0)?, Err(lost.into()))?;
+    app.pipeline.as_mut().context("pipe")?.feed.age_checks();
+    app.synchronize()?;
+    ensure!(
+        app.view.synced && app.view.refreshes == 1,
+        "other writes blocked the read"
+    );
+    ensure!(app.view.sync_detail.contains("uncertain"), "wrong reason");
+    super::install_read(&mut app, super::matching_first())?;
+    let saved = app.job.as_ref().context("job")?;
+    ensure!(
+        saved.pending() == 1 && saved.on_board() == 1,
+        "do not retire the other write"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_post_releases_its_observation_before_another_round() -> Result<()> {
     let mut app = pending_pair()?;
     let candidate = submission(&app, 0)?;

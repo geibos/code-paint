@@ -31,17 +31,16 @@ fn heartbeat_samples_are_not_repeated_by_later_stats() {
     let mut peer = app.view.nodes.last().expect("remote").clone();
     peer.rtt_ms = 100.0;
     app.network(cluster::Event::Stats(peer)).expect("stats");
-    app.timed_network((
-        cluster::Event::Heartbeat(Duration::from_millis(7)),
-        Duration::from_millis(20),
-    ))
-    .expect("heartbeat");
+    let pong = |rtt| cluster::Event::Heartbeat {
+        node: "coordinator".into(),
+        rtt,
+    };
+    app.timed_network((pong(Duration::from_millis(7)), Duration::from_millis(20)))
+        .expect("heartbeat");
     app.view.phase = Phase::Finished;
-    app.timed_network((
-        cluster::Event::Heartbeat(Duration::from_secs(1)),
-        Duration::from_secs(1),
-    ))
-    .expect("late heartbeat");
+    let late = Duration::from_secs(1);
+    app.timed_network((pong(late), late))
+        .expect("late heartbeat");
     app.refresh_metrics();
     assert_eq!(app.view.diagnostics.lan_events, 1, "one delivery");
     assert!((app.view.lan_ms[2] - 7.0).abs() < 0.1, "new Pong only");

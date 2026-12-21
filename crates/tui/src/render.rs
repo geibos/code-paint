@@ -313,7 +313,7 @@ const fn heading(snapshot: &Snapshot, number: usize) -> (&'static str, Color) {
         3 => ("3 Nodes · rolling avg H/s · active time", IRIS),
         4 => ("4 Network · ms", SKY),
         5 => ("5 Canvas", GOLD),
-        _ => ("6 Event log", MINT),
+        _ => ("6 Event log · newest first · ↑↓", MINT),
     }
 }
 
@@ -575,16 +575,21 @@ fn nodes(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
         line(frame, row(area, 0), "Waiting for node reports", MUTED);
         return;
     }
-    let (columns, footer) = node_layout(area);
-    let table = middle(area, 0, footer);
+    let available = if state.focus == 3 && state.node != 0 {
+        network::peer(frame, area, snapshot, state.node)
+    } else {
+        area
+    };
+    let (columns, footer) = node_layout(available);
+    let table = middle(available, 0, footer);
     frame.render_widget(node_table(table, columns, snapshot, state), table);
     if footer > 0
         && let Some(node) = snapshot.nodes.get(state.node)
     {
         if columns == 6 {
-            flow::forecast(frame, row(area, table.height), node);
+            flow::forecast(frame, row(available, table.height), node);
         }
-        details(frame, area, node);
+        details(frame, available, node);
     }
 }
 
@@ -678,11 +683,7 @@ fn node_row(node: &Node, columns: usize) -> Row<'static> {
 }
 
 fn extra_metrics(node: &Node) -> [String; 3] {
-    let rtt = if node.rtt_ms > 0.0 {
-        format!("{:.1}", node.rtt_ms)
-    } else {
-        "--".into()
-    };
+    let rtt = network::millis(u64::from(node.rtt_ms > 0.0), node.rtt_ms);
     [
         rate(node.cpu_hps + node.gpu_hps),
         rtt,
@@ -731,18 +732,19 @@ fn drops(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) -> R
 
 fn logs(frame: &mut Frame, bounds: Rect, snapshot: &Snapshot, state: &State) {
     let area = drops(frame, bounds, snapshot, state);
-    let end = snapshot.logs.len().saturating_sub(state.log_offset);
-    let begin = end.saturating_sub(usize::from(area.height));
-    let Some(messages) = snapshot.logs.get(begin..end) else {
-        return;
-    };
-    if messages.is_empty() {
+    if snapshot.logs.is_empty() {
         line(frame, row(area, 0), clean(&snapshot.status), MUTED);
         return;
     }
-    let lines: Vec<_> = messages
+    // Anchor the selected entry at the top so wrapped older messages never
+    // push its duration or cause out of the viewport.
+    let lines: Vec<_> = snapshot
+        .logs
         .iter()
+        .rev()
+        .skip(state.log_offset)
+        .take(usize::from(area.height))
         .map(|message| Line::from(vec!["│ ".fg(RULE), Span::raw(clean(message))]))
         .collect();
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }

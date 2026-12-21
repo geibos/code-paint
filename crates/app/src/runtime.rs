@@ -17,7 +17,7 @@ use model::{Action, Node, Phase, Profile, Queues, Snapshot, WaitReason};
 use std::future::pending;
 use std::{
     net::Ipv4Addr,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use storage::{Mark, Store};
 
@@ -68,6 +68,7 @@ pub(crate) struct Runtime {
     pub limited_until: Option<Instant>,
     pub recovering: bool,
     pub recovered_generation: Option<u64>,
+    pub next_sync: Option<&'static str>,
     pub pending_resume: Option<Phase>,
     pub edit: Option<Edit>,
     pub next_node: usize,
@@ -140,6 +141,7 @@ impl Runtime {
             limited_until: None,
             recovering: false,
             recovered_generation: None,
+            next_sync: None,
             pending_resume: None,
             edit: None,
             next_node: 0,
@@ -217,6 +219,23 @@ fn initial_endpoint(options: &Options) -> Result<String> {
     reason = "Separate the event loop from construction and domain-specific handlers"
 )]
 impl Runtime {
+    pub(crate) fn event(&mut self, message: impl AsRef<str>) {
+        let wall = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let stamp = wall.as_secs().rem_euclid(86_400);
+        let hour = stamp.div_euclid(3600);
+        let minute = stamp.div_euclid(60).rem_euclid(60);
+        let second = stamp.rem_euclid(60);
+        let millis = wall.subsec_millis();
+        let elapsed = self
+            .dips
+            .offset(Instant::now())
+            .map_or_else(String::new, |secs| format!(" +{secs}s"));
+        self.log(format!(
+            "{hour:02}:{minute:02}:{second:02}.{millis:03}Z{elapsed} {}",
+            message.as_ref()
+        ));
+    }
+
     pub(crate) fn log(&mut self, message: impl Into<String>) {
         let mut text = message.into();
         text.retain(|character| !character.is_control());

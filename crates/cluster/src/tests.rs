@@ -77,7 +77,7 @@ pub(super) async fn leader(identity: &str) -> Result<(Link, Leader)> {
 async fn next_non_heartbeat(link: &mut Link) -> Result<Event> {
     loop {
         let event = link.recv().await.context("link closed")?;
-        if !matches!(event, Event::Heartbeat(_)) {
+        if !matches!(event, Event::Heartbeat { .. }) {
             return Ok(event);
         }
     }
@@ -220,6 +220,27 @@ async fn join(coordinator: &mut Link, address: Leader) -> Result<Link> {
     online(coordinator, "worker").await?;
     online(&mut worker, "coordinator").await?;
     Ok(worker)
+}
+
+/// Cancel-safe: this test discards non-heartbeat measurements.
+async fn next_heartbeat(link: &mut Link) -> Result<String> {
+    loop {
+        let event = link.recv().await.context("link closed")?;
+        if let Event::Heartbeat { node, .. } = event {
+            return Ok(node);
+        }
+    }
+}
+
+#[tokio::test]
+async fn heartbeats_identify_the_remote_end_even_with_matching_names() -> Result<()> {
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let mut worker = join(&mut coordinator, address).await?;
+    for (link, expected) in [(&mut worker, "coordinator"), (&mut coordinator, "worker")] {
+        let identity = timeout(LIMIT, next_heartbeat(link)).await??;
+        ensure!(identity == expected, "expected {expected}, got {identity}");
+    }
+    Ok(())
 }
 
 async fn block(link: &mut Link, discover: &Announcements, mut address: Leader) -> Result<()> {
