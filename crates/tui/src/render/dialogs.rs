@@ -73,7 +73,7 @@ fn checkpoint(frame: &mut Frame, snapshot: &Snapshot, title: &str) -> Rect {
     let caption = Paragraph::new(clean(description)).wrap(Wrap { trim: false });
     frame.render_widget(caption, middle(area, 0, 6));
     let controls = middle(area, 7, 0);
-    let target = format!("Target  {}", clean(&snapshot.endpoint));
+    let target = format!("Target  {}", clean(&snapshot.saved_destination));
     line(frame, row(controls, 0), target, SKY);
     controls
 }
@@ -93,9 +93,7 @@ fn retry(frame: &mut Frame, snapshot: &Snapshot) {
 }
 
 fn finish(frame: &mut Frame, snapshot: &Snapshot) {
-    let mode = if snapshot.dry_run { "Dry Run" } else { "Live" };
-    let title = format!("{mode} · Finish and clear checkpoint?");
-    let area = checkpoint(frame, snapshot, &title);
+    let area = checkpoint(frame, snapshot, "Finish and clear checkpoint?");
     let (passed, total) = (snapshot.passed, snapshot.total);
     let remaining = total.saturating_sub(passed);
     let progress = if total == 0 {

@@ -51,14 +51,14 @@ fn saved_portrait() -> Checkpoint {
     Checkpoint {
         request,
         author: "pilot".into(),
+        endpoint: "http://localhost:8000".into(),
         size: (2, 1),
         pixels: vec![Pixel::default(); 2],
         ..Checkpoint::default()
     }
 }
 
-#[test]
-fn saved_target_is_identifiable_before_discard() {
+fn saved_session() -> Store {
     let mut store = Store::open(Path::new(":memory:")).expect("database");
     store
         .replace(&saved_portrait(), false)
@@ -66,7 +66,16 @@ fn saved_target_is_identifiable_before_discard() {
     store
         .record(&[(0, Mark::Accepted), (1, Mark::Pending)])
         .expect("save intent");
-    let app = Runtime::isolated(store).expect("restart");
+    store
+}
+
+#[test]
+fn saved_target_is_identifiable_before_discard() {
+    let app = Runtime::isolated(saved_session()).expect("restart");
+    assert_eq!(
+        app.view.saved_destination, "Live · http://localhost:8000",
+        "discard refers to the stored target, even when opened offline"
+    );
     assert!(
         app.view.job.contains("portrait.png") && app.view.job.contains("pilot"),
         "identify saved target and artist"

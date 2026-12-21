@@ -59,6 +59,8 @@ pub struct Snapshot {
     pub preview: Option<Arc<Preview>>,
     /// Whether an unfinished job can be recovered.
     pub resumable: bool,
+    /// Mode and endpoint of the persisted job, independent of the current session.
+    pub saved_destination: String,
     /// Whether `--yes` permits skipping the live confirmation prompt.
     pub yes: bool,
     /// Current job description.

@@ -5,6 +5,15 @@ use model::{Action, Order, Phase};
 use std::time::Instant;
 use storage::Checkpoint;
 
+pub(crate) fn destination(saved: &Checkpoint) -> String {
+    let mode = if saved.request.dry_run {
+        "Dry Run"
+    } else {
+        "Live"
+    };
+    format!("{mode} · {}", saved.endpoint)
+}
+
 pub(crate) fn describe(saved: &Checkpoint) -> Result<String> {
     let (left, top) = saved
         .request
@@ -222,7 +231,9 @@ impl Runtime {
             self.reset_counters()?;
         }
         self.flush()?;
-        self.view.job = describe(self.job.as_ref().context("No job prepared")?.saved())?;
+        let saved = self.job.as_ref().context("No job prepared")?.saved();
+        self.view.job = describe(saved)?;
+        self.view.saved_destination = destination(saved);
         self.view.phase = Phase::Running;
         self.view.resumable = true;
         self.view.yes = false;

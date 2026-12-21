@@ -349,6 +349,7 @@ fn live_retry_requires_manual_consent_even_with_yes() -> Result<()> {
 fn finished_live() -> Snapshot {
     Snapshot {
         job: "tree.png · 3×4 at 23,42 · Progressive · Painter".into(),
+        saved_destination: "Live · localhost".into(),
         author: "NextName".into(),
         endpoint: "localhost".into(),
         dry_run: false,
@@ -393,6 +394,9 @@ fn finish_distinguishes_outstanding_from_unresolved() -> Result<()> {
     let snapshot = Snapshot {
         phase: Phase::Stopped,
         unresolved: 0,
+        dry_run: true,
+        dry_only: true,
+        endpoint: "Offline simulation".into(),
         ..finished_live()
     };
     let mut user = Operator::new(snapshot);
@@ -401,6 +405,7 @@ fn finish_distinguishes_outstanding_from_unresolved() -> Result<()> {
     ensure!(text.contains("tree.png") && text.contains("Painter"));
     ensure!(text.contains("3 remaining") && text.contains("7/10"));
     ensure!(text.contains("Live") && text.contains("Resume"));
+    ensure!(text.contains("Live · localhost") && !text.contains("Offline simulation"));
     ensure!(user.press(Key::Esc).is_none());
     ensure!(user.key('y').is_none());
     Ok(())

@@ -1,6 +1,6 @@
 use crate::{
     Options,
-    control::describe,
+    control::{describe, destination},
     executor::{Completion, Executor},
     paint::Pipeline,
     prepare::Prepared,
@@ -192,12 +192,8 @@ fn load_progress(store: &Store, view: &mut Snapshot) -> Result<()> {
     let Some((saved, marks)) = store.load()? else {
         return Ok(());
     };
-    let mode = if saved.request.dry_run {
-        "Dry Run"
-    } else {
-        "Live"
-    };
-    view.job = format!("{mode} · {}", describe(&saved)?);
+    view.job = describe(&saved)?;
+    view.saved_destination = destination(&saved);
     view.resumable = true;
     count_progress(view, &marks);
     Ok(())
