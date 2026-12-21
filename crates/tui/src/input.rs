@@ -1,0 +1,702 @@
+use std::sync::Arc;
+
+use crossterm::event::{Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers};
+use model::{Action, Order, Phase, Preview, Request, Snapshot};
+use tui_input::backend::crossterm::EventHandler as _;
+use tui_input::{Input, InputRequest};
+
+use crate::files::{Browser, expand};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Page {
+    #[default]
+    Dashboard,
+    Help,
+    Browser,
+    Settings,
+    Preview,
+    Confirm,
+    Finish,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Field {
+    Path,
+    Name,
+    Width,
+    Height,
+    Position,
+}
+
+pub(crate) const PANELS: [usize; 6] = [1, 2, 3, 4, 5, 6];
+const WORKER_PANELS: [usize; 4] = [1, 2, 3, 6];
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub page: Page,
+    pub edit: Option<Field>,
+    pub input: Input,
+    pub browser: Browser,
+    pub request: Request,
+    pub candidate: usize,
+    pub background: bool,
+    pub notice: String,
+    pub focus: usize,
+    pub expanded: bool,
+    pub hidden: Vec<usize>,
+    pub node: usize,
+    pub log_offset: usize,
+    pub help_offset: usize,
+    pub preview: Option<Arc<Preview>>,
+    pub first_target: bool,
+    pub previous: Page,
+    pub confirmation: Option<Confirmation>,
+    pub pending_name: Option<String>,
+}
+
+pub(crate) struct Confirmation {
+    author: String,
+    endpoint: String,
+    resumable: bool,
+    resume: bool,
+}
+
+impl Confirmation {
+    fn new(snapshot: &Snapshot) -> Self {
+        Self {
+            author: snapshot.author.clone(),
+            endpoint: snapshot.endpoint.clone(),
+            resumable: snapshot.resumable,
+            resume: recovery(snapshot),
+        }
+    }
+
+    fn matches(&self, snapshot: &Snapshot) -> bool {
+        self.author == snapshot.author
+            && self.endpoint == snapshot.endpoint
+            && self.resumable == snapshot.resumable
+            && self.resume == recovery(snapshot)
+    }
+}
+
+pub(crate) fn recovery(snapshot: &Snapshot) -> bool {
+    snapshot.resumable && snapshot.status.starts_with("Resume:")
+}
+
+pub(crate) const fn can_edit(phase: Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Idle | Phase::Stopped | Phase::Finished | Phase::Paused
+    )
+}
+
+pub(crate) const fn panels(snapshot: &Snapshot) -> &'static [usize] {
+    if snapshot.coordinator {
+        &PANELS
+    } else {
+        &WORKER_PANELS
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=16).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" _.-".contains(&byte))
+}
+
+const fn next_order(order: Order) -> Order {
+    match order {
+        Order::Progressive => Order::Scanline,
+        Order::Scanline => Order::Center,
+        Order::Center => Order::Random,
+        Order::Random => Order::Progressive,
+    }
+}
+
+fn increment(index: usize, count: usize) -> usize {
+    index.saturating_add(1).min(count.saturating_sub(1))
+}
+
+type EditResult<T> = Result<T, String>;
+
+const fn control(snapshot: &Snapshot, code: Key) -> Option<Action> {
+    match (snapshot.phase, code) {
+        (Phase::Running, Key::Char('p' | ' ')) => Some(Action::Pause),
+        (Phase::Running | Phase::Paused, Key::Char('x')) => Some(Action::Stop),
+        (Phase::Stopped | Phase::Paused, Key::Char('r' | ' ')) => Some(Action::Resume),
+        (Phase::Idle, Key::Char('r' | ' ')) if snapshot.resumable => Some(Action::Resume),
+        (Phase::Finished, Key::Char('t')) if snapshot.unresolved > 0 => Some(Action::Retry),
+        (Phase::Preparing, Key::Esc) => Some(Action::CancelPreview),
+        (Phase::Conflict, Key::Char('j')) => Some(Action::Join),
+        _ => None,
+    }
+}
+
+fn size(text: &str) -> EditResult<Option<u32>> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|pixels| *pixels > 0)
+        .map(Some)
+        .ok_or_else(|| "Use a positive size or clear for original.".into())
+}
+
+type Coordinates = (u16, u16);
+fn position(text: &str) -> EditResult<Option<Coordinates>> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.split_once(',')
+        .and_then(|(left, top)| Some((left.trim().parse().ok()?, top.trim().parse().ok()?)))
+        .map(Some)
+        .ok_or_else(|| "Enter X,Y from 0,0 or clear for Auto.".into())
+}
+
+impl State {
+    pub(crate) fn new(snapshot: &Snapshot) -> Self {
+        let mut state = Self {
+            request: Request {
+                dry_run: snapshot.dry_only || snapshot.dry_run,
+                ..Request::default()
+            },
+            focus: 1,
+            first_target: true,
+            ..Self::default()
+        };
+        state.sync(snapshot);
+        state
+    }
+
+    pub(crate) fn sync(&mut self, snapshot: &Snapshot) {
+        if self.pending_name.as_ref() == Some(&snapshot.author) {
+            self.pending_name = None;
+        }
+        // Never reinterpret the tail of an edit as commands on a newly opened page.
+        if self.edit.is_some() {
+            return;
+        }
+        self.sync_dashboard(snapshot);
+        self.sync_preview(snapshot);
+    }
+
+    fn sync_dashboard(&mut self, snapshot: &Snapshot) {
+        self.node = self.node.min(snapshot.nodes.len().saturating_sub(1));
+        self.log_offset = self.log_offset.min(snapshot.logs.len().saturating_sub(1));
+        if !panels(snapshot).contains(&self.focus) {
+            self.focus = 1;
+            self.hidden.clear();
+        }
+        if !snapshot.coordinator || snapshot.phase == Phase::Conflict {
+            if self.page != Page::Help {
+                self.page = Page::Dashboard;
+            }
+            self.edit = None;
+        }
+        if self.page == Page::Finish && !snapshot.resumable && snapshot.unresolved == 0 {
+            self.page = Page::Dashboard;
+        }
+    }
+
+    fn sync_preview(&mut self, snapshot: &Snapshot) {
+        if snapshot.coordinator
+            && snapshot.phase == Phase::Ready
+            && let Some(preview) = &snapshot.preview
+        {
+            self.show_preview(snapshot, preview);
+            return;
+        }
+        if self.preview.take().is_some() {
+            self.first_target = false;
+        }
+        if matches!(self.page, Page::Preview | Page::Confirm) {
+            self.page = Page::Dashboard;
+            self.edit = None;
+        }
+    }
+
+    fn confirmed_target(&self, snapshot: &Snapshot) -> bool {
+        self.confirmation
+            .as_ref()
+            .is_some_and(|prior| prior.matches(snapshot))
+    }
+
+    /// Only a new engine-owned preview may open the start workflow.
+    fn show_preview(&mut self, snapshot: &Snapshot, preview: &Arc<Preview>) {
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, preview))
+        {
+            if self.page == Page::Confirm && !self.can_confirm(snapshot, preview) {
+                self.page = Page::Preview;
+                self.notice = "Target changed. Review before starting.".into();
+            }
+            return;
+        }
+        self.first_target &= self.preview.is_none() && !recovery(snapshot);
+        self.preview = Some(Arc::clone(preview));
+        self.request = preview.request.clone();
+        self.candidate = 0;
+        self.background = false;
+        self.notice.clear();
+        self.edit = None;
+        self.page = Page::Preview;
+    }
+
+    fn can_confirm(&self, snapshot: &Snapshot, preview: &Arc<Preview>) -> bool {
+        self.confirmed_target(snapshot) && self.valid_preview(snapshot, preview)
+    }
+
+    pub(crate) fn reject(&mut self, command: &Action) {
+        if matches!(command, Action::CancelPreview) && self.preview.is_some() {
+            self.page = Page::Preview;
+        }
+        if matches!(command, Action::SetName(_)) {
+            self.pending_name = None;
+            self.edit = Some(Field::Name);
+        }
+        if matches!(command, Action::Prepare(_)) {
+            self.page = Page::Settings;
+        }
+        self.notice = "Engine busy. Try again.".into();
+    }
+
+    pub(crate) fn suspend_confirmation(&mut self) {
+        if self.page == Page::Confirm {
+            self.page = Page::Preview;
+        }
+        if self.page == Page::Finish {
+            self.page = Page::Dashboard;
+        }
+    }
+
+    fn insertable(&self, letter: char) -> bool {
+        !letter.is_control() && self.input.value().len().saturating_add(letter.len_utf8()) <= 4096
+    }
+
+    fn paste(&mut self, text: &str) {
+        if self.edit.is_none() {
+            return;
+        }
+        for letter in text.chars() {
+            if self.insertable(letter) {
+                let _ = self.input.handle(InputRequest::InsertChar(letter));
+            }
+        }
+    }
+
+    pub(crate) fn event(&mut self, snapshot: &Snapshot, event: Event) -> Option<Action> {
+        if let Event::Paste(text) = event {
+            self.paste(&text);
+            return None;
+        }
+        let Event::Key(key) = event else { return None };
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        self.route(snapshot, key)
+    }
+
+    fn route(&mut self, snapshot: &Snapshot, key: KeyEvent) -> Option<Action> {
+        if key.modifiers == KeyModifiers::CONTROL && key.code == Key::Char('c') {
+            return Some(Action::Quit);
+        }
+        self.notice.clear();
+        if let Some(field) = self.edit {
+            return self.edit_key(snapshot, field, key);
+        }
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        if key.modifiers.intersects(modifiers)
+            || (key.kind == KeyEventKind::Repeat && matches!(key.code, Key::Char('s' | 'y')))
+        {
+            return None;
+        }
+        self.dispatch(snapshot, key.code)
+    }
+
+    fn edit_key(&mut self, snapshot: &Snapshot, field: Field, key: KeyEvent) -> Option<Action> {
+        let disabled = !snapshot.coordinator || snapshot.phase == Phase::Conflict;
+        if disabled && key.code == Key::Enter {
+            self.notice = "Editing unavailable. Esc to cancel.".into();
+            return None;
+        }
+        let command = self.editor(field, key);
+        if let Some(Action::SetName(name)) = &command
+            && name != &snapshot.author
+        {
+            self.pending_name = Some(name.clone());
+            self.first_target = false;
+        }
+        if self.edit.is_none() {
+            self.sync(snapshot);
+        }
+        command
+    }
+
+    fn editor(&mut self, field: Field, key: KeyEvent) -> Option<Action> {
+        match (key.code, key.modifiers) {
+            (Key::Esc, _) => self.edit = None,
+            (Key::Enter, _) => match self.apply(field) {
+                Ok(command) => {
+                    self.edit = None;
+                    return command;
+                }
+                Err(error) => self.notice = error,
+            },
+            (Key::Char('u'), mods) if mods.contains(KeyModifiers::CONTROL) => self.input.reset(),
+            (Key::Char(letter), _) if !self.insertable(letter) => {}
+            _ => {
+                let _ = self.input.handle_event(&Event::Key(key));
+            }
+        }
+        None
+    }
+
+    fn dispatch(&mut self, snapshot: &Snapshot, code: Key) -> Option<Action> {
+        match self.page {
+            Page::Dashboard => return self.dashboard(snapshot, code),
+            Page::Settings => return self.settings(snapshot, code),
+            Page::Preview => return self.preview_key(snapshot, code),
+            Page::Confirm => return self.confirm(snapshot, code),
+            Page::Finish => {
+                self.page = Page::Dashboard;
+                let pending = snapshot.resumable || snapshot.unresolved > 0;
+                if code == Key::Char('y') && can_edit(snapshot.phase) && pending {
+                    return Some(Action::Finish);
+                }
+            }
+            Page::Help => self.help(code),
+            Page::Browser => self.choose(code),
+        }
+        None
+    }
+
+    fn help(&mut self, code: Key) {
+        if code == Key::Down {
+            self.help_offset = increment(self.help_offset, HELP.len());
+        } else if code == Key::Up {
+            self.help_offset = self.help_offset.saturating_sub(1);
+        } else {
+            self.page = Page::Dashboard;
+        }
+    }
+
+    fn dashboard(&mut self, snapshot: &Snapshot, code: Key) -> Option<Action> {
+        if code == Key::Char('q') {
+            return Some(Action::Quit);
+        }
+        if code == Key::Char('c') && can_edit(snapshot.phase) {
+            return Some(Action::Calibrate);
+        }
+        if snapshot.coordinator {
+            if let Some(command) = control(snapshot, code) {
+                return Some(command);
+            }
+            if snapshot.phase != Phase::Conflict {
+                self.job_key(snapshot, code);
+            }
+        }
+        self.navigate(snapshot, code);
+        None
+    }
+
+    fn job_key(&mut self, snapshot: &Snapshot, code: Key) {
+        let editable = can_edit(snapshot.phase);
+        match (code, editable) {
+            (Key::Char('o'), true) => self.browse(),
+            (Key::Char('i'), true) => self.edit_field(Field::Path, snapshot),
+            (Key::Char('e'), true) => self.page = Page::Settings,
+            (Key::Char('n'), _) => self.edit_field(Field::Name, snapshot),
+            (Key::Char('d'), true) => self.mode(snapshot),
+            (Key::Char('f'), true) if snapshot.resumable || snapshot.unresolved > 0 => {
+                self.page = Page::Finish;
+            }
+            _ => {}
+        }
+    }
+
+    fn navigate(&mut self, snapshot: &Snapshot, code: Key) {
+        match (code, self.focus) {
+            (Key::Char('?') | Key::F(1), _) => {
+                self.help_offset = 0;
+                self.page = Page::Help;
+            }
+            (Key::Up, 3) => self.node = self.node.saturating_sub(1),
+            (Key::Down, 3) => self.node = increment(self.node, snapshot.nodes.len()),
+            (Key::Up, 6) => self.log_offset = increment(self.log_offset, snapshot.logs.len()),
+            (Key::Down, 6) => self.log_offset = self.log_offset.saturating_sub(1),
+            (Key::Char('z') | Key::Enter, _) => self.expanded = !self.expanded,
+            (Key::Esc, _) => self.expanded = false,
+            (Key::Char('a'), _) => {
+                self.hidden.clear();
+                self.expanded = false;
+            }
+            _ => self.focus_key(snapshot, code),
+        }
+    }
+
+    fn focus_key(&mut self, snapshot: &Snapshot, code: Key) {
+        let available = panels(snapshot);
+        if let Key::Char(digit @ '1'..='6') = code {
+            let target = usize::from(u8::try_from(digit).unwrap_or_default().saturating_sub(b'0'));
+            if available.contains(&target) {
+                self.focus = target;
+                self.hidden.retain(|panel| *panel != target);
+            }
+            return;
+        }
+        if code == Key::Char('h') && self.hidden.len().saturating_add(1) < available.len() {
+            self.hidden.push(self.focus);
+        }
+        if code == Key::BackTab {
+            self.cycle(available.iter().rev());
+        }
+        if matches!(code, Key::Tab | Key::Char('h')) {
+            self.cycle(available.iter());
+        }
+    }
+
+    fn cycle<'panels>(&mut self, order: impl Iterator<Item = &'panels usize> + Clone) {
+        let mut repeated = order.copied().cycle();
+        let _ = repeated
+            .by_ref()
+            .take(PANELS.len())
+            .find(|panel| *panel == self.focus);
+        self.focus = repeated
+            .take(PANELS.len())
+            .find(|panel| !self.hidden.contains(panel))
+            .unwrap_or(self.focus);
+    }
+
+    fn browse(&mut self) {
+        self.previous = self.page;
+        self.page = Page::Browser;
+        if let Err(error) = self.browser.open(&self.request.path) {
+            self.notice = error.to_string();
+        }
+    }
+
+    fn choose(&mut self, code: Key) {
+        if code == Key::Esc {
+            self.page = self.previous;
+            return;
+        }
+        if matches!(code, Key::Char('i' | '/')) {
+            self.edit = Some(Field::Path);
+            self.input.reset();
+            return;
+        }
+        match self.browser.key(code) {
+            Ok(Some(path)) => {
+                self.request.path = path;
+                self.page = Page::Settings;
+            }
+            Ok(None) => {}
+            Err(error) => self.notice = error.to_string(),
+        }
+    }
+
+    fn mode(&mut self, snapshot: &Snapshot) {
+        self.request.dry_run = snapshot.dry_only || !self.request.dry_run;
+        if snapshot.dry_only {
+            self.notice = "Dry Run locked by --dry-run".into();
+        }
+    }
+
+    fn settings(&mut self, snapshot: &Snapshot, code: Key) -> Option<Action> {
+        if code == Key::Enter {
+            return self.prepare(snapshot);
+        }
+        if code == Key::Esc {
+            self.page = Page::Dashboard;
+        }
+        if let Key::Char(letter) = code {
+            self.setting(snapshot, letter);
+        }
+        None
+    }
+
+    fn setting(&mut self, snapshot: &Snapshot, letter: char) {
+        match letter {
+            'o' => self.browse(),
+            'i' => self.edit_field(Field::Path, snapshot),
+            'n' => self.edit_field(Field::Name, snapshot),
+            'w' => self.edit_field(Field::Width, snapshot),
+            'h' => self.edit_field(Field::Height, snapshot),
+            'p' => self.edit_field(Field::Position, snapshot),
+            'a' => self.request.position = None,
+            'r' => self.request.order = next_order(self.request.order),
+            'd' => self.mode(snapshot),
+            _ => {}
+        }
+    }
+
+    fn prepare(&mut self, snapshot: &Snapshot) -> Option<Action> {
+        if self.request.path.as_os_str().is_empty() {
+            self.browse();
+            return None;
+        }
+        if !can_edit(snapshot.phase) {
+            self.notice = "Wait for the current operation to finish.".into();
+            return None;
+        }
+        self.request.dry_run |= snapshot.dry_only;
+        self.page = Page::Dashboard;
+        Some(Action::Prepare(self.request.clone()))
+    }
+
+    fn edit_field(&mut self, field: Field, snapshot: &Snapshot) {
+        self.edit = Some(field);
+        let draft = &self.request;
+        let dimension =
+            |pixels: Option<u32>| pixels.map(|count| count.to_string()).unwrap_or_default();
+        self.input = Input::new(match field {
+            Field::Path => draft.path.to_string_lossy().into_owned(),
+            Field::Name => snapshot.author.clone(),
+            Field::Width => dimension(draft.width),
+            Field::Height => dimension(draft.height),
+            Field::Position => draft
+                .position
+                .map(|(left, top)| format!("{left},{top}"))
+                .unwrap_or_default(),
+        });
+    }
+
+    fn path(&mut self) -> Result<(), String> {
+        let raw = self.input.value();
+        if raw.trim().is_empty() {
+            return Err("Enter a path to a PNG or JPEG file.".into());
+        }
+        let path = expand(raw);
+        if path.is_dir() {
+            self.browser
+                .open(&path)
+                .map_err(|error| error.to_string())?;
+            if self.page != Page::Browser {
+                self.previous = self.page;
+            }
+            self.page = Page::Browser;
+        } else {
+            self.request.path = path;
+            self.page = Page::Settings;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, field: Field) -> EditResult<Option<Action>> {
+        let text = self.input.value().trim();
+        match field {
+            Field::Path => self.path()?,
+            Field::Name if valid_name(text) => return Ok(Some(Action::SetName(text.into()))),
+            Field::Name => return Err("Use 1-16 letters A-Z, digits, spaces or _ . -".into()),
+            Field::Width => (self.request.width, self.request.height) = (size(text)?, None),
+            Field::Height => (self.request.width, self.request.height) = (None, size(text)?),
+            Field::Position => self.request.position = position(text)?,
+        }
+        Ok(None)
+    }
+
+    fn preview_key(&mut self, snapshot: &Snapshot, code: Key) -> Option<Action> {
+        let count = self.preview.as_ref()?.candidates.len();
+        let previous = self.candidate;
+        match (code, recovery(snapshot)) {
+            (Key::Left | Key::Up, _) => self.candidate = previous.saturating_sub(1),
+            (Key::Right | Key::Down | Key::Tab, _) => self.candidate = increment(previous, count),
+            (Key::Char('b'), _) => self.background = !self.background,
+            (Key::Char('n'), false) => self.edit_field(Field::Name, snapshot),
+            (Key::Char('e') | Key::Esc, _) => return Some(self.cancel(code)),
+            (Key::Char('s'), _) => return self.start(snapshot),
+            _ => {}
+        }
+        if self.candidate != previous {
+            self.first_target = false;
+        }
+        None
+    }
+
+    fn cancel(&mut self, code: Key) -> Action {
+        self.page = if code == Key::Esc {
+            Page::Dashboard
+        } else {
+            Page::Settings
+        };
+        self.first_target = false;
+        Action::CancelPreview
+    }
+
+    fn confirm(&mut self, snapshot: &Snapshot, code: Key) -> Option<Action> {
+        if code == Key::Char('y') && self.confirmed_target(snapshot) {
+            return self.start(snapshot);
+        }
+        self.page = Page::Preview;
+        None
+    }
+
+    fn valid_preview(&self, snapshot: &Snapshot, preview: &Arc<Preview>) -> bool {
+        snapshot.phase == Phase::Ready
+            && (snapshot.synced || preview.request.dry_run)
+            && snapshot.coordinator
+            && self.candidate < preview.candidates.len()
+            && snapshot
+                .preview
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, preview))
+            && (!snapshot.dry_only || preview.request.dry_run)
+    }
+
+    fn start(&mut self, snapshot: &Snapshot) -> Option<Action> {
+        let preview = self.preview.as_ref()?;
+        let dry = preview.request.dry_run;
+        if !self.valid_preview(snapshot, preview) {
+            self.notice = "No valid placement. Prepare again.".into();
+            return None;
+        }
+        if !dry
+            && !recovery(snapshot)
+            && (self.pending_name.is_some() || !valid_name(&snapshot.author))
+        {
+            self.notice = "Set a valid nickname with n before starting Live.".into();
+            return None;
+        }
+        let skip = snapshot.yes && self.first_target;
+        if self.page != Page::Confirm && (snapshot.resumable || (!dry && !skip)) {
+            self.page = Page::Confirm;
+            self.confirmation = Some(Confirmation::new(snapshot));
+            return None;
+        }
+        Some(self.submit(snapshot))
+    }
+
+    fn submit(&mut self, snapshot: &Snapshot) -> Action {
+        // --yes is the engine's one-shot permission, not a manual confirmation.
+        let confirmed = self.page == Page::Confirm;
+        // On rejection Ready persists: leave an escape route to settings.
+        self.page = Page::Preview;
+        self.first_target = false;
+        Action::Start {
+            candidate: self.candidate,
+            confirmed,
+            replace: snapshot.resumable && !recovery(snapshot),
+        }
+    }
+}
+
+pub(crate) const HELP: &[&str] = &[
+    "o   Browse PNG / JPEG    i   Type a path",
+    "e   Edit job settings    n   Nickname",
+    "d   Dry Run / Live       c   Calibrate",
+    "p   Pause                r   Resume",
+    "x   Stop and save        f   Finish / discard",
+    "t   Retry unresolved     j   Join as worker",
+    "1-6 Focus panel          Tab Next panel",
+    "z   Expand / restore     h   Hide panel",
+    "a   Show all             ↑↓  Nodes / log",
+    "?   Help                 q   Quit",
+    "Settings: w/h scale, p position, a Auto",
+    "r changes order. Enter prepares a preview.",
+    "Preview: ←→ place, b compare, s start",
+    "Esc cancels. Ctrl+C quits from any view.",
+];

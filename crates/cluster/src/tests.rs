@@ -1,0 +1,625 @@
+use super::*;
+use anyhow::{Context as _, ensure};
+use model::{Challenge, Pixel};
+use protocol::{Frame, frame::Payload};
+use tokio::{
+    task::yield_now,
+    time::{Instant, timeout},
+};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Code, Streaming};
+use uuid::Uuid;
+
+const LOCAL: Lan = Lan {
+    address: Ipv4Addr::LOCALHOST,
+    mask: Ipv4Addr::new(255, 0, 0, 0),
+    index: 1,
+};
+const LIMIT: Duration = Duration::from_secs(5);
+
+fn node(identity: &str) -> Node {
+    Node {
+        id: identity.into(),
+        name: "same-hostname".into(),
+        capacity: 12,
+        ..Node::default()
+    }
+}
+
+fn work(number: u64) -> Work {
+    Work {
+        generation: 9,
+        id: number,
+        pixel: Pixel {
+            x: 7,
+            y: 35,
+            rgb: [5, 8, 123],
+        },
+        challenge: Challenge {
+            epoch: [17; 16],
+            bits: 19,
+            kib: 256,
+        },
+        start: 777,
+        attempts: 29,
+    }
+}
+
+fn outcome(number: u64) -> Outcome {
+    Outcome {
+        generation: 9,
+        id: number,
+        nonce: Some(782),
+        hashes: 6,
+    }
+}
+
+fn harness(identity: &str, listener: Option<TcpListener>) -> (Link, Announcements) {
+    let (sender, receiver) = mpsc::channel(8);
+    let (link, _) = launch(node(identity), LOCAL, listener, receiver);
+    (link, sender)
+}
+
+async fn leader(identity: &str) -> Result<(Link, Leader)> {
+    let listener = TcpListener::bind((LOCAL.address, 0)).await?;
+    let address = Leader {
+        identity: identity.into(),
+        addr: listener.local_addr()?,
+        version: VERSION,
+    };
+    let (link, _) = harness(identity, Some(listener));
+    Ok((link, address))
+}
+
+async fn next(link: &mut Link) -> Result<Event> {
+    timeout(LIMIT, async {
+        loop {
+            let event = link.events.recv().await.context("link closed")?;
+            if !matches!(event, Event::Notice(_) | Event::Stats(_)) {
+                return Ok(event);
+            }
+        }
+    })
+    .await?
+}
+
+async fn online(link: &mut Link, identity: &str) -> Result<()> {
+    let Event::Online(peer) = next(link).await? else {
+        anyhow::bail!("expected connection to {identity}");
+    };
+    ensure!(
+        peer.id == identity && peer.capacity == 12 && peer.name == "same-hostname",
+        "wrong peer"
+    );
+    Ok(())
+}
+
+async fn offline(link: &mut Link) -> Result<()> {
+    ensure!(
+        matches!(next(link).await?,Event::Offline(identity) if identity=="worker"),
+        "expected disconnect, not results"
+    );
+    Ok(())
+}
+
+async fn cancelled(link: &mut Link) -> Result<()> {
+    ensure!(
+        matches!(next(link).await?,Event::Assigned{items:work,until} if work.is_empty() && until<=Clock::now()),
+        "work not cancelled"
+    );
+    Ok(())
+}
+
+fn queue(link: &Link, number: u64, duration: Duration) -> Result<bool> {
+    let until = Clock::now().checked_add(duration).context("deadline")?;
+    Ok(link.assign("worker".into(), vec![work(number)], until))
+}
+
+async fn assign(coordinator: &Link, worker: &mut Link, number: u64) -> Result<()> {
+    ensure!(queue(coordinator, number, LIMIT)?, "assignment declined");
+    let event = next(worker).await?;
+    ensure!(
+        matches!(event,Event::Assigned{items:batch,until} if batch==[work(number)] && until>Clock::now() && until.duration_since(Clock::now())<=LIMIT),
+        "bad assignment"
+    );
+    Ok(())
+}
+
+async fn listen() -> Result<Option<TcpListener>> {
+    Ok(Some(TcpListener::bind((LOCAL.address, 0)).await?))
+}
+
+#[tokio::test]
+#[ignore = "requires IPv4 multicast loopback"]
+async fn local_mdns_late_coordinator_stays_silent_until_join() -> Result<()> {
+    let lan = discovery::select(Some(LOCAL.address))?;
+    let service = format!("_cp-{:08x}._tcp.local.", Uuid::new_v4().as_fields().0);
+    let mut worker = endpoint(node("worker"), lan, None, &service).await?;
+    let mut first = endpoint(node("first"), lan, listen().await?, &service).await?;
+    online(&mut first, "worker").await?;
+    online(&mut worker, "first").await?;
+    let mut late = endpoint(node("late"), lan, listen().await?, &service).await?;
+    ensure!(
+        matches!(next(&mut late).await?, Event::Conflict(true)),
+        "late coordinator was not blocked"
+    );
+    drop(late);
+    let mut joined = endpoint(node("late"), lan, None, &service).await?;
+    online(&mut joined, "first").await?;
+    online(&mut first, "late").await?;
+    assign(&first, &mut worker, 17).await
+}
+
+struct Raw {
+    sender: mpsc::Sender<Frame>,
+    stream: Streaming<Frame>,
+    session: String,
+}
+
+async fn raw(leader: &Leader) -> Result<Raw> {
+    let mut client = transport::client(LOCAL, leader.addr).await?;
+    let (sender, receiver) = mpsc::channel(2);
+    sender.send(wire::hello(&node("worker"))).await?;
+    let response = timeout(LIMIT, client.join(ReceiverStream::new(receiver))).await??;
+    let mut stream = response.into_inner();
+    let first = timeout(LIMIT, stream.message())
+        .await??
+        .context("no handshake")?;
+    Ok(Raw {
+        sender,
+        stream,
+        session: first.session,
+    })
+}
+
+async fn lease_number(stream: &mut Streaming<Frame>) -> Result<u64> {
+    while let Some(message) = stream.message().await? {
+        if let Some(Payload::Assign(batch)) = message.payload {
+            return Ok(batch.lease);
+        }
+    }
+    anyhow::bail!("missing lease")
+}
+
+#[tokio::test]
+async fn stale_stream_cannot_complete_work_after_reconnect() -> Result<()> {
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let first = raw(&address).await?;
+    online(&mut coordinator, "worker").await?;
+    let old = first.session.clone();
+    drop(first);
+    offline(&mut coordinator).await?;
+    let mut second = raw(&address).await?;
+    ensure!(old != second.session, "session was reused");
+    online(&mut coordinator, "worker").await?;
+    ensure!(
+        queue(&coordinator, 4, LIMIT)?,
+        "did not accept the new lease"
+    );
+    let number = timeout(LIMIT, lease_number(&mut second.stream)).await??;
+    let stale = wire::frame(&old, wire::encode_results(number, vec![outcome(4)]));
+    second.sender.send(stale).await?;
+    offline(&mut coordinator).await
+}
+
+async fn join(coordinator: &mut Link, address: Leader) -> Result<Link> {
+    let (mut worker, seen) = harness("worker", None);
+    seen.send(vec![address]).await?;
+    online(coordinator, "worker").await?;
+    online(&mut worker, "coordinator").await?;
+    Ok(worker)
+}
+
+async fn block(link: &mut Link, discover: &Announcements, mut address: Leader) -> Result<()> {
+    address.identity = "competitor".into();
+    discover.send(vec![address]).await?;
+    ensure!(
+        matches!(next(link).await?, Event::Conflict(true)),
+        "missed direct conflict"
+    );
+    Ok(())
+}
+
+async fn clear(coordinator: &mut Link, discover: &Announcements) -> Result<()> {
+    discover.send(vec![]).await?;
+    ensure!(
+        matches!(next(coordinator).await?, Event::Conflict(false)),
+        "operator cannot resume"
+    );
+    ensure!(
+        coordinator.acknowledge_clear(),
+        "operator cannot clear the split"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_conflict_revokes_without_reissuing() -> Result<()> {
+    let socket = TcpListener::bind((LOCAL.address, 0)).await?;
+    let address = Leader {
+        identity: "coordinator".into(),
+        addr: socket.local_addr()?,
+        version: VERSION,
+    };
+    let (mut coordinator, discover) = harness("coordinator", Some(socket));
+    let mut worker = join(&mut coordinator, address.clone()).await?;
+    assign(&coordinator, &mut worker, 11).await?;
+    block(&mut coordinator, &discover, address).await?;
+    cancelled(&mut worker).await?;
+    ensure!(!queue(&coordinator, 12, LIMIT)?, "issued while blocked");
+    coordinator.commands.send(Command::Cancel).await?;
+    cancelled(&mut worker).await?;
+    clear(&mut coordinator, &discover).await?;
+    assign(&coordinator, &mut worker, 13).await
+}
+
+fn invalid_outcomes() -> [Outcome; 5] {
+    [
+        outcome(3),
+        Outcome {
+            generation: 8,
+            ..outcome(2)
+        },
+        Outcome {
+            nonce: Some(806),
+            ..outcome(2)
+        },
+        Outcome {
+            hashes: 30,
+            ..outcome(2)
+        },
+        outcome(1),
+    ]
+}
+
+#[test]
+fn duplicate_expired_and_unleased_results_are_rejected() -> Result<()> {
+    let deadline = Instant::now().checked_add(LIMIT).context("clock")?;
+    let mut lease = wire::Lease {
+        number: 1,
+        deadline,
+        work: vec![work(1), work(2)],
+    };
+    ensure!(
+        lease.accepts(&[outcome(1), outcome(2)]),
+        "valid results rejected"
+    );
+    for invalid in invalid_outcomes() {
+        ensure!(
+            !lease.accepts(&[outcome(1), invalid]),
+            "accepted invalid result"
+        );
+    }
+    lease.deadline = Instant::now();
+    ensure!(!lease.accepts(&[outcome(1)]), "expired result accepted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn incompatible_hello_is_rejected_before_online() -> Result<()> {
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let mut client = transport::client(LOCAL, address.addr).await?;
+    let (sender, receiver) = mpsc::channel(2);
+    let mut first = wire::hello(&node("worker"));
+    first.version = 99;
+    sender.send(first).await?;
+    let call = client.join(ReceiverStream::new(receiver));
+    let status = timeout(LIMIT, call)
+        .await?
+        .err()
+        .context("incompatible stream accepted")?;
+    ensure!(status.code() == Code::FailedPrecondition, "wrong rejection");
+    let event = timeout(LIMIT, coordinator.events.recv()).await?;
+    ensure!(
+        matches!(event,Some(Event::Notice(msg)) if msg.contains("version")),
+        "operator was not warned"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_names_late_join_cancel_reconnect_and_return() -> Result<()> {
+    let (mut worker, discover) = harness("worker", None);
+    let (mut coordinator, address) = leader("coordinator").await?;
+    discover.send(vec![address.clone()]).await?;
+    online(&mut worker, "coordinator").await?;
+    online(&mut coordinator, "worker").await?;
+    assign(&coordinator, &mut worker, 1).await?;
+    coordinator.commands.send(Command::Cancel).await?;
+    cancelled(&mut worker).await?;
+    assign(&coordinator, &mut worker, 2).await?;
+    drop(worker);
+    offline(&mut coordinator).await?;
+    let mut replacement = join(&mut coordinator, address).await?;
+    assign(&coordinator, &mut replacement, 3).await?;
+    returns(&mut coordinator, replacement).await
+}
+
+async fn returns(coordinator: &mut Link, worker: Link) -> Result<()> {
+    for number in [1, 2, 3, 3] {
+        let batch = vec![outcome(number)];
+        worker.commands.send(Command::Return(batch)).await?;
+    }
+    let event = next(coordinator).await?;
+    ensure!(
+        matches!(event,Event::Results{node,items:batch} if node=="worker" && batch==[outcome(3)]),
+        "lost or stale result"
+    );
+    drop(worker);
+    offline(coordinator).await
+}
+
+#[tokio::test]
+async fn worker_reports_split_to_both_coordinators_and_stops() -> Result<()> {
+    let (mut left, first) = leader("first").await?;
+    let (mut right, second) = leader("second").await?;
+    let (mut worker, discover) = harness("worker", None);
+    discover.send(vec![first.clone(), second]).await?;
+    for link in [&mut worker, &mut left, &mut right] {
+        ensure!(
+            matches!(next(link).await?, Event::Conflict(true)),
+            "missed indirect conflict or chose a leader"
+        );
+    }
+    discover.send(vec![first]).await?;
+    ensure!(
+        matches!(next(&mut worker).await?, Event::Conflict(false)),
+        "did not clear conflict"
+    );
+    Ok(())
+}
+
+type ChallengeParams = (u32, u32, u32);
+const MALFORMED: [ChallengeParams; 7] = [
+    (0, 1, 1),
+    (0x0001_0001, 1, 1),
+    (96, 1, 1),
+    (64, 35, 3),
+    (64, 0, 3),
+    (64, 1, 0),
+    (64, 1, 4097),
+];
+#[test]
+fn malformed_challenge_is_not_forwarded() -> Result<()> {
+    let valid = wire::encode_assignment(1, &[work(9)], LIMIT)?;
+    for (kib, bits, attempts) in MALFORMED {
+        let mut invalid = valid.clone();
+        let task = invalid.items.first_mut().context("missing work")?;
+        task.kib = kib;
+        task.bits = bits;
+        task.attempts = attempts;
+        ensure!(
+            wire::decode_assignment(invalid).is_err(),
+            "bad challenge was forwarded"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn output_queue_consumes_lease_time() -> Result<()> {
+    let batch = wire::encode_assignment(1, &[work(4)], LIMIT)?;
+    let frame = wire::frame("session", Payload::Assign(batch));
+    let cutoff = Instant::now()
+        .checked_add(Duration::from_secs(1))
+        .context("deadline")?;
+    let sent = transport::before_send(Ok((frame.clone(), Some(cutoff))))?;
+    ensure!(
+        matches!(sent.payload,Some(Payload::Assign(work)) if work.ttl_ms<=1000),
+        "worker received full TTL again"
+    );
+    let late = transport::before_send(Ok((frame, Some(Instant::now()))))?;
+    ensure!(
+        matches!(late.payload, Some(Payload::Cancel(true))),
+        "expired queue entry issued"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_lease_is_not_retargeted_to_new_stream() -> Result<()> {
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let first = join(&mut coordinator, address.clone()).await?;
+    let until = Clock::now().checked_add(LIMIT).context("deadline")?;
+    let pending = coordinator
+        .offer("worker".into(), vec![work(39)], until)
+        .context("no session")?;
+    drop(first);
+    offline(&mut coordinator).await?;
+    let mut second = join(&mut coordinator, address).await?;
+    coordinator.commands.send(Command::Assign(pending)).await?;
+    declined(&mut coordinator, 39).await?;
+    assign(&coordinator, &mut second, 40).await
+}
+
+async fn declined(link: &mut Link, number: u64) -> Result<()> {
+    let event = next(link).await?;
+    ensure!(
+        matches!(event,Event::Declined{node,generation:9,id:refused} if node=="worker" && refused==number),
+        "no matching negative acknowledgement"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_and_busy_offers_are_explicitly_declined() -> Result<()> {
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let mut worker = join(&mut coordinator, address).await?;
+    ensure!(
+        !queue(&coordinator, 1, Duration::ZERO)?,
+        "queued expired lease"
+    );
+    let mut pending = coordinator
+        .offer(
+            "worker".into(),
+            vec![work(2)],
+            Clock::now().checked_add(LIMIT).context("deadline")?,
+        )
+        .context("no session")?;
+    pending.until = Clock::now();
+    coordinator.commands.send(Command::Assign(pending)).await?;
+    declined(&mut coordinator, 2).await?;
+    assign(&coordinator, &mut worker, 3).await?;
+    ensure!(queue(&coordinator, 4, LIMIT)?, "offer not queued");
+    declined(&mut coordinator, 4).await
+}
+
+async fn queued(link: &Link, count: usize) -> Result<()> {
+    timeout(LIMIT, async {
+        while link.events.len() < count {
+            yield_now().await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+async fn queued_splits() -> Result<Link> {
+    let socket = TcpListener::bind((LOCAL.address, 0)).await?;
+    let other = Leader {
+        identity: "other".into(),
+        addr: socket.local_addr()?,
+        version: VERSION,
+    };
+    let (link, discover) = harness("coordinator", Some(socket));
+    for change in [vec![other.clone()], vec![], vec![other], vec![]] {
+        discover.send(change).await?;
+    }
+    queued(&link, 4).await?;
+    Ok(link)
+}
+
+async fn consume_pair(link: &mut Link) -> Result<()> {
+    ensure!(
+        matches!(next(link).await?, Event::Conflict(true)),
+        "missing split"
+    );
+    ensure!(
+        matches!(next(link).await?, Event::Conflict(false)),
+        "missing clear"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_clear_cannot_release_a_newer_split() -> Result<()> {
+    let mut link = queued_splits().await?;
+    let flag = link.block_flag();
+    ensure!(link.blocked(), "publication resumed before pause");
+    consume_pair(&mut link).await?;
+    ensure!(
+        !link.acknowledge_clear(),
+        "older clear released newer conflict"
+    );
+    ensure!(
+        flag.load(Ordering::Acquire),
+        "stale clear unblocked queued publication"
+    );
+    consume_pair(&mut link).await?;
+    ensure!(
+        link.acknowledge_clear(),
+        "did not release final acknowledged clear"
+    );
+    ensure!(!flag.load(Ordering::Acquire), "flag did not clear");
+    Ok(())
+}
+
+#[tokio::test]
+async fn detected_but_unprocessed_split_keeps_the_fence_closed() -> Result<()> {
+    let mut link = queued_splits().await?;
+    consume_pair(&mut link).await?;
+    ensure!(!link.acknowledge_clear(), "early clear");
+    consume_pair(&mut link).await?;
+    link.shared.signal(Signal::Detected);
+    ensure!(
+        !link.acknowledge_clear() && link.blocked(),
+        "in-flight conflict ignored"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_is_fenced_before_conflict_is_dequeued() -> Result<()> {
+    let socket = TcpListener::bind((LOCAL.address, 0)).await?;
+    let other = Leader {
+        identity: "other".into(),
+        addr: socket.local_addr()?,
+        version: VERSION,
+    };
+    let (mut link, discover) = harness("coordinator", Some(socket));
+    let flag = link.block_flag();
+    discover.send(vec![other]).await?;
+    queued(&link, 1).await?;
+    ensure!(
+        link.blocked() && flag.load(Ordering::Acquire),
+        "queued conflict allows publish"
+    );
+    ensure!(
+        matches!(next(&mut link).await?, Event::Conflict(true)),
+        "expected conflict"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiration_cancels_worker_without_a_control_frame() -> Result<()> {
+    let (mut coordinator, address) = leader("coordinator").await?;
+    let mut worker = join(&mut coordinator, address).await?;
+    ensure!(
+        queue(&coordinator, 7, Duration::from_millis(50))?,
+        "lease declined"
+    );
+    let work_event = next(&mut worker).await?;
+    ensure!(
+        matches!(work_event,Event::Assigned{items:batch,..} if batch==[work(7)]),
+        "no lease"
+    );
+    cancelled(&mut worker).await
+}
+
+#[tokio::test]
+async fn missing_multicast_is_diagnostic_not_fatal() -> Result<()> {
+    let (mut coordinator, events) = launch(
+        node("first"),
+        LOCAL,
+        Some(TcpListener::bind((LOCAL.address, 0)).await?),
+        mpsc::channel(1).1,
+    );
+    let (announcements, _) = mpsc::channel(1);
+    let fault = anyhow::anyhow!("multicast blocked");
+    coordinator.discover(Err(fault), announcements, events);
+    let message = timeout(LIMIT, coordinator.events.recv()).await?;
+    ensure!(
+        matches!(message, Some(Event::Notice(msg)) if msg.contains("multicast")),
+        "missing diagnostic"
+    );
+    coordinator
+        .commands
+        .send(Command::Stats(node("first")))
+        .await?;
+    Ok(())
+}
+
+#[test]
+fn excessive_or_truncated_assignment_is_not_forwarded() -> Result<()> {
+    let mut valid = wire::encode_assignment(1, &[work(9)], LIMIT)?;
+    let mut late = valid.clone();
+    late.ttl_ms = 30_001;
+    ensure!(wire::decode_assignment(late).is_err(), "unbounded deadline");
+    let mut truncated = valid.clone();
+    let task = truncated.items.first_mut().context("missing work")?;
+    task.epoch.clear();
+    ensure!(
+        wire::decode_assignment(truncated).is_err(),
+        "truncated epoch"
+    );
+    let prototype = valid.items.first().context("missing work")?.clone();
+    valid.items = (0..65)
+        .map(|number| protocol::Item {
+            id: number,
+            ..prototype.clone()
+        })
+        .collect();
+    ensure!(wire::decode_assignment(valid).is_err(), "oversized batch");
+    Ok(())
+}

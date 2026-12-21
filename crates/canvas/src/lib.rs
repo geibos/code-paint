@@ -1,0 +1,230 @@
+//! Canvas clients and loopback simulator.
+
+mod live;
+mod simulation;
+mod simulator;
+
+use anyhow::{Result, bail, ensure};
+use core::time::Duration;
+use live::Remote;
+use model::{Board, Challenge, Pixel};
+use serde::{Deserialize, Serialize};
+use simulation::Simulation;
+use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc};
+
+#[derive(Clone, Copy)]
+struct Attempt<'author> {
+    pixel: Pixel,
+    challenge: Challenge,
+    nonce: u64,
+    name: &'author str,
+}
+
+pub use live::{forbidden, retry_after};
+pub use simulator::serve;
+
+/// Event metadata. Work must use a fresh per-pixel challenge instead of these defaults.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Config {
+    /// Default difficulty before heat.
+    pub base_bits: u8,
+    /// Announced memory cost in KiB; may differ from the current epoch.
+    pub pow_kib: u32,
+    /// Event end time as reported by the server.
+    pub ends_at: String,
+    /// Whether the board is closed for writing.
+    pub read_only: bool,
+}
+
+/// Explicit outcomes of a single paint attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// The server confirmed the write.
+    Accepted,
+    /// The request or proof was invalid.
+    Invalid(String),
+    /// The server no longer accepts writes. Includes a bounded, sanitized reason.
+    Closed(String),
+    /// Stale, duplicate or repriced work.
+    Conflict,
+    /// Suspend all writes for at least this long.
+    Limited(Duration),
+    /// HTTP 5xx; reconcile before retrying.
+    Server(u16),
+}
+
+/// Ordered board notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    /// The subscription is active. Start the snapshot now and buffer following changes.
+    Connected,
+    /// Replace this pixel.
+    Pixel(Pixel),
+    /// Discard cached state and fetch another snapshot.
+    Reload,
+}
+
+/// A fixed destination; clones share the same board or connection pool.
+#[derive(Clone)]
+pub struct Client(Backend);
+
+#[derive(Clone)]
+enum Backend {
+    Http(Arc<Remote>),
+    Dry(Arc<Simulation>),
+}
+
+impl Client {
+    /// Prepare the official HTTPS/WSS client without opening a connection.
+    ///
+    /// # Errors
+    /// Returns an error if transport initialization fails.
+    pub fn live() -> Result<Self> {
+        Ok(Self(Backend::Http(Arc::new(Remote::live()?))))
+    }
+
+    /// Prepare a client for a loopback simulator.
+    ///
+    /// # Errors
+    /// Rejects non-loopback destinations and transport initialization failures.
+    pub fn local(base: &str) -> Result<Self> {
+        Ok(Self(Backend::Http(Arc::new(Remote::local(base)?))))
+    }
+
+    /// Create an independent, deterministic in-memory board without network capabilities.
+    #[must_use]
+    pub fn dry() -> Self {
+        Self(Backend::Dry(Arc::new(Simulation::new())))
+    }
+
+    /// Restore the RGB pixels of a resumed dry run before the first subscription.
+    ///
+    /// # Errors
+    /// Rejects network clients, a mismatched board or any prior call to [`Self::listen`].
+    pub async fn restore_dry(&self, board: &Board) -> Result<()> {
+        match &self.0 {
+            Backend::Dry(simulation) => simulation.restore(board).await,
+            Backend::Http(_) => bail!("Only an in-memory dry run can restore pixels"),
+        }
+    }
+
+    /// Fetch event settings, RGB pixels and the optional heat map.
+    ///
+    /// # Errors
+    /// Fails on a missing or invalid config or board.
+    pub async fn snapshot(&self) -> Result<(Config, Board)> {
+        match &self.0 {
+            Backend::Http(remote) => remote.snapshot().await,
+            Backend::Dry(board) => Ok(board.snapshot().await),
+        }
+    }
+
+    /// Fetch the current epoch and price for one pixel.
+    ///
+    /// # Errors
+    /// Fails on a request error or unsupported work parameters.
+    pub async fn challenge(&self, pixel: Pixel) -> Result<Challenge> {
+        match &self.0 {
+            Backend::Http(remote) => remote.challenge(pixel).await,
+            Backend::Dry(board) => board.challenge(pixel).await,
+        }
+    }
+
+    /// Submit once. Cancellation after sending leaves the outcome unknown.
+    ///
+    /// # Errors
+    /// A transport failure or unexpected response requires board reconciliation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Fixed coordinator API: one pixel, its challenge, nonce and attribution"
+    )]
+    pub async fn paint(
+        &self,
+        pixel: Pixel,
+        challenge: Challenge,
+        nonce: u64,
+        name: &str,
+    ) -> Result<Reply> {
+        if !valid_name(name) {
+            return Ok(Reply::Invalid("Invalid Canvas name".into()));
+        }
+        let attempt = Attempt {
+            pixel,
+            challenge,
+            nonce,
+            name,
+        };
+        match &self.0 {
+            Backend::Http(remote) => remote.paint(attempt).await,
+            Backend::Dry(board) => board.paint(attempt).await,
+        }
+    }
+
+    /// Subscribe in the current Tokio runtime. Wait for [`Update::Connected`] before syncing.
+    /// A closed channel invalidates both the subscription and any in-flight snapshot.
+    ///
+    /// # Panics
+    /// Panics if called outside a Tokio runtime.
+    #[must_use]
+    pub fn listen(&self) -> mpsc::Receiver<Update> {
+        let (sender, receiver) = mpsc::channel(1024);
+        match &self.0 {
+            Backend::Http(remote) => {
+                let source = Arc::clone(remote);
+                let _listener = tokio::spawn(async move {
+                    tokio::select! {
+                        () = sender.closed() => {}
+                        _ = source.listen(&sender) => {}
+                    }
+                });
+            }
+            Backend::Dry(board) => {
+                let _listener = tokio::spawn(relay(board.subscribe(), sender));
+            }
+        }
+        receiver
+    }
+}
+
+async fn relay(mut events: broadcast::Receiver<simulation::Event>, sender: mpsc::Sender<Update>) {
+    if sender.try_send(Update::Connected).is_err() {
+        return;
+    }
+    loop {
+        let event = tokio::select! {
+            () = sender.closed() => return,
+            incoming = events.recv() => incoming,
+        };
+        let update = match event {
+            Ok(simulation::Event::Pixel(pixel, _)) => Update::Pixel(pixel),
+            Ok(simulation::Event::Reload) => Update::Reload,
+            Ok(simulation::Event::Disconnect) | Err(_) => return,
+        };
+        if sender.try_send(update).is_err() {
+            return;
+        }
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'_' | b'.' | b'-'))
+}
+
+fn validate_work(bits: u8, kib: u32) -> Result<()> {
+    ensure!(
+        (1..=34).contains(&bits),
+        "Unsupported Canvas difficulty: {bits}"
+    );
+    ensure!(
+        (64..=64 * 1024).contains(&kib) && kib.is_power_of_two(),
+        "Unsupported Canvas memory: {kib} KiB"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

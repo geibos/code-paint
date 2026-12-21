@@ -1,0 +1,289 @@
+use crate::{author, paint::Pipeline, prepare::Prepared, runtime::Runtime};
+use anyhow::{Context as _, Error, Result, ensure};
+use engine::Metrics;
+use model::{Action, Order, Phase};
+use std::time::Instant;
+use storage::Checkpoint;
+
+fn describe(saved: &Checkpoint) -> Result<String> {
+    let (left, top) = saved
+        .request
+        .position
+        .context("Missing selected position")?;
+    let order = match saved.request.order {
+        Order::Progressive => "Progressive",
+        Order::Scanline => "Scanline",
+        Order::Center => "Center",
+        Order::Random => "Random",
+    };
+    let path = &saved.request.path;
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    Ok(format!(
+        "{file} · {}×{} at {left},{top} · {order} · {}",
+        saved.size.0, saved.size.1, saved.author
+    ))
+}
+
+impl Runtime {
+    pub(crate) async fn action(&mut self, action: Action) -> Result<()> {
+        self.check_receipts(&action)?;
+        if matches!(action, Action::Calibrate) {
+            return self.calibrate(None);
+        }
+        ensure!(
+            self.view.coordinator,
+            "Only the coordinator can change jobs"
+        );
+        if matches!(action, Action::Join) {
+            return self.join_worker().await;
+        }
+        ensure!(!self.conflict, "Resolve coordinator conflict first");
+        self.operator_action(action)
+    }
+
+    fn check_receipts(&self, action: &Action) -> Result<()> {
+        if self.view.phase != Phase::Running
+            && matches!(
+                action,
+                Action::Prepare(_)
+                    | Action::Resume
+                    | Action::Finish
+                    | Action::Join
+                    | Action::Calibrate
+            )
+        {
+            ensure!(!self.drain_writes(), "Waiting for pending Canvas receipts");
+        }
+        Ok(())
+    }
+
+    fn operator_action(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::Prepare(request) => self.prepare(request),
+            Action::Start {
+                candidate,
+                confirmed,
+                replace,
+            } => self.start(candidate, confirmed, replace),
+            Action::SetName(raw) => self.set_name(&raw),
+            Action::Pause => self.pause_job(),
+            Action::Stop => self.stop_job(),
+            Action::Resume => self.resume_job(),
+            Action::Retry => self.retry_job(),
+            Action::Finish => self.finish_job(),
+            Action::CancelPreview => self.cancel_preview(),
+            Action::Quit | Action::Calibrate | Action::Join => Ok(()),
+        }
+    }
+
+    fn set_name(&mut self, raw: &str) -> Result<()> {
+        let chosen = author(raw).map_err(Error::msg)?;
+        self.store.set("author", &chosen)?;
+        self.view.author = chosen;
+        if let Some((saved, _)) = self.prepared.as_ref().and_then(Prepared::saved) {
+            self.status(format!(
+                "Resume: original author {} · new name saved for next job",
+                saved.author
+            ));
+        } else {
+            self.status("Artist name saved for the next job");
+        }
+        Ok(())
+    }
+
+    fn pause_job(&mut self) -> Result<()> {
+        ensure!(
+            self.view.phase == Phase::Running || self.pause_until.is_some() || self.recovering,
+            "Not running"
+        );
+        self.pause(Phase::Paused)?;
+        self.status("Paused · resume to refresh the board");
+        Ok(())
+    }
+
+    fn stop_job(&mut self) -> Result<()> {
+        ensure!(
+            matches!(
+                self.view.phase,
+                Phase::Running | Phase::Preparing | Phase::Paused | Phase::Ready
+            ),
+            "No active job"
+        );
+        self.pause(Phase::Stopped)?;
+        self.status("Stopped · no new submissions");
+        Ok(())
+    }
+
+    pub(crate) fn resume_job(&mut self) -> Result<()> {
+        ensure!(
+            matches!(
+                self.view.phase,
+                Phase::Stopped | Phase::Idle | Phase::Paused
+            ),
+            "Cannot resume in this state"
+        );
+        self.pause_until = None;
+        self.recovering = false;
+        self.retries = 0;
+        self.prepare_saved()
+    }
+
+    fn retry_job(&mut self) -> Result<()> {
+        ensure!(
+            self.view.phase == Phase::Finished,
+            "Complete this pass before retrying"
+        );
+        if !self.view.dry_run {
+            self.ensure_rate_limit()?;
+        }
+        let job = self.job.as_mut().context("Missing job")?;
+        ensure!(job.unresolved() > 0, "Nothing to retry");
+        let pipe = self
+            .pipeline
+            .as_mut()
+            .context("Missing Canvas connection")?;
+        *pipe = Pipeline::new(pipe.client.clone());
+        job.retry();
+        self.begin_job()
+    }
+
+    fn finish_job(&mut self) -> Result<()> {
+        ensure!(
+            matches!(
+                self.view.phase,
+                Phase::Finished | Phase::Stopped | Phase::Idle | Phase::Paused
+            ),
+            "Stop first"
+        );
+        self.abort_preview();
+        self.store.finish()?;
+        self.view.resumable = false;
+        self.job = None;
+        self.pipeline = None;
+        self.view.phase = Phase::Idle;
+        self.status("Checkpoint cleared");
+        Ok(())
+    }
+
+    fn cancel_preview(&mut self) -> Result<()> {
+        // Esc can be queued while the recovery snapshot completes.
+        let recovered = self
+            .job
+            .as_ref()
+            .is_some_and(|job| self.recovered_generation == Some(job.generation()));
+        if (self.view.phase == Phase::Running && recovered)
+            || (self.view.phase == Phase::Paused && self.pause_until.is_some())
+        {
+            return self.pause_job();
+        }
+        ensure!(
+            matches!(self.view.phase, Phase::Ready | Phase::Preparing),
+            "No open preview"
+        );
+        self.abort_preview();
+        self.status("Preview cancelled");
+        Ok(())
+    }
+
+    pub(crate) fn ensure_rate_limit(&self) -> Result<()> {
+        let now = Instant::now();
+        if let Some(until) = self.limited_until
+            && until > now
+        {
+            anyhow::bail!(
+                "Canvas asked us to wait {}s",
+                until
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .saturating_add(1)
+            );
+        }
+        Ok(())
+    }
+
+    async fn join_worker(&mut self) -> Result<()> {
+        ensure!(self.conflict, "No other coordinator detected");
+        self.pause(Phase::Idle)?;
+        drop(self.link.take());
+        self.link =
+            Some(cluster::start(self.local_node.clone(), false, Some(self.interface)).await?);
+        self.view.coordinator = false;
+        self.options.coordinator = false;
+        self.view.resumable = false;
+        self.view.nodes.truncate(1);
+        self.conflict = false;
+        self.status("Waiting for coordinator");
+        Ok(())
+    }
+
+    pub(crate) fn begin_job(&mut self) -> Result<()> {
+        if !self.recovering {
+            self.recovered_generation = None;
+            self.reset_counters()?;
+        }
+        self.flush()?;
+        self.view.job = describe(self.job.as_ref().context("No job prepared")?.saved())?;
+        self.view.phase = Phase::Running;
+        self.view.resumable = true;
+        self.view.yes = false;
+        self.view.preview = None;
+        self.view.synced = false;
+        self.active_since = Some(Instant::now());
+        self.status(if self.view.dry_run {
+            "Simulation running · no public writes"
+        } else {
+            "Job running"
+        });
+        Ok(())
+    }
+
+    fn reset_counters(&mut self) -> Result<()> {
+        self.metrics = Metrics::new()?;
+        self.view.accepted_history.clear();
+        self.view.accepted_ps = 0.0;
+        self.view.errors = 0;
+        self.view.conflicts = 0;
+        self.view.reconnects = 0;
+        self.invalid = 0;
+        self.retries = 0;
+        self.pause_until = None;
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        if let Some(job) = &mut self.job
+            && let Err(error) = self.store.record(&job.changes())
+        {
+            // changes() drains the journal. Never continue with uncommitted state.
+            self.job = None;
+            self.pipeline = None;
+            self.pause_until = None;
+            self.active_since = None;
+            self.view.phase = Phase::Stopped;
+            self.view.synced = false;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pause(&mut self, phase: Phase) -> Result<()> {
+        self.cancel_publications();
+        self.cancel_leases();
+        self.recovered_generation = None;
+        self.abort_preview();
+        self.view.phase = phase;
+        if let Some(since) = self.active_since.take() {
+            self.view.elapsed = since.elapsed().as_secs_f64();
+        }
+        if let Some(job) = &self.job {
+            job.report(&mut self.view);
+        }
+        self.flush()?;
+        if !self.drain_writes() {
+            self.pipeline = None;
+            self.job = None;
+        }
+        self.view.resumable = self.view.coordinator && self.store.unfinished()?;
+        Ok(())
+    }
+}

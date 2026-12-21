@@ -1,0 +1,47 @@
+#line 1
+// Read unaligned little-endian inputs directly from the packed upload.
+// The final unused byte is masked off; storage has room for 1024 digests.
+uint64_t input_word(uint offset) {
+    uint pos = 2u + offset / 8u;
+    uint shift = 8u * (offset & 7u);
+    if (shift == 0u) return words[pos];
+    return (words[pos] >> shift) | (words[pos + 1] << (64u - shift));
+}
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint index = tid / 2u, block = tid & 1u;
+    if (index >= batch.y) return;
+    uint dest = (index * batch.x + block) * 128u;
+
+    // H0: p, tag length, m, t, version, type, length-prefixed message and
+    // epoch, then zero lengths for secret and associated data (RFC 9106).
+    uint64_t lo = input_word(index * 15u);
+    uint64_t hi = input_word(index * 15u + 8u);
+    uint64_t m[16];
+    for (uint j = 0; j < 16; j++) m[j] = 0ul;
+    m[0] = (32ul << 32) | 1ul;
+    m[1] = (1ul << 32) | uint64_t(batch.x);
+    m[2] = (2ul << 32) | 19ul;
+    m[3] = (lo << 32) | 15ul;
+    m[4] = (lo >> 32) | (hi << 32);
+    m[5] = ((hi >> 32) & 0xfffffful) | (16ul << 24) | (words[0] << 56);
+    m[6] = (words[0] >> 8) | (words[1] << 56);
+    m[7] = words[1] >> 8;
+    uint64_t h[8];
+    init_hash(h, 64);
+    compress(h, m, 71, true);
+
+    // H' for one of the two initial 1024-byte blocks of lane zero.
+    m[0] = 1024ul | (h[0] << 32);
+    for (uint i = 1; i < 8; i++) m[i] = (h[i - 1] >> 32) | (h[i] << 32);
+    m[8] = (h[7] >> 32) | (uint64_t(block) << 32);
+    for (uint k = 0; k < 31; k++) {
+        init_hash(h, 64);
+        compress(h, m, k == 0 ? 76u : 64u, true);
+        for (uint j = 0; j < 4; j++) mem[dest + 4 * k + j] = h[j];
+        for (uint j = 0; j < 8; j++) m[j] = h[j];
+        m[8] = 0ul;
+    }
+    for (uint j = 4; j < 8; j++) mem[dest + 120 + j] = h[j];
+}

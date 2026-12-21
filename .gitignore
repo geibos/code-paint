@@ -1,4 +1,5 @@
 /target/
-/gpu
+/dist/
+/.superpowers/
 /CanvasBench-macOS-arm64.zip
 .DS_Store

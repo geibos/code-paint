@@ -1,0 +1,211 @@
+use crate::{
+    CONNECT, DEAD, Lan, MAX_PEERS, Shared, Signal, VERSION,
+    protocol::{
+        self,
+        cluster_client::ClusterClient,
+        cluster_server::{Cluster, ClusterServer},
+        frame::Payload,
+    },
+    wire,
+};
+use anyhow::{Result, ensure};
+use hyper::server::conn::http2;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use model::Node;
+use std::{net::SocketAddr, sync::Arc};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+use tokio_stream::{StreamExt as _, adapters::Map, wrappers::ReceiverStream};
+use tonic::{
+    Request, Response, Status, Streaming,
+    transport::{Channel, Endpoint},
+};
+
+const MAX_FRAME: usize = 16 * 1024;
+
+#[derive(Default)]
+pub(crate) struct Heartbeat {
+    nonce: u64,
+    pending: Option<Instant>,
+    rtt_ms: f64,
+}
+
+impl Heartbeat {
+    pub(crate) const fn rtt_ms(&self) -> f64 {
+        self.rtt_ms
+    }
+
+    pub(crate) fn tick(&mut self) -> Result<Option<Payload>> {
+        if let Some(sent) = self.pending {
+            ensure!(sent.elapsed() < DEAD, "heartbeat timed out");
+            return Ok(None);
+        }
+        self.nonce = self.nonce.wrapping_add(1);
+        self.pending = Some(Instant::now());
+        Ok(Some(Payload::Ping(self.nonce)))
+    }
+
+    pub(crate) fn pong(&mut self, token: u64) -> Result<()> {
+        ensure!(token == self.nonce, "stale heartbeat");
+        let Some(sent) = self.pending.take() else {
+            anyhow::bail!("unexpected heartbeat");
+        };
+        self.rtt_ms = sent.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+}
+
+type Queued = (protocol::Frame, Option<Instant>);
+type Pending = Result<Queued, Status>;
+type ResponseFrame = Result<protocol::Frame, Status>;
+type Encode = fn(Pending) -> ResponseFrame;
+pub(crate) type ResponseTx = mpsc::Sender<Pending>;
+
+// Deduct time spent waiting for tonic's HTTP/2 flow-control window. The
+// receiver's monotonic clock does not share an epoch with the coordinator.
+pub(crate) fn before_send(pending: Pending) -> ResponseFrame {
+    let (mut message, deadline) = pending?;
+    if let (Some(until), Some(Payload::Assign(batch))) = (deadline, &mut message.payload) {
+        let left = until.saturating_duration_since(Instant::now()).as_millis();
+        batch.ttl_ms = u32::try_from(left).unwrap_or_default().min(batch.ttl_ms);
+        if batch.ttl_ms == 0 {
+            message.payload = Some(Payload::Cancel(true));
+        }
+    }
+    Ok(message)
+}
+
+pub(crate) struct Join {
+    pub node: Node,
+    pub input: Streaming<protocol::Frame>,
+    pub output: ResponseTx,
+}
+
+pub(crate) enum Incoming {
+    Join(Box<Join>),
+    Conflict,
+    Incompatible,
+}
+
+struct Admission(mpsc::Sender<Incoming>, Arc<Shared>);
+
+impl Admission {
+    fn accept(&self, first: protocol::Frame) -> Result<Node, Status> {
+        if first.version != VERSION {
+            let _ = self.0.try_send(Incoming::Incompatible);
+            return Err(Status::failed_precondition("incompatible protocol version"));
+        }
+        let Ok(Payload::Hello(peer)) = wire::payload(first, "") else {
+            return Err(Status::invalid_argument("expected hello"));
+        };
+        wire::node(peer).map_err(|_invalid| Status::invalid_argument("invalid node"))
+    }
+
+    fn admit(&self, arrival: Incoming) -> Result<(), Status> {
+        self.0
+            .try_send(arrival)
+            .map_err(|_full| Status::resource_exhausted("admission queue full"))
+    }
+}
+
+#[tonic::async_trait]
+impl Cluster for Admission {
+    type JoinStream = Map<ReceiverStream<Pending>, Encode>;
+
+    async fn join(
+        &self,
+        request: Request<Streaming<protocol::Frame>>,
+    ) -> Result<Response<Self::JoinStream>, Status> {
+        let mut input = request.into_inner();
+        let first = timeout(CONNECT, input.message())
+            .await
+            .map_err(|_elapsed| Status::deadline_exceeded("hello timeout"))??
+            .ok_or_else(|| Status::invalid_argument("missing hello"))?;
+        let node = self.accept(first)?;
+        let (output, responses) = mpsc::channel(8);
+        self.admit(Incoming::Join(Box::new(Join {
+            node,
+            input,
+            output,
+        })))?;
+        let encode: Encode = before_send;
+        Ok(Response::new(ReceiverStream::new(responses).map(encode)))
+    }
+
+    async fn report(
+        &self,
+        request: Request<protocol::Split>,
+    ) -> Result<Response<protocol::Ack>, Status> {
+        let report = request.into_inner();
+        if report.version != VERSION || !wire::valid_id(&report.reporter) {
+            return Err(Status::invalid_argument("invalid conflict report"));
+        }
+        let permit = self
+            .0
+            .try_reserve()
+            .map_err(|_full| Status::resource_exhausted("admission queue full"))?;
+        self.1.signal(Signal::Detected);
+        permit.send(Incoming::Conflict);
+        Ok(Response::new(protocol::Ack {}))
+    }
+}
+
+async fn connection(socket: TcpStream, service: ClusterServer<Admission>) {
+    let adapter = TowerToHyperService::new(service);
+    let _ = http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .keep_alive_interval(CONNECT)
+        .keep_alive_timeout(DEAD)
+        .max_concurrent_streams(1)
+        .max_header_list_size(8192)
+        .serve_connection(TokioIo::new(socket), adapter)
+        .await;
+}
+
+// Serve the generated tonic service on bounded, owned HTTP/2 connections. A
+// per-RPC limit alone would leave idle TCP sockets and handshakes unbounded.
+pub(crate) async fn serve(
+    lan: Lan,
+    listener: TcpListener,
+    incoming: mpsc::Sender<Incoming>,
+    shared: Arc<Shared>,
+) {
+    let service = ClusterServer::new(Admission(incoming, shared))
+        .max_decoding_message_size(MAX_FRAME)
+        .max_encoding_message_size(MAX_FRAME);
+    let mut active = JoinSet::new();
+    loop {
+        tokio::select! {
+            _=active.join_next(), if !active.is_empty()=>(),
+            accepted=listener.accept()=>{
+                let Ok((socket,remote))=accepted else {return;};
+                if active.len()>=MAX_PEERS*2 || !lan.contains(remote.ip()) || socket.set_nodelay(true).is_err() {continue;}
+                let _=active.spawn(connection(socket,service.clone()));
+            }
+        }
+    }
+}
+
+/// Cancel-safe: no established stream is shared with the caller until success.
+pub(crate) async fn client(lan: Lan, remote: SocketAddr) -> Result<ClusterClient<Channel>> {
+    ensure!(
+        lan.contains(remote.ip()) && remote.port() != 0,
+        "address outside selected LAN"
+    );
+    let channel = Endpoint::from_shared(format!("http://{remote}"))?
+        .local_address(Some(lan.address.into()))
+        .connect_timeout(CONNECT)
+        .buffer_size(4)
+        .connect()
+        .await?;
+    Ok(ClusterClient::new(channel)
+        .max_decoding_message_size(MAX_FRAME)
+        .max_encoding_message_size(MAX_FRAME))
+}

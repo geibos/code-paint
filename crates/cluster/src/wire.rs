@@ -1,0 +1,273 @@
+use crate::{
+    VERSION,
+    protocol::{self, frame::Payload},
+};
+use anyhow::{Context as _, Result, ensure};
+use model::{Challenge, Node, Outcome, Pixel, Profile, Work};
+use std::time::Duration;
+use tokio::time::Instant;
+
+pub(crate) fn valid_id(identity: &str) -> bool {
+    !identity.is_empty()
+        && identity.len() <= 128
+        && !identity
+            .chars()
+            .any(|chr| chr.is_control() || chr.is_whitespace())
+}
+
+fn text(label: &str, limit: usize) -> bool {
+    label.len() <= limit && !label.chars().any(char::is_control)
+}
+
+fn metadata(profile: &Profile) -> bool {
+    text(&profile.device, 512)
+        && text(&profile.fingerprint, 1024)
+        && profile.warning.as_deref().is_none_or(|msg| text(msg, 2048))
+}
+
+pub(crate) fn validate(node: &Node) -> Result<()> {
+    let profile = &node.profile;
+    ensure!(
+        valid_id(&node.id) && !node.name.trim().is_empty() && text(&node.name, 256),
+        "invalid LAN identity"
+    );
+    ensure!(
+        profile.threads <= 256 && node.capacity <= 4096,
+        "invalid compute capacity"
+    );
+    let speeds = [node.cpu_hps, node.gpu_hps, profile.cpu_hps, profile.gpu_hps];
+    ensure!(
+        speeds
+            .into_iter()
+            .all(|speed| (0.0..=1.0e15).contains(&speed)),
+        "invalid speed"
+    );
+    ensure!(metadata(profile), "invalid profile text");
+    Ok(())
+}
+
+pub(crate) fn peer(node: &Node) -> protocol::Peer {
+    let profile = &node.profile;
+    protocol::Peer {
+        id: node.id.clone(),
+        name: node.name.clone(),
+        threads: u32::try_from(profile.threads).unwrap_or(u32::MAX),
+        gpu: profile.gpu,
+        calibrated_cpu: profile.cpu_hps,
+        calibrated_gpu: profile.gpu_hps,
+        device: profile.device.clone(),
+        fingerprint: profile.fingerprint.clone(),
+        warning: profile.warning.clone(),
+        cpu_hps: node.cpu_hps,
+        gpu_hps: node.gpu_hps,
+        busy: node.busy,
+        capacity: node.capacity,
+    }
+}
+
+fn decode_peer(remote: protocol::Peer) -> Result<Node> {
+    let profile = Profile {
+        threads: remote.threads.try_into()?,
+        gpu: remote.gpu,
+        cpu_hps: remote.calibrated_cpu,
+        gpu_hps: remote.calibrated_gpu,
+        device: remote.device,
+        fingerprint: remote.fingerprint,
+        warning: remote.warning,
+    };
+    Ok(Node {
+        id: remote.id,
+        name: remote.name,
+        connected: true,
+        busy: remote.busy,
+        capacity: remote.capacity,
+        cpu_hps: remote.cpu_hps,
+        gpu_hps: remote.gpu_hps,
+        rtt_ms: 0.0,
+        profile,
+    })
+}
+
+pub(crate) fn node(remote: protocol::Peer) -> Result<Node> {
+    let node = decode_peer(remote)?;
+    validate(&node)?;
+    Ok(node)
+}
+
+pub(crate) fn frame(session: &str, payload: Payload) -> protocol::Frame {
+    protocol::Frame {
+        version: VERSION,
+        session: session.into(),
+        payload: Some(payload),
+    }
+}
+
+pub(crate) fn hello(local: &Node) -> protocol::Frame {
+    frame("", Payload::Hello(peer(local)))
+}
+
+pub(crate) fn payload(message: protocol::Frame, session: &str) -> Result<Payload> {
+    ensure!(
+        message.version == VERSION && message.session == session,
+        "invalid version or session"
+    );
+    message.payload.context("missing payload")
+}
+
+fn valid_challenge(challenge: Challenge) -> bool {
+    (64..=0x0001_0000).contains(&challenge.kib)
+        && challenge.kib.is_power_of_two()
+        && (1..=34).contains(&challenge.bits)
+}
+
+fn check_batch(lease: u64, batch: &[Work], ttl: Duration) -> Result<()> {
+    ensure!(
+        lease != 0 && (1..=64).contains(&batch.len()),
+        "invalid lease or batch size"
+    );
+    ensure!(
+        (Duration::from_millis(1)..=Duration::from_secs(30)).contains(&ttl),
+        "invalid lease duration"
+    );
+    check_work(batch)
+}
+
+fn check_work(batch: &[Work]) -> Result<()> {
+    let generation = batch.first().context("empty assignment")?.generation;
+    for (index, work) in batch.iter().enumerate() {
+        let duplicate = batch.iter().take(index).any(|other| other.id == work.id);
+        ensure!(
+            work.generation == generation && !duplicate,
+            "mixed generation or duplicate work"
+        );
+        ensure!(valid_challenge(work.challenge), "invalid challenge");
+        ensure!(
+            (1..=4096).contains(&work.attempts),
+            "invalid attempt budget"
+        );
+    }
+    Ok(())
+}
+
+fn encode(work: &Work) -> protocol::Item {
+    protocol::Item {
+        generation: work.generation,
+        id: work.id,
+        x: work.pixel.x.into(),
+        y: work.pixel.y.into(),
+        rgb: work.pixel.rgb.to_vec(),
+        epoch: work.challenge.epoch.to_vec(),
+        bits: work.challenge.bits.into(),
+        kib: work.challenge.kib,
+        start: work.start,
+        attempts: work.attempts,
+    }
+}
+
+pub(crate) fn encode_assignment(
+    lease: u64,
+    batch: &[Work],
+    ttl: Duration,
+) -> Result<protocol::Assignment> {
+    check_batch(lease, batch, ttl)?;
+    Ok(protocol::Assignment {
+        lease,
+        ttl_ms: ttl.as_millis().try_into()?,
+        items: batch.iter().map(encode).collect(),
+    })
+}
+
+fn decode(task: protocol::Item) -> Result<Work> {
+    Ok(Work {
+        generation: task.generation,
+        id: task.id,
+        start: task.start,
+        attempts: task.attempts,
+        pixel: Pixel {
+            x: task.x.try_into()?,
+            y: task.y.try_into()?,
+            rgb: task.rgb.try_into().ok().context("invalid RGB")?,
+        },
+        challenge: Challenge {
+            epoch: task.epoch.try_into().ok().context("invalid epoch")?,
+            kib: task.kib,
+            bits: task.bits.try_into()?,
+        },
+    })
+}
+
+type Batch = (Vec<Work>, Duration);
+pub(crate) fn decode_assignment(batch: protocol::Assignment) -> Result<Batch> {
+    ensure!(batch.items.len() <= 64, "oversized work batch");
+    let ttl = Duration::from_millis(batch.ttl_ms.into());
+    let work = batch
+        .items
+        .into_iter()
+        .map(decode)
+        .collect::<Result<Vec<_>>>()?;
+    check_batch(batch.lease, &work, ttl)?;
+    Ok((work, ttl))
+}
+
+pub(crate) struct Lease {
+    pub number: u64,
+    pub deadline: Instant,
+    pub work: Vec<Work>,
+}
+
+fn matches_work(work: &Work, outcome: &Outcome) -> bool {
+    let matching = work.generation == outcome.generation && work.id == outcome.id;
+    let within_budget = outcome.hashes <= work.attempts;
+    matching
+        && within_budget
+        && outcome.nonce.is_none_or(|nonce| {
+            outcome.hashes > 0 && nonce.wrapping_sub(work.start) < u64::from(work.attempts)
+        })
+}
+
+impl Lease {
+    pub(crate) fn accepts(&self, outcomes: &[Outcome]) -> bool {
+        self.deadline > Instant::now()
+            && !outcomes.is_empty()
+            && outcomes.len() <= self.work.len()
+            && outcomes.iter().enumerate().all(|(index, outcome)| {
+                !outcomes
+                    .iter()
+                    .take(index)
+                    .any(|other| other.id == outcome.id)
+                    && self.work.iter().any(|work| matches_work(work, outcome))
+            })
+    }
+}
+
+pub(crate) fn encode_results(lease: u64, outcomes: Vec<Outcome>) -> Payload {
+    Payload::Results(protocol::Results {
+        lease,
+        items: outcomes
+            .into_iter()
+            .map(|outcome| protocol::Computed {
+                generation: outcome.generation,
+                id: outcome.id,
+                nonce: outcome.nonce,
+                hashes: outcome.hashes,
+            })
+            .collect(),
+    })
+}
+
+pub(crate) fn decode_results(batch: protocol::Results) -> Result<Vec<Outcome>> {
+    ensure!(
+        (1..=64).contains(&batch.items.len()),
+        "invalid result batch"
+    );
+    Ok(batch
+        .items
+        .into_iter()
+        .map(|outcome| Outcome {
+            generation: outcome.generation,
+            id: outcome.id,
+            nonce: outcome.nonce,
+            hashes: outcome.hashes,
+        })
+        .collect())
+}

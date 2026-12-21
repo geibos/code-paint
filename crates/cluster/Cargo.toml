@@ -1,0 +1,27 @@
+[package]
+name = "cluster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+model.workspace = true
+tokio.workspace = true
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+if-addrs = "0.15"
+mdns-sd = "0.23"
+prost = "0.14"
+tokio-stream = "0.1.19"
+tonic = { version = "0.14.11", default-features = false, features = ["channel", "codegen"] }
+tonic-prost = "0.14.11"
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14.11"

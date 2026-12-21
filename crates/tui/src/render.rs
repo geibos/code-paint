@@ -1,0 +1,572 @@
+mod dialogs;
+
+use core::time::Duration;
+use std::borrow::Cow;
+
+use model::{Node, Phase, Snapshot};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style, Stylize as _},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Gauge, Paragraph, Row, Sparkline, Table},
+};
+
+use crate::input::{Page, State, panels};
+
+const INK: Color = Color::Rgb(13, 22, 34);
+const RULE: Color = Color::Rgb(63, 93, 118);
+const TEXT: Color = Color::Rgb(203, 222, 234);
+const MUTED: Color = Color::Rgb(142, 170, 193);
+const MINT: Color = Color::Rgb(100, 236, 194);
+const SKY: Color = Color::Rgb(126, 205, 255);
+const IRIS: Color = Color::Rgb(197, 166, 255);
+const GOLD: Color = Color::Rgb(255, 203, 116);
+const CORAL: Color = Color::Rgb(255, 139, 131);
+
+pub(crate) const fn too_small(area: Rect) -> bool {
+    area.width < 50 || area.height < 15
+}
+
+fn clean(text: &str) -> Cow<'_, str> {
+    if text.chars().any(char::is_control) {
+        Cow::Owned(text.replace(char::is_control, " "))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn clock(elapsed: Option<f64>) -> String {
+    let Some(duration) = elapsed.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+    else {
+        return "--".into();
+    };
+    let secs = duration.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs.div_euclid(3600),
+        secs.div_euclid(60).rem_euclid(60),
+        secs.rem_euclid(60)
+    )
+}
+
+fn percent(part: usize, total: usize) -> String {
+    if total == 0 {
+        return "--".into();
+    }
+    let pct = part
+        .saturating_mul(1000)
+        .checked_div(total)
+        .unwrap_or_default();
+    if pct.rem_euclid(10) == 0 {
+        format!("{}%", pct.div_euclid(10))
+    } else {
+        format!("{}.{}%", pct.div_euclid(10), pct.rem_euclid(10))
+    }
+}
+
+fn rate(speed: f64) -> String {
+    if speed >= 1_000_000.0 {
+        format!("{:.1}M", speed / 1_000_000.0)
+    } else if speed >= 1000.0 {
+        format!("{:.1}k", speed / 1000.0)
+    } else {
+        format!("{speed:.1}")
+    }
+}
+
+const fn phase(phase_name: Phase) -> &'static str {
+    match phase_name {
+        Phase::Idle => "Idle",
+        Phase::Calibrating => "Calibrating",
+        Phase::Preparing => "Preparing",
+        Phase::Ready => "Ready",
+        Phase::Running => "Running",
+        Phase::Paused => "Paused",
+        Phase::Stopped => "Stopped",
+        Phase::Finished => "Finished",
+        Phase::Conflict => "Conflict",
+    }
+}
+
+fn row(area: Rect, offset: u16) -> Rect {
+    Rect::new(
+        area.x,
+        area.y.saturating_add(offset),
+        area.width,
+        u16::from(offset < area.height),
+    )
+}
+
+fn line<'text>(frame: &mut Frame, area: Rect, text: impl Into<Line<'text>>, color: Color) {
+    if !area.is_empty() {
+        frame.render_widget(text.into().fg(color), area);
+    }
+}
+
+fn panel(frame: &mut Frame, area: Rect, title: &str, colors: (Color, Color)) -> Rect {
+    let (tint, border) = colors;
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title(format!(" {title} ").fg(tint).bold());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+fn mode(snapshot: &Snapshot, state: &State) -> (&'static str, Color) {
+    if !snapshot.coordinator {
+        return ("Worker", SKY);
+    }
+    let draft = snapshot.phase == Phase::Idle && !snapshot.resumable;
+    let dry = if draft {
+        state.request.dry_run
+    } else {
+        snapshot.dry_run
+    };
+    if snapshot.dry_only || dry {
+        ("Dry Run", GOLD)
+    } else if matches!(snapshot.phase, Phase::Idle | Phase::Ready) {
+        ("Preview", SKY)
+    } else {
+        ("Live", CORAL)
+    }
+}
+
+pub(crate) fn draw(frame: &mut Frame, snapshot: &Snapshot, state: &State) {
+    let area = frame.area();
+    frame.render_widget(Block::default().bg(INK).fg(TEXT), area);
+    if too_small(area) {
+        let shortcut = if state.edit.is_some() { "Ctrl+C" } else { "q" };
+        let prompt = format!("Resize to 50×15 • {shortcut} quit");
+        line(frame, row(area, 0), prompt, GOLD);
+        return;
+    }
+    header(frame, area, snapshot, state);
+    let main = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(3),
+    );
+    dashboard(frame, main, snapshot, state);
+    status(frame, area, snapshot, state);
+    if state.page != Page::Dashboard || state.edit.is_some() {
+        dialogs::draw(frame, snapshot, state);
+    }
+}
+
+fn header(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
+    let (label, tint) = mode(snapshot, state);
+    let role = if snapshot.coordinator {
+        "Coordinator"
+    } else {
+        "Node"
+    };
+    let color = if snapshot.phase == Phase::Conflict {
+        CORAL
+    } else {
+        TEXT
+    };
+    let title = Line::from(vec![
+        " code-paint ".bg(MINT).fg(INK).bold(),
+        format!("  {label}  ").fg(tint).bold(),
+        phase(snapshot.phase).fg(color).bold(),
+        format!("  {role}  {}", clean(&snapshot.name)).fg(MUTED),
+    ]);
+    frame.render_widget(title, row(area, 0));
+}
+
+fn status(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
+    let (message, color) = if state.notice.is_empty() {
+        (&snapshot.status, MUTED)
+    } else {
+        (&state.notice, GOLD)
+    };
+    line(
+        frame,
+        row(area, area.height.saturating_sub(2)),
+        clean(message),
+        color,
+    );
+    line(
+        frame,
+        row(area, area.height.saturating_sub(1)),
+        footer(snapshot),
+        MINT,
+    );
+}
+
+const fn footer(snapshot: &Snapshot) -> &'static str {
+    match (snapshot.coordinator, snapshot.phase) {
+        (false, _) => " ? Help  q Quit  Tab Focus  z Expand  c Calibrate",
+        (true, Phase::Conflict) => " j Join as worker   q Quit",
+        (true, Phase::Running) => {
+            " ? Help  q Quit  p Pause  x Stop  Tab Focus  z Expand  n Next nickname"
+        }
+        (true, Phase::Paused) => " ? Help  q Quit  r Resume  x Stop  o New job  f Discard",
+        (true, Phase::Preparing) => " ? Help  q Quit  Esc Cancel preview",
+        (true, Phase::Calibrating) => " ? Help  q Quit  Tab Focus  z Expand",
+        (true, Phase::Finished) if snapshot.unresolved > 0 => {
+            " ? Help  q Quit  t Retry unresolved  f Finish  o Open"
+        }
+        _ if snapshot.resumable => " ? Help  q Quit  r Resume  f Discard  o New job  e Settings",
+        _ => " ? Help  q Quit  o Open  i Path  e Settings  d Mode  n Name  Tab Focus  z Expand",
+    }
+}
+
+fn dashboard(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
+    if state.expanded || area.width < 78 || area.height < 21 {
+        paint(frame, (area, state.focus), snapshot, state);
+        return;
+    }
+    let visible =
+        |number: &usize| !state.hidden.contains(number) && panels(snapshot).contains(number);
+    let weights = panel_weights(snapshot);
+    let groups: [&[usize]; 4] = [&[1, 2], &[3], &[4, 5], &[6]];
+    let rows = groups
+        .into_iter()
+        .zip(weights)
+        .filter(|(group, _)| group.iter().any(&visible));
+    let sizes = rows.clone().map(|(_, weight)| Constraint::Fill(weight));
+    let regions = Layout::vertical(sizes).split(area);
+    for ((group, _), region) in rows.zip(regions.iter().copied()) {
+        let mut shown = group.iter().copied().filter(&visible);
+        let Some(first) = shown.next() else { continue };
+        let left = split(frame, region, shown.next(), (snapshot, state));
+        paint(frame, (left, first), snapshot, state);
+    }
+}
+
+const fn panel_weights(snapshot: &Snapshot) -> [u16; 4] {
+    if snapshot.coordinator {
+        [7, 5, 6, 3]
+    } else {
+        [7, 8, 0, 6]
+    }
+}
+
+fn split(
+    frame: &mut Frame,
+    area: Rect,
+    second: Option<usize>,
+    context: (&Snapshot, &State),
+) -> Rect {
+    let Some(number) = second else { return area };
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(53), Constraint::Fill(1)]).areas(area);
+    paint(frame, (right, number), context.0, context.1);
+    left
+}
+
+const fn heading(snapshot: &Snapshot, number: usize) -> (&'static str, Color) {
+    match number {
+        1 if !snapshot.coordinator => ("1 Worker", MINT),
+        1 => ("1 Job", MINT),
+        2 => ("2 Compute · 60s", SKY),
+        3 => ("3 Nodes", IRIS),
+        4 => ("4 Network · ms", SKY),
+        5 => ("5 Canvas · 60s", GOLD),
+        _ => ("6 Event log", MINT),
+    }
+}
+
+fn paint(frame: &mut Frame, slot: (Rect, usize), snapshot: &Snapshot, state: &State) {
+    let (area, number) = slot;
+    let (name, color) = heading(snapshot, number);
+    let border = if number == state.focus { color } else { RULE };
+    let inner = panel(frame, area, name, (color, border));
+    match number {
+        1 if !snapshot.coordinator => worker(frame, inner, snapshot),
+        1 => job(frame, inner, snapshot),
+        2 => compute(frame, inner, snapshot),
+        3 => nodes(frame, inner, snapshot, state),
+        4 => network(frame, inner, snapshot),
+        5 => canvas(frame, inner, snapshot),
+        _ => logs(frame, inner, snapshot, state),
+    }
+}
+
+fn worker(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let local = format!("Local node  {}", clean(&snapshot.name));
+    let latency = format!("LAN p50/p95/p99  {} ms", latency(snapshot.lan_ms));
+    let elapsed = clock(Some(snapshot.elapsed));
+    let timer = format!("Elapsed {elapsed}   Reconnects {}", snapshot.reconnects);
+    line(frame, row(area, 0), local, MINT);
+    line(frame, row(area, 1), clean(&snapshot.status), TEXT);
+    line(frame, row(area, 2), latency, SKY);
+    line(frame, row(area, 3), timer, MUTED);
+}
+
+fn gauge(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let done = percent(snapshot.passed, snapshot.total);
+    let ratio = snapshot
+        .passed
+        .saturating_mul(100)
+        .checked_div(snapshot.total)
+        .unwrap_or_default()
+        .min(100);
+    let progress = format!("Progress {done}  ETA {}", clock(snapshot.eta));
+    let widget = Gauge::default()
+        .percent(u16::try_from(ratio).unwrap_or_default())
+        .gauge_style(Style::new().fg(MINT).bg(INK))
+        .label(progress);
+    frame.render_widget(widget, row(area, 0));
+}
+
+fn job(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    gauge(frame, area, snapshot);
+    let (count, total) = (snapshot.passed, snapshot.total);
+    let pass = format!("Passed {count}/{total}  Skipped {}", snapshot.matched);
+    let elapsed = clock(Some(snapshot.elapsed));
+    let receipts = format!("Accepted {}  Elapsed {elapsed}", snapshot.accepted);
+    let title = if snapshot.job.is_empty() {
+        "o Open image   i Path   e Settings".into()
+    } else {
+        format!("{}  {}", clean(&snapshot.author), clean(&snapshot.job))
+    };
+    board_status(frame, row(area, 1), snapshot);
+    line(frame, row(area, 2), pass, TEXT);
+    line(frame, row(area, 3), receipts, TEXT);
+    line(frame, row(area, 4), title, MINT);
+    line(frame, row(area, 5), clean(&snapshot.status), MUTED);
+}
+
+fn board_status(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let board = percent(snapshot.on_board, snapshot.total);
+    let (stale, tint) = if snapshot.synced {
+        ("", SKY)
+    } else {
+        (" stale", GOLD)
+    };
+    let live = format!(
+        "On board {board}{stale}  Unresolved {}",
+        snapshot.unresolved
+    );
+    line(frame, area, live, tint);
+}
+
+fn compute(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let (mut cpu, mut gpu, mut calibrated) = (0.0, 0.0, 0.0);
+    for node in snapshot.nodes.iter().filter(|node| node.connected) {
+        cpu += node.cpu_hps;
+        gpu += node.gpu_hps;
+        calibrated += node.profile.cpu_hps + node.profile.gpu_hps;
+    }
+    let measured = rate(calibrated);
+    let total = format!("Total {} H/s   Cal. {measured} H/s", rate(cpu + gpu));
+    let sources = format!("CPU {}   GPU {} H/s", rate(cpu), rate(gpu));
+    let capacity = if snapshot.estimated_ps > 0.0 {
+        format!("{:.2} px/s", snapshot.estimated_ps)
+    } else {
+        "--".into()
+    };
+    line(frame, row(area, 0), total, SKY);
+    line(frame, row(area, 1), sources, TEXT);
+    line(frame, row(area, 2), format!("Capacity {capacity}"), MUTED);
+    graph(frame, area, &snapshot.compute_history, SKY);
+}
+
+const fn middle(area: Rect, top: u16, bottom: u16) -> Rect {
+    let height = area.height.saturating_sub(top).saturating_sub(bottom);
+    Rect::new(area.x, area.y.saturating_add(top), area.width, height)
+}
+
+fn graph(frame: &mut Frame, area: Rect, history: &[u64], color: Color) {
+    let plot = middle(area, 3, 0);
+    if plot.is_empty() {
+        return;
+    }
+    if history.is_empty() {
+        line(frame, row(area, 3), "Waiting for samples", MUTED);
+        return;
+    }
+    let mut buffer = [0_u64; 60];
+    let width = usize::from(plot.width).min(60);
+    let Some(bins) = buffer.get_mut(..width) else {
+        return;
+    };
+    peaks(bins, history, plot.height);
+    let maximum = bins.iter().copied().max().unwrap_or_default().max(1);
+    let chart = Sparkline::default()
+        .style(color)
+        .data(bins.iter().copied())
+        .max(maximum);
+    frame.render_widget(chart, plot);
+}
+
+// A narrow plot retains the full interval, newest on the right. Ratatui scales
+// by 8 × height before normalization, so cap untrusted samples before rendering.
+fn peaks(bins: &mut [u64], history: &[u64], height: u16) {
+    let width = bins.len();
+    let Some(samples) = history.get(history.len().saturating_sub(60)..) else {
+        return;
+    };
+    let pad = 60_usize.saturating_sub(samples.len());
+    let limit = u64::MAX.div_euclid(u64::from(height).saturating_mul(8));
+    for (index, bin) in bins.iter_mut().enumerate() {
+        let low = index.saturating_mul(60).div_euclid(width);
+        let high = index.saturating_add(1).saturating_mul(60).div_euclid(width);
+        *bin = samples
+            .get(low.saturating_sub(pad)..high.saturating_sub(pad))
+            .and_then(|slice| slice.iter().max())
+            .copied()
+            .unwrap_or_default()
+            .min(limit);
+    }
+}
+
+fn latency(samples: [f64; 3]) -> String {
+    let [median, p95, p99] = samples;
+    if p99 <= 0.0 {
+        "--".into()
+    } else {
+        format!("{median:.1} / {p95:.1} / {p99:.1}")
+    }
+}
+
+fn network(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let speed = snapshot.requests_ps;
+    let queue = format!("p50/p95/p99   {speed:.1} req/s  Q {}", snapshot.queued);
+    let (errors, conflicts) = (snapshot.errors, snapshot.conflicts);
+    let failures = format!(
+        "Errors {errors}  Conflicts {conflicts}  Reconnects {}",
+        snapshot.reconnects
+    );
+    let lan = format!("LAN  {}", latency(snapshot.lan_ms));
+    let api = format!("API  {}", latency(snapshot.rtt_ms));
+    line(frame, row(area, 0), lan, SKY);
+    line(frame, row(area, 1), api, TEXT);
+    line(frame, row(area, 2), queue, MUTED);
+    line(frame, row(area, 3), failures, GOLD);
+}
+
+fn canvas(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let sync = if snapshot.synced { "Synced" } else { "Stale" };
+    let kind = if snapshot.dry_run || snapshot.dry_only {
+        "Simulated"
+    } else {
+        "Accepted"
+    };
+    let speed = format!("{kind} {:.2} px/s  {sync}", snapshot.accepted_ps);
+    let (width, height, bits) = (snapshot.width, snapshot.height, snapshot.bits);
+    let board = format!("{width}×{height}  {bits} bits  {} KiB", snapshot.kib);
+    line(frame, row(area, 0), speed, GOLD);
+    line(frame, row(area, 1), board, TEXT);
+    line(frame, row(area, 2), clean(&snapshot.endpoint), MUTED);
+    graph(frame, area, &snapshot.accepted_history, GOLD);
+}
+
+const WIDTHS: [Constraint; 7] = [
+    Constraint::Fill(1),
+    Constraint::Length(7),
+    Constraint::Length(7),
+    Constraint::Length(7),
+    Constraint::Length(7),
+    Constraint::Length(6),
+    Constraint::Length(4),
+];
+const COLUMNS: [&str; 7] = [
+    "Node / ID",
+    "State",
+    "CPU H/s",
+    "GPU H/s",
+    "Σ H/s",
+    "RTT ms",
+    "Free",
+];
+
+fn nodes(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
+    if snapshot.nodes.is_empty() {
+        line(frame, row(area, 0), "Waiting for node reports", MUTED);
+        return;
+    }
+    let detailed = area.height >= 5;
+    let visible = usize::from(area.height.saturating_sub(if detailed { 3 } else { 1 }));
+    let skip = state.node.saturating_add(1).saturating_sub(visible);
+    let reports = snapshot.nodes.iter().enumerate().skip(skip).take(visible);
+    let rows = reports.map(|(index, node)| node_row(node, index, state));
+    let heading = Row::new(COLUMNS).style(Style::new().fg(IRIS).bold());
+    frame.render_widget(Table::new(rows, WIDTHS).header(heading), area);
+    if detailed && let Some(node) = snapshot.nodes.get(state.node) {
+        details(frame, area, node);
+    }
+}
+
+const fn node_status(node: &Node) -> &'static str {
+    if !node.connected {
+        "offline"
+    } else if node.busy {
+        "busy"
+    } else {
+        "idle"
+    }
+}
+
+const fn node_style(node: &Node, index: usize, state: &State) -> Style {
+    if state.node == index && state.focus == 3 {
+        Style::new().bg(RULE).bold()
+    } else if node.connected {
+        Style::new().fg(TEXT)
+    } else {
+        Style::new().fg(MUTED)
+    }
+}
+
+fn node_row(node: &Node, index: usize, state: &State) -> Row<'static> {
+    let short: String = node.id.chars().take(6).collect();
+    let name = format!("{} {}", clean(&node.name), clean(&short));
+    let rtt = if node.rtt_ms > 0.0 {
+        format!("{:.1}", node.rtt_ms)
+    } else {
+        "--".into()
+    };
+    let total = rate(node.cpu_hps + node.gpu_hps);
+    let (cpu, gpu) = (rate(node.cpu_hps), rate(node.gpu_hps));
+    Row::new([
+        name,
+        node_status(node).into(),
+        cpu,
+        gpu,
+        total,
+        rtt,
+        node.capacity.to_string(),
+    ])
+    .style(node_style(node, index, state))
+}
+
+fn details(frame: &mut Frame, area: Rect, node: &Node) {
+    let profile = &node.profile;
+    let device = clean(&profile.device);
+    let (cpu, gpu) = (rate(profile.cpu_hps), rate(profile.gpu_hps));
+    let threads = profile.threads;
+    let description =
+        format!("{threads} threads • {device} • Calibrated CPU {cpu} / GPU {gpu} H/s");
+    let hint = profile.warning.as_deref().unwrap_or(&node.id);
+    let color = if profile.warning.is_some() {
+        GOLD
+    } else {
+        MUTED
+    };
+    let last = area.height.saturating_sub(1);
+    line(frame, row(area, last.saturating_sub(1)), description, SKY);
+    line(frame, row(area, last), clean(hint), color);
+}
+
+fn logs(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
+    let end = snapshot.logs.len().saturating_sub(state.log_offset);
+    let begin = end.saturating_sub(usize::from(area.height));
+    let Some(messages) = snapshot.logs.get(begin..end) else {
+        return;
+    };
+    if messages.is_empty() {
+        line(frame, row(area, 0), clean(&snapshot.status), MUTED);
+        return;
+    }
+    let lines: Vec<_> = messages
+        .iter()
+        .map(|message| Line::from(vec![Span::styled("│ ", RULE), Span::raw(clean(message))]))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}

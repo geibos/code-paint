@@ -1,0 +1,18 @@
+[package]
+name = "paint-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+fastrand = "2.5"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+model.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+model.workspace = true
+storage = { path = "../storage" }
+anyhow.workspace = true
+rand = "0.9"
+num-traits = "0.2"
+hdrhistogram = { version = "7.6", default-features = false }
+
+[lints]
+workspace = true

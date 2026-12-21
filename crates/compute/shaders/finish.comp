@@ -1,0 +1,24 @@
+#line 1
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= batch.y) return;
+    uint src = ((tid + 1u) * batch.x - 1u) * 128u;
+    uint64_t h[8];
+    init_hash(h, 32);
+    // Prefix the final block with the requested 32-byte output length.
+    uint64_t carry = 32ul;
+    for (uint k = 0; k < 8; k++) {
+        uint64_t m[16];
+        for (uint j = 0; j < 16; j++) {
+            uint64_t word = mem[src + 16 * k + j];
+            m[j] = carry | (word << 32);
+            carry = word >> 32;
+        }
+        compress(h, m, (k + 1) * 128, false);
+    }
+    uint64_t tail[16];
+    tail[0] = carry;
+    for (uint j = 1; j < 16; j++) tail[j] = 0ul;
+    compress(h, tail, 1028, true);
+    for (uint j = 0; j < 4; j++) words[4 * tid + j] = h[j];
+}

@@ -1,0 +1,108 @@
+#version 460 core
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Memory { uint64_t mem[]; };
+layout(location = 0) uniform uvec2 batch; // KiB per hash, number of hashes
+
+uint mulhi(uint a, uint b) {
+    uint hi, lo;
+    umulExtended(a, b, hi, lo);
+    return hi;
+}
+
+uint64_t rr(uint64_t x, uint n) {
+    return (x >> n) | (x << (64u - n));
+}
+
+uint64_t permute_lane(uint64_t v, uint lane) {
+    return packUint2x32(subgroupShuffle(unpackUint2x32(v), lane));
+}
+
+uint64_t plus_mul(uint64_t x, uint64_t y) {
+    return x + y + ((uint64_t(uint(x)) * uint64_t(uint(y))) << 1);
+}
+
+// Each of 32 invocations holds one column of a BLAKE2 row in registers.
+struct Quad { uint64_t a, b, c, d; };
+
+Quad gb(Quad v) {
+    v.a = plus_mul(v.a, v.b); v.d = rr(v.d ^ v.a, 32);
+    v.c = plus_mul(v.c, v.d); v.b = rr(v.b ^ v.c, 24);
+    v.a = plus_mul(v.a, v.b); v.d = rr(v.d ^ v.a, 16);
+    v.c = plus_mul(v.c, v.d); v.b = rr(v.b ^ v.c, 63);
+    return v;
+}
+
+Quad perm(Quad v, uint l) {
+    uint p = (l & 28) | ((l + 1) & 3), q = l ^ 2, r = (l & 28) | ((l + 3) & 3);
+    v = gb(v);
+    v.b = permute_lane(v.b, p); v.c = permute_lane(v.c, q); v.d = permute_lane(v.d, r);
+    v = gb(v);
+    v.b = permute_lane(v.b, r); v.c = permute_lane(v.c, q); v.d = permute_lane(v.d, p);
+    return v;
+}
+
+Quad exchange(Quad v, uint l) {
+    if ((l & 8) != 0) v = Quad(v.b, v.a, v.d, v.c);
+    if ((l & 16) != 0) v = Quad(v.c, v.d, v.a, v.b);
+    return v;
+}
+
+Quad transpose_block(Quad v, uint l) {
+    v = exchange(v, l);
+    uint i = (l & 25) | ((l & 2) << 1) | ((l & 4) >> 1);
+    v = Quad(permute_lane(v.a, i), permute_lane(v.b, i ^ 8),
+             permute_lane(v.c, i ^ 16), permute_lane(v.d, i ^ 24));
+    return exchange(v, l);
+}
+
+Quad apply_g(Quad x, uint l) {
+    Quad v = transpose_block(perm(transpose_block(perm(x, l), l), l), l);
+    return Quad(v.a ^ x.a, v.b ^ x.b, v.c ^ x.c, v.d ^ x.d);
+}
+
+void store_block(uint p, Quad v) {
+    mem[p] = v.a; mem[p + 4] = v.b; mem[p + 8] = v.c; mem[p + 12] = v.d;
+}
+
+Quad load_block(uint p) {
+    return Quad(mem[p], mem[p + 4], mem[p + 8], mem[p + 12]);
+}
+
+void main() {
+    uint l = gl_LocalInvocationIndex;
+    uint slot = (l / 4) * 16 + (l & 3);
+    uint p = gl_WorkGroupID.x * batch.x * 128u + slot;
+    Quad v = load_block(p + 128);
+    uint segment = batch.x / 4u;
+    for (uint slice = 0; slice < 4; slice++) {
+        // Address blocks have 128 words, but a slice may be shorter. The
+        // address counter restarts at one at the beginning of each slice.
+        for (uint start = 0; start < segment; start += 128u) {
+            Quad address = Quad(0ul, 0ul, 0ul, 0ul);
+            if (slice < 2u) {
+                address.a = slot == 2 ? slice : slot == 3 ? batch.x : 0u;
+                address.b = slot == 0 ? 1u : slot == 1 ? 2u : slot == 2 ? 1u + start / 128u : 0u;
+                address = apply_g(apply_g(address, l), l);
+            }
+            uint base = slice * segment + start;
+            for (uint j = base == 0 ? 2u : 0u; j < min(segment, 128u); j++) {
+                uint idx = base + j;
+                uint value;
+                if (slice < 2u) {
+                    uint64_t w = ((j & 8) != 0) ? (((j & 4) != 0) ? address.d : address.c)
+                                                 : (((j & 4) != 0) ? address.b : address.a);
+                    value = subgroupShuffle(uint(w), (j / 16) * 4 + (j & 3));
+                } else {
+                    value = subgroupShuffle(uint(v.a), 0u);
+                }
+                uint ref = idx - 2 - mulhi(idx - 1, mulhi(value, value));
+                Quad prev = load_block(p + 128 * ref);
+                v = apply_g(Quad(v.a ^ prev.a, v.b ^ prev.b, v.c ^ prev.c, v.d ^ prev.d), l);
+                store_block(p + idx * 128, v);
+            }
+        }
+    }
+}

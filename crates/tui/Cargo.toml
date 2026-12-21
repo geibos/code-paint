@@ -1,0 +1,17 @@
+[package]
+name = "paint-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+model.workspace = true
+tokio.workspace = true
+crossterm = "0.29"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
+tui-input = { version = "0.15.6", default-features = false, features = ["crossterm"] }
+
+[lints]
+workspace = true

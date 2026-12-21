@@ -1,0 +1,524 @@
+use std::sync::Arc;
+
+use anyhow::{Result, ensure};
+use crossterm::event::{Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers};
+use model::{Action, Board, Candidate, Phase, Preview, Request, Snapshot};
+use ratatui::{Terminal, backend::TestBackend, buffer::Cell, style::Color};
+use tokio::sync::{mpsc, watch};
+
+use super::{Session, input::State, render};
+
+struct Operator {
+    state: State,
+    snapshot: Snapshot,
+}
+
+struct Screen {
+    text: String,
+    colors: Vec<Color>,
+}
+
+impl Operator {
+    fn new(snapshot: Snapshot) -> Self {
+        Self {
+            state: State::new(&snapshot),
+            snapshot,
+        }
+    }
+
+    fn press(&mut self, code: Key) -> Option<Action> {
+        let event = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        self.state.event(&self.snapshot, event)
+    }
+
+    fn key(&mut self, letter: char) -> Option<Action> {
+        self.press(Key::Char(letter))
+    }
+
+    fn enter(&mut self, shortcut: char, text: &str) {
+        assert!(self.key(shortcut).is_none());
+        let paste = Event::Paste(text.into());
+        assert!(self.state.event(&self.snapshot, paste).is_none());
+        assert!(self.press(Key::Enter).is_none());
+    }
+
+    fn screen(&self, width: u16, height: u16) -> Result<Screen> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+        let _ = terminal.draw(|frame| render::draw(frame, &self.snapshot, &self.state))?;
+        let cells = terminal.backend().buffer().content();
+        Ok(Screen {
+            text: cells.iter().map(Cell::symbol).collect(),
+            colors: cells.iter().map(|cell| cell.fg).collect(),
+        })
+    }
+}
+
+fn tile(rgb: [u8; 3]) -> Board {
+    Board {
+        width: 1,
+        height: 1,
+        rgb: vec![rgb],
+        heat: None,
+    }
+}
+
+fn placement() -> Candidate {
+    Candidate {
+        x: 23,
+        y: 42,
+        matched: 2,
+        total: 7,
+        cost: 8.0,
+        background: tile([0, 0, 255]),
+        preview: tile([255, 0, 0]),
+    }
+}
+
+fn preview() -> Preview {
+    let request = Request {
+        path: "tree.png".into(),
+        ..Request::default()
+    };
+    let candidates = vec![
+        placement(),
+        Candidate {
+            x: 50,
+            ..placement()
+        },
+    ];
+    Preview {
+        request,
+        width: 3,
+        height: 4,
+        candidates,
+        heat_known: true,
+    }
+}
+
+fn live() -> Snapshot {
+    Snapshot {
+        coordinator: true,
+        phase: Phase::Ready,
+        author: "Artist".into(),
+        endpoint: "localhost".into(),
+        synced: true,
+        preview: Some(Arc::new(preview())),
+        ..Snapshot::default()
+    }
+}
+
+fn dry() -> Snapshot {
+    let mut snapshot = live();
+    snapshot.dry_run = true;
+    if let Some(preview) = snapshot.preview.as_mut() {
+        Arc::make_mut(preview).request.dry_run = true;
+    }
+    snapshot
+}
+
+#[test]
+fn live_cannot_start_by_enter_or_confirm_a_changed_target() {
+    let mut user = Operator::new(live());
+    assert!(user.press(Key::Enter).is_none());
+    assert!(user.key('s').is_none());
+    assert!(user.press(Key::Enter).is_none());
+    assert!(user.key('y').is_none());
+    assert!(user.key('s').is_none());
+    user.snapshot = live();
+    user.state.sync(&user.snapshot);
+    assert!(user.key('y').is_none());
+    assert!(user.key('s').is_none());
+    assert!(matches!(
+        user.key('y'),
+        Some(Action::Start {
+            candidate: 0,
+            confirmed: true,
+            replace: false
+        })
+    ));
+}
+
+#[test]
+fn yes_does_not_authorize_recovery_or_replacement() {
+    for (status, replace) in [("Resume: tree", false), ("New", true)] {
+        let snapshot = Snapshot {
+            resumable: true,
+            yes: true,
+            status: status.into(),
+            ..live()
+        };
+        let mut user = Operator::new(snapshot);
+        assert!(user.key('s').is_none());
+        assert!(
+            matches!(user.key('y'),Some(Action::Start{confirmed:true,replace:overwrite,..}) if overwrite==replace)
+        );
+    }
+}
+
+#[test]
+fn yes_only_bypasses_first_explicit_start_for_unchanged_target() {
+    let snapshot = Snapshot {
+        yes: true,
+        ..live()
+    };
+    let mut first = Operator::new(snapshot);
+    assert!(matches!(
+        first.key('s'),
+        Some(Action::Start {
+            candidate: 0,
+            confirmed: false,
+            replace: false,
+        })
+    ));
+}
+
+#[test]
+fn changed_placement_needs_confirmation_even_with_yes() {
+    let snapshot = Snapshot {
+        yes: true,
+        ..live()
+    };
+    let mut changed = Operator::new(snapshot);
+    assert!(changed.press(Key::Right).is_none());
+    assert!(changed.key('s').is_none());
+    assert!(matches!(
+        changed.key('y'),
+        Some(Action::Start {
+            candidate: 1,
+            confirmed: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn dry_only_prepares_without_live_and_keeps_zero_coordinates() {
+    let snapshot = Snapshot {
+        coordinator: true,
+        dry_only: true,
+        ..Snapshot::default()
+    };
+    let mut user = Operator::new(snapshot);
+    user.enter('i', "some file.png");
+    assert!(user.key('d').is_none());
+    user.enter('w', "10");
+    user.enter('h', "7");
+    user.enter('p', "0,0");
+    assert!(
+        matches!(user.press(Key::Enter),Some(Action::Prepare(draft)) if draft.dry_run
+        && draft.width.is_none() && draft.height==Some(7) && draft.position==Some((0,0))
+        && draft.path.to_str()==Some("some file.png"))
+    );
+}
+
+#[test]
+fn preview_cancel_and_dry_start_are_distinct() {
+    let mut cancel = Operator::new(dry());
+    assert!(matches!(
+        cancel.press(Key::Esc),
+        Some(Action::CancelPreview)
+    ));
+    let mut user = Operator::new(dry());
+    assert!(user.press(Key::Right).is_none());
+    assert!(matches!(
+        user.key('s'),
+        Some(Action::Start {
+            candidate: 1,
+            replace: false,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn compares_two_real_thumbnails_and_marks_simulation() -> Result<()> {
+    let screen = Operator::new(dry()).screen(100, 30)?;
+    ensure!(screen.text.contains("Dry Run"));
+    ensure!(screen.text.contains("23,42") && screen.text.contains("5 left"));
+    ensure!(screen.colors.contains(&Color::Rgb(255, 0, 0)));
+    ensure!(screen.colors.contains(&Color::Rgb(0, 0, 255)));
+    Ok(())
+}
+
+#[test]
+fn restored_job_does_not_require_or_display_new_author() -> Result<()> {
+    let snapshot = Snapshot {
+        resumable: true,
+        status: "Resume: review board · author OldName".into(),
+        author: String::new(),
+        ..live()
+    };
+    let mut user = Operator::new(snapshot);
+    ensure!(user.key('s').is_none());
+    let text = user.screen(80, 24)?.text;
+    ensure!(text.contains("OldName") && !text.contains("Not set"));
+    ensure!(matches!(
+        user.key('y'),
+        Some(Action::Start {
+            confirmed: true,
+            replace: false,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn worker_and_leader_conflict_block_job_commands() {
+    for coordinator in [false, true] {
+        let snapshot = Snapshot {
+            coordinator,
+            phase: Phase::Conflict,
+            ..live()
+        };
+        let mut user = Operator::new(snapshot);
+        for command in "onrpxtsy".chars() {
+            assert!(user.key(command).is_none());
+        }
+        assert_eq!(matches!(user.key('j'), Some(Action::Join)), coordinator);
+        assert!(matches!(user.key('q'), Some(Action::Quit)));
+    }
+}
+
+#[test]
+fn failed_start_leaves_an_escape_route_to_settings() {
+    let mut user = Operator::new(dry());
+    assert!(matches!(user.key('s'), Some(Action::Start { .. })));
+    user.snapshot.status = "Canvas is closed".into();
+    user.state.sync(&user.snapshot);
+    assert!(matches!(user.key('e'), Some(Action::CancelPreview)));
+}
+
+fn running() -> Snapshot {
+    Snapshot {
+        coordinator: true,
+        phase: Phase::Running,
+        total: 10,
+        passed: 7,
+        on_board: 3,
+        unresolved: 2,
+        dry_run: true,
+        ..Snapshot::default()
+    }
+}
+
+#[test]
+fn controller_keys_respect_phase_boundaries() {
+    let mut user = Operator::new(running());
+    assert!(matches!(user.key('p'), Some(Action::Pause)));
+    assert!(matches!(user.key('x'), Some(Action::Stop)));
+    assert!(user.key('r').is_none());
+    user.snapshot.phase = Phase::Stopped;
+    user.state.sync(&user.snapshot);
+    assert!(matches!(user.key('r'), Some(Action::Resume)));
+}
+
+#[test]
+fn finish_is_explicit_and_retry_requires_unresolved_pixels() {
+    let mut user = Operator::new(Snapshot {
+        coordinator: true,
+        phase: Phase::Finished,
+        ..Snapshot::default()
+    });
+    assert!(user.key('t').is_none());
+    user.snapshot.unresolved = 3;
+    assert!(matches!(user.key('t'), Some(Action::Retry)));
+    assert!(user.key('f').is_none());
+    assert!(user.press(Key::Enter).is_none());
+    assert!(user.key('f').is_none());
+    assert!(matches!(user.key('y'), Some(Action::Finish)));
+}
+
+#[test]
+fn browse_cancel_and_typed_path_do_not_start_work() -> Result<()> {
+    let mut user = Operator::new(Snapshot {
+        coordinator: true,
+        ..Snapshot::default()
+    });
+    ensure!(user.key('o').is_none());
+    ensure!(user.screen(80, 24)?.text.contains("PNG / JPEG"));
+    ensure!(user.press(Key::Esc).is_none());
+    ensure!(user.screen(80, 24)?.text.contains("Event log"));
+    ensure!(user.key('o').is_none());
+    user.enter('i', "file name.jpg");
+    ensure!(user.screen(80, 24)?.text.contains("file name.jpg"));
+    ensure!(
+        matches!(user.press(Key::Enter),Some(Action::Prepare(draft)) if draft.path.to_str()==Some("file name.jpg"))
+    );
+    Ok(())
+}
+
+#[test]
+fn worker_hides_canvas_and_blocks_new_jobs() -> Result<()> {
+    let mut user = Operator::new(Snapshot {
+        status: "Searching for coordinator".into(),
+        ..Snapshot::default()
+    });
+    ensure!(user.key('o').is_none());
+    let text = user.screen(90, 26)?.text;
+    ensure!(text.contains("Worker") && text.contains("Searching for coordinator"));
+    ensure!(!text.contains("Canvas") && !text.contains("Open image"));
+    Ok(())
+}
+
+#[test]
+fn compact_compare_switches_to_background_without_publishing() -> Result<()> {
+    let mut user = Operator::new(dry());
+    ensure!(user.screen(50, 15)?.colors.contains(&Color::Rgb(255, 0, 0)));
+    ensure!(user.key('b').is_none());
+    let comparison = user.screen(50, 15)?;
+    ensure!(comparison.colors.contains(&Color::Rgb(0, 0, 255)));
+    ensure!(!comparison.colors.contains(&Color::Rgb(255, 0, 0)));
+    Ok(())
+}
+
+#[test]
+fn rates_and_latency_are_visible_without_expanding_panels() -> Result<()> {
+    let mut snapshot = running();
+    snapshot.compute_history = vec![2, 6, 3];
+    snapshot.accepted_history = vec![1, 2, 0];
+    snapshot.lan_ms = [1.0, 3.0, 5.0];
+    snapshot.rtt_ms = [10.0, 20.0, 42.0];
+    snapshot.accepted_ps = 1.5;
+    snapshot.logs.push("Recovered connection".into());
+    let screen = Operator::new(snapshot).screen(100, 28)?;
+    ensure!(screen.text.contains("1.0 / 3.0 / 5.0"));
+    ensure!(screen.text.contains("10.0 / 20.0 / 42.0"));
+    ensure!(screen.text.contains("Simulated 1.50 px/s"));
+    ensure!(screen.text.contains("Recovered connection") && screen.text.contains('█'));
+    Ok(())
+}
+
+#[test]
+fn ready_does_not_turn_nickname_text_into_live_shortcuts() {
+    for skip in [false, true] {
+        let mut user = Operator::new(Snapshot {
+            yes: skip,
+            phase: Phase::Preparing,
+            preview: None,
+            ..live()
+        });
+        assert!(user.key('n').is_none());
+        user.snapshot = Snapshot {
+            yes: skip,
+            ..live()
+        };
+        user.state.sync(&user.snapshot);
+        assert!(user.key('s').is_none());
+        assert!(user.key('y').is_none());
+        assert!(matches!(user.press(Key::Enter),Some(Action::SetName(name)) if name=="Artistsy"));
+    }
+}
+
+#[test]
+fn explicit_name_change_must_reach_engine_before_start() {
+    let mut user = Operator::new(Snapshot {
+        yes: true,
+        ..live()
+    });
+    assert!(user.key('n').is_none());
+    assert!(user.key('a').is_none());
+    assert!(matches!(user.press(Key::Enter), Some(Action::SetName(_))));
+    assert!(user.key('s').is_none());
+    assert!(user.key('y').is_none());
+    user.snapshot.author = "Artista".into();
+    user.state.sync(&user.snapshot);
+    assert!(user.key('s').is_none());
+    assert!(matches!(
+        user.key('y'),
+        Some(Action::Start {
+            confirmed: true,
+            ..
+        })
+    ));
+}
+
+fn event(code: Key) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+#[test]
+fn full_queue_keeps_preview_cancellation_retryable() {
+    for cancel in [Key::Esc, Key::Char('e')] {
+        let (_sender, view) = watch::channel(live());
+        let (commands, mut received) = mpsc::channel(1);
+        assert!(commands.try_send(Action::Calibrate).is_ok());
+        let mut session = Session::new(view, commands);
+        assert!(!session.dispatch(event(cancel)));
+        assert!(matches!(received.try_recv(), Ok(Action::Calibrate)));
+        session.state.sync(&session.snapshot);
+        assert!(!session.dispatch(event(cancel)));
+        assert!(matches!(received.try_recv(), Ok(Action::CancelPreview)));
+    }
+}
+
+#[test]
+fn tiny_terminal_does_not_interpret_typing_as_quit() {
+    let (_sender, view) = watch::channel(live());
+    let (commands, mut received) = mpsc::channel(2);
+    let mut session = Session::new(view, commands);
+    assert!(!session.dispatch(event(Key::Char('n'))));
+    session.small = true;
+    assert!(!session.dispatch(event(Key::Char('q'))));
+    let mut quit = KeyEvent::new(Key::Char('c'), KeyModifiers::CONTROL);
+    quit.kind = KeyEventKind::Release;
+    assert!(!session.dispatch(Event::Key(quit)));
+    quit.kind = KeyEventKind::Press;
+    assert!(session.dispatch(Event::Key(quit)));
+    assert!(matches!(received.try_recv(), Ok(Action::Quit)));
+}
+
+#[test]
+fn author_change_during_poll_invalidates_approval() {
+    let (sender, view) = watch::channel(live());
+    let (commands, mut received) = mpsc::channel(1);
+    let mut session = Session::new(view, commands);
+    assert!(!session.dispatch(event(Key::Char('s'))));
+    sender.send_modify(|snapshot| snapshot.author = "Different".into());
+    assert!(!session.dispatch(event(Key::Char('y'))));
+    assert!(received.try_recv().is_err());
+}
+
+#[test]
+fn new_target_during_poll_cannot_use_the_previous_previews_yes() {
+    let snapshot = Snapshot {
+        yes: true,
+        ..live()
+    };
+    let (sender, view) = watch::channel(snapshot);
+    let (commands, mut received) = mpsc::channel(1);
+    let mut session = Session::new(view, commands);
+    sender.send_modify(|active| active.preview = live().preview);
+    assert!(!session.dispatch(event(Key::Char('s'))));
+    assert!(received.try_recv().is_err());
+}
+
+#[test]
+fn stale_or_disabled_confirmation_must_be_reopened() {
+    let mut user = Operator::new(live());
+    assert!(user.key('s').is_none());
+    user.snapshot.author = "Other".into();
+    user.state.sync(&user.snapshot);
+    assert!(user.key('y').is_none());
+    assert!(user.key('s').is_none());
+    user.snapshot.dry_only = true;
+    user.state.sync(&user.snapshot);
+    user.snapshot.dry_only = false;
+    user.state.sync(&user.snapshot);
+    assert!(user.key('y').is_none());
+}
+
+#[test]
+fn compact_resize_preserves_distinct_progress_and_stale_board() -> Result<()> {
+    let user = Operator::new(running());
+    for (width, height) in [(80, 24), (54, 17), (136, 40)] {
+        let text = user.screen(width, height)?.text;
+        ensure!(text.contains("70%") && text.contains("30%"), "{text}");
+        ensure!(
+            text.contains("stale") && text.contains("Unresolved 2"),
+            "{text}"
+        );
+        ensure!(text.contains("Dry Run") && text.contains("ETA --"));
+    }
+    Ok(())
+}

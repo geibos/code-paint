@@ -1,0 +1,73 @@
+syntax = "proto3";
+package paint.lan;
+
+service Cluster {
+  // The worker sends Hello first. The coordinator's Hello opens a fresh session.
+  rpc Join(stream Frame) returns (stream Frame);
+  // Conflict-only notification; never joins or receives work.
+  rpc Report(Split) returns (Ack);
+}
+
+message Split { uint32 version = 1; string reporter = 2; }
+message Ack {}
+
+message Frame {
+  uint32 version = 1;
+  string session = 2;
+  oneof payload {
+    Peer hello = 3;
+    Assignment assign = 4;
+    Results results = 5;
+    Peer stats = 6;
+    uint64 ping = 7;
+    uint64 pong = 8;
+    bool cancel = 9;
+  }
+}
+
+message Peer {
+  string id = 1;
+  string name = 2;
+  uint32 threads = 3;
+  bool gpu = 4;
+  double calibrated_cpu = 5;
+  double calibrated_gpu = 6;
+  string device = 7;
+  string fingerprint = 8;
+  optional string warning = 9;
+  double cpu_hps = 10;
+  double gpu_hps = 11;
+  bool busy = 12;
+  uint32 capacity = 13;
+}
+
+message Assignment {
+  uint64 lease = 1;
+  uint32 ttl_ms = 2;
+  repeated Item items = 3;
+}
+
+message Item {
+  uint64 generation = 1;
+  uint64 id = 2;
+  uint32 x = 3;
+  uint32 y = 4;
+  bytes rgb = 5;
+  bytes epoch = 6;
+  uint32 bits = 7;
+  uint32 kib = 8;
+  uint64 start = 9;
+  uint32 attempts = 10;
+}
+
+message Results {
+  uint64 lease = 1;
+  repeated Computed items = 2;
+}
+
+message Computed {
+  uint64 generation = 1;
+  uint64 id = 2;
+  optional uint64 nonce = 3;
+  uint32 hashes = 4;
+}
