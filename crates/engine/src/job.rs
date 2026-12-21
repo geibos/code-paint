@@ -1,7 +1,7 @@
 use crate::placement::Placement;
 use anyhow::{Context as _, Result, ensure};
 use model::{BatchKey, Board, Challenge, Outcome, Pixel, Snapshot, Work};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem;
 use storage::{Checkpoint, Mark};
 
@@ -114,6 +114,8 @@ pub struct Job {
     positions: Placement,
     generation: u64,
     fetch_queue: VecDeque<usize>,
+    deferred: BTreeSet<usize>,
+    exhausted_slices: Vec<usize>,
     ready: VecDeque<Portion>,
     leased: BTreeMap<BatchKey, Lease>,
     next_id: u64,
@@ -155,6 +157,8 @@ impl Job {
             positions,
             generation: rand::random(),
             fetch_queue: VecDeque::new(),
+            deferred: BTreeSet::new(),
+            exhausted_slices: Vec::new(),
             ready: VecDeque::new(),
             leased: BTreeMap::new(),
             next_id: 0,
@@ -234,7 +238,7 @@ impl Job {
         self.leased.values().map(|lease| lease.portions.len()).sum()
     }
 
-    /// Remaining targets not yet checked for a match or sent for pricing.
+    /// Targets eligible to check for a match or send for pricing now.
     #[must_use]
     pub fn unpriced(&self) -> usize {
         self.fetch_queue.len()
@@ -252,10 +256,28 @@ impl Job {
         self.ready.front().map(Portion::cost)
     }
 
+    /// Rejected writes awaiting a confirmed board and replay of queued updates.
+    #[must_use]
+    pub fn deferred(&self) -> usize {
+        self.deferred.len()
+    }
+
+    /// Whether waiting for the next refresh would stall the entire remaining pass.
+    #[must_use]
+    pub fn only_deferred(&self) -> bool {
+        !self.deferred.is_empty() && self.deferred() == self.remaining()
+    }
+
     /// No work remains except explicit retries.
     #[must_use]
     pub const fn complete(&self) -> bool {
-        self.passed().saturating_add(self.unresolved) == self.points.len()
+        self.remaining() == 0
+    }
+
+    const fn remaining(&self) -> usize {
+        self.points
+            .len()
+            .saturating_sub(self.passed().saturating_add(self.unresolved))
     }
 
     const fn passed(&self) -> usize {
@@ -269,7 +291,10 @@ impl Job {
         view.accepted = self.accepted;
         view.on_board = self.on_board;
         view.unresolved = self.unresolved;
-        view.queued = self.fetch_queue.len().saturating_add(self.ready.len());
+        view.queued = self
+            .unpriced()
+            .saturating_add(self.available())
+            .saturating_add(self.deferred());
     }
 
     /// Update the visible board without undoing a successful pass.
@@ -282,7 +307,7 @@ impl Job {
             && point.matching != matched
         {
             point.matching = matched;
-            if matched && point.mark == Mark::Open {
+            if matched && point.mark == Mark::Open && !self.deferred.contains(&index) {
                 self.retire_ready(index);
             }
             self.on_board = if matched {
@@ -292,6 +317,7 @@ impl Job {
             };
         }
     }
+
     // Remove a priced match before the scheduler divides the backlog into shares.
     // Leased and in-flight points are reconciled by their own completion paths.
     fn retire_ready(&mut self, index: usize) {
@@ -301,16 +327,19 @@ impl Job {
         }
     }
 
-    /// Whether to skip work that already matches on the current snapshot.
+    /// Skip stale work and retire matches only when the point is eligible.
     pub fn skip_matching(&mut self, index: usize) -> bool {
-        let matched = self
-            .points
-            .get(index)
-            .is_some_and(|point| point.matching && point.mark == Mark::Open);
-        if matched {
-            self.transition(index, Mark::Matched);
+        let Some(point) = self.points.get(index) else {
+            return true;
+        };
+        if point.mark != Mark::Open || self.deferred.contains(&index) {
+            return true;
         }
-        matched
+        if !point.matching {
+            return false;
+        }
+        self.transition(index, Mark::Matched);
+        true
     }
     /// Examine at most `limit` targets. A concurrent match needs a journal slot
     /// instead of a price, so it consumes the same admission budget.
@@ -535,20 +564,46 @@ impl Job {
             work.start = next;
             self.ready.push_back(portion);
         } else {
+            // A final slice may complete during a board read, before WS replay.
+            self.exhausted_slices.push(index);
             self.transition(index, Mark::Unresolved);
         }
     }
-    /// Re-price an explicit conflict, subject to a finite per-pixel budget.
+
+    /// Charge a rejected POST once and quarantine the point until reconciliation.
     pub fn conflict(&mut self, index: usize) {
         let Some(point) = self.points.get_mut(index) else {
             return;
         };
+        if point.mark != Mark::Pending {
+            return;
+        }
         point.conflicts = point.conflicts.saturating_add(1);
         if !point.exhausted() {
-            self.fetch_queue.push_back(index);
+            let _ = self.deferred.insert(index);
         }
+        // Persist the budget, not the quarantine: restore already reads a fresh board.
         self.transition(index, Mark::Open);
     }
+
+    /// After applying a fresh snapshot and replaying updates, reprice only misses.
+    pub fn release_deferred(&mut self) {
+        for index in mem::take(&mut self.exhausted_slices) {
+            if self
+                .points
+                .get(index)
+                .is_some_and(|point| point.mark == Mark::Unresolved && point.matching)
+            {
+                self.transition(index, Mark::Matched);
+            }
+        }
+        for index in mem::take(&mut self.deferred) {
+            if !self.skip_matching(index) {
+                self.fetch_queue.push_back(index);
+            }
+        }
+    }
+
     /// Update pass counters and stage the journal transition for the next transaction.
     pub fn transition(&mut self, index: usize, next: Mark) {
         let Some(point) = self.points.get_mut(index) else {
@@ -621,6 +676,7 @@ impl Job {
     }
     /// User-initiated pass over unresolved points only.
     pub fn retry(&mut self) {
+        self.exhausted_slices.clear();
         self.generation = rand::random();
         self.next_id = 0;
         for index in 0..self.points.len() {

@@ -808,6 +808,20 @@ fn compact_live_review_names_the_choice_and_defaults_to_no() -> Result<()> {
 }
 
 #[test]
+fn board_refresh_names_the_trigger_and_stage() -> Result<()> {
+    let mut view = live();
+    view.preview = None;
+    view.synced = false;
+    view.phase = Phase::Running;
+    view.sync_detail = "timer: drain".into();
+    view.refreshes = 12;
+    let screen = Operator::new(view).screen(160, 46)?;
+    ensure!(screen.text.contains("timer: drain"), "missing sync cause");
+    ensure!(screen.text.contains("Reads 12"), "missing snapshot count");
+    Ok(())
+}
+
+#[test]
 fn wide_dashboard_draws_both_minute_graphs_to_the_right_border() -> Result<()> {
     let mut snapshot = running();
     snapshot.compute_history = vec![3; 60];

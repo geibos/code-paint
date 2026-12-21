@@ -270,6 +270,9 @@ impl Runtime {
         self.view.accepted_ps = 0.0;
         self.view.errors = 0;
         self.view.conflicts = 0;
+        self.view.refreshes = 0;
+        self.view.sync_detail.clear();
+        self.view.deferred = 0;
         self.view.reconnects = 0;
         self.invalid = 0;
         self.retries = 0;

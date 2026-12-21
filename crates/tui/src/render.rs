@@ -473,8 +473,18 @@ fn network(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     line(frame, row(area, 3), failures, GOLD);
 }
 
+fn sync_status(snapshot: &Snapshot) -> &str {
+    if snapshot.synced {
+        "Synced"
+    } else if snapshot.phase == Phase::Running && !snapshot.sync_detail.is_empty() {
+        &snapshot.sync_detail
+    } else {
+        "Stale"
+    }
+}
+
 fn canvas(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
-    let sync = if snapshot.synced { "Synced" } else { "Stale" };
+    let sync = sync_status(snapshot);
     let kind = if snapshot.dry_run || snapshot.dry_only {
         "Simulated"
     } else {
@@ -483,8 +493,12 @@ fn canvas(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     let speed = format!("{kind} {:.2} px/s  {sync}", snapshot.accepted_ps);
     let (width, height, bits) = (snapshot.width, snapshot.height, snapshot.bits);
     let board = format!("{width}×{height}  {bits} bits  {} KiB", snapshot.kib);
+    let reads = format!(
+        "Reads {}  Deferred {}",
+        snapshot.refreshes, snapshot.deferred
+    );
     line(frame, row(area, 0), speed, GOLD);
-    line(frame, row(area, 1), board, TEXT);
+    line(frame, row(area, 1), format!("{board}  {reads}"), TEXT);
     line(frame, row(area, 2), clean(&snapshot.endpoint), MUTED);
     graph(frame, area, &snapshot.accepted_history, GOLD);
 }

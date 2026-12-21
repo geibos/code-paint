@@ -3,10 +3,11 @@ use anyhow::Result;
 #[cfg(target_os = "macos")]
 use keepawake::{Builder, KeepAwake};
 use model::Phase;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::{
     sync::{mpsc, watch},
     task,
+    time::timeout,
 };
 #[cfg(target_os = "linux")]
 use zbus::{Connection, wire::OwnedFd};
@@ -14,12 +15,9 @@ use zbus::{Connection, wire::OwnedFd};
 #[cfg(test)]
 mod tests;
 
-const WORKER_GRACE: Duration = Duration::from_secs(3);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Demand {
     Hold,
-    BetweenBatches,
     Release,
 }
 
@@ -37,6 +35,7 @@ pub(crate) const fn hold(phase: Phase) -> Demand {
 }
 
 const REASON: &str = "code-paint: active canvas job";
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn acquire() -> Result<KeepAwake> {
@@ -52,7 +51,6 @@ pub(crate) async fn acquire() -> Result<KeepAwake> {
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn acquire() -> Result<OwnedFd> {
-    use tokio::time::timeout;
     let request = async {
         let system = Connection::system().await?;
         let response = system
@@ -69,19 +67,35 @@ pub(crate) async fn acquire() -> Result<OwnedFd> {
     timeout(Duration::from_secs(3), request).await?
 }
 
+async fn wait_for_hold(demand: &mut watch::Receiver<Demand>) -> bool {
+    // wait_for can still match the last Hold after the sender has gone.
+    demand
+        .wait_for(|state| *state == Demand::Hold)
+        .await
+        .is_ok()
+        && demand.has_changed().is_ok()
+}
+
 // A single owner serializes slow OS requests. If a pause arrives while acquiring,
 // wait_for sees the latest demand before retaining the assertion.
-async fn manage(mut demand: watch::Receiver<Demand>, warnings: mpsc::Sender<String>) {
-    while demand.changed().await.is_ok() {
-        if *demand.borrow_and_update() != Demand::Hold {
-            continue;
-        }
-        match acquire().await {
+async fn manage<Guard>(
+    mut demand: watch::Receiver<Demand>,
+    warnings: mpsc::Sender<String>,
+    mut request: impl AsyncFnMut() -> Result<Guard>,
+) {
+    let mut retrying = false;
+    while wait_for_hold(&mut demand).await {
+        match request().await {
             Ok(_guard) => {
                 let _ = demand.wait_for(|state| *state == Demand::Release).await;
+                retrying = false;
             }
             Err(reason) => {
-                let _ = warnings.try_send(format!("Idle sleep protection unavailable: {reason}"));
+                if !retrying && matches!(demand.has_changed(), Ok(false)) {
+                    let warning = format!("Idle sleep protection unavailable: {reason}");
+                    let _ = warnings.try_send(warning);
+                }
+                retrying = timeout(RETRY_DELAY, demand.changed()).await.is_err();
             }
         }
     }
@@ -89,45 +103,31 @@ async fn manage(mut demand: watch::Receiver<Demand>, warnings: mpsc::Sender<Stri
 
 #[derive(Default)]
 pub(crate) struct Inhibitor {
-    active: Option<Instant>,
     control: Option<watch::Sender<Demand>>,
     warnings: Option<mpsc::Receiver<String>>,
 }
 
 impl Inhibitor {
     fn start(&mut self) {
-        if self.control.is_none() {
-            let (control, commands) = watch::channel(Demand::Release);
-            let (sender, warnings) = mpsc::channel(1);
-            self.warnings = Some(warnings);
-            self.control = Some(control);
-            let _owner = task::spawn(manage(commands, sender));
-        }
-        if let Some(control) = &self.control {
-            let _ = control.send_replace(Demand::Hold);
-        }
+        let (control, commands) = watch::channel(Demand::Release);
+        let (sender, warnings) = mpsc::channel(1);
+        self.warnings = Some(warnings);
+        self.control = Some(control);
+        // Detached by design: dropping the sole sender shuts down the owner.
+        let _owner = task::spawn(manage(commands, sender, acquire));
     }
 
     pub(crate) fn release(&mut self) {
-        if self.active.take().is_some()
-            && let Some(control) = &self.control
-        {
-            let _ = control.send_replace(Demand::Release);
-        }
+        let _ = self.update(Demand::Release);
     }
 
     pub(crate) fn update(&mut self, demand: Demand) -> Option<String> {
-        let in_grace = self
-            .active
-            .is_some_and(|last| last.elapsed() < WORKER_GRACE);
-        match demand {
-            Demand::Hold => {
-                if self.active.replace(Instant::now()).is_none() {
-                    self.start();
-                }
-            }
-            Demand::BetweenBatches if in_grace => (),
-            Demand::BetweenBatches | Demand::Release => self.release(),
+        if demand == Demand::Hold && self.control.is_none() {
+            self.start();
+        }
+        let control = self.control.as_ref()?;
+        if *control.borrow() != demand {
+            let _ = control.send_replace(demand);
         }
         self.warnings.as_mut()?.try_recv().ok()
     }

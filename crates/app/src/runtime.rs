@@ -5,7 +5,7 @@ use crate::{
     executor::{Completion, Executor},
     network::{Flights, MAX_BATCH},
     paint::{Journal, Pipeline},
-    power::{self, Demand, Inhibitor},
+    power::{self, Inhibitor},
     prepare::Prepared,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -246,7 +246,7 @@ impl Runtime {
             self.log(warning);
         }
         self.ready();
-        self.refresh_demand();
+        self.follow_coordinator();
         self.advertise();
     }
     fn ready(&mut self) {
@@ -399,14 +399,7 @@ impl Runtime {
     }
 
     fn power_state(&mut self) {
-        let demand = if !self.view.coordinator
-            && matches!(self.view.phase, Phase::Idle | Phase::Running)
-            && self.deadlines.is_empty()
-        {
-            Demand::BetweenBatches
-        } else {
-            power::hold(self.view.phase)
-        };
+        let demand = power::hold(self.view.phase);
         if let Some(problem) = self.power.update(demand) {
             self.log(problem);
         }

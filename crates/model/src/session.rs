@@ -99,6 +99,12 @@ pub struct Snapshot {
     pub kib: u32,
     /// Whether the local canvas copy is synchronized.
     pub synced: bool,
+    /// Cause and stage of a coordinator refresh, blank when not refreshing.
+    pub sync_detail: String,
+    /// Board snapshots requested during this pass, including the initial read.
+    pub refreshes: u64,
+    /// Conflicting targets waiting to be checked on a fresh board.
+    pub deferred: usize,
     /// Canvas round-trip times in milliseconds at p50, p95 and p99.
     pub rtt_ms: [f64; 3],
     /// LAN round-trip times in milliseconds at p50, p95 and p99.

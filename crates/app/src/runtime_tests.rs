@@ -139,6 +139,25 @@ async fn recalibration_withdraws_capacity_until_the_executor_is_available() {
     assert!(!app.local_node.busy, "calibration is not an active lease");
 }
 
+#[tokio::test]
+async fn calibration_preserves_an_active_pass_even_without_an_assignment() {
+    let mut app = connected_worker();
+    app.calibrate(None).expect("calibration");
+    app.network(cluster::Event::Stats(Node {
+        id: "coordinator".into(),
+        job_active: true,
+        ..Node::default()
+    }))
+    .expect("active pass");
+    let done = timeout(Duration::from_secs(5), app.executor.events.recv())
+        .await
+        .expect("deadline")
+        .expect("profile");
+    app.completed(done).expect("calibrated");
+    assert_eq!(app.view.phase, Phase::Running, "keep sleep protection");
+    assert!(!app.local_node.busy, "no fabricated assignment");
+}
+
 fn saved_portrait() -> Checkpoint {
     let request = Request {
         path: "portrait.png".into(),

@@ -172,6 +172,88 @@ async fn receipt_wakes_a_stalled_publisher_and_stops_on_limit() -> Result<()> {
     Ok(())
 }
 
+type LivePair = (Runtime, mpsc::Sender<Update>);
+
+fn live_pair() -> Result<LivePair> {
+    let mut app = open_pair()?;
+    let (sender, receiver) = mpsc::channel(8);
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    pipe.feed = Feed::new(receiver);
+    let mut board = matching_first();
+    board.rgb.fill([0; 3]);
+    pipe.feed.install(board);
+    app.synchronize()?;
+    ensure!(app.view.synced, "initial read completed");
+    Ok((app, sender))
+}
+
+#[tokio::test]
+async fn one_conflict_does_not_freeze_its_neighbour() -> Result<()> {
+    let (mut app, _stream) = live_pair()?;
+    let first = submission(&app, 0)?;
+    app.job
+        .as_mut()
+        .context("job")?
+        .transition(0, Mark::Pending);
+    app.receipt(first, Ok(Reply::Conflict))?;
+    app.synchronize()?;
+    ensure!(app.view.synced, "do not reload on one conflict");
+    let job = app.job.as_mut().context("job")?;
+    ensure!(job.pending() == 0 && job.deferred() == 1, "quarantine");
+    ensure!(job.fetch(2).is_empty(), "no retry before a fresh board");
+    let other = submission(&app, 1)?;
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    ensure!(pipe.requests.is_empty(), "no global read");
+    pipe.verified.push_back(other);
+    app.advance()?;
+    let ready = app.pipeline.as_ref().context("pipeline")?;
+    ensure!(ready.logging.len() == 1, "neighbour can still publish");
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflict_tail_refreshes_once_and_skips_a_new_match() -> Result<()> {
+    let (mut app, _stream) = live_pair()?;
+    for index in 0..2 {
+        let job = app.job.as_mut().context("job")?;
+        job.transition(index, Mark::Pending);
+        app.receipt(submission(&app, index)?, Ok(Reply::Conflict))?;
+    }
+    app.synchronize()?;
+    app.synchronize()?;
+    ensure!(!app.view.synced, "refresh the tail");
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    ensure!(pipe.requests.len() == 1, "single coalesced refresh");
+    pipe.feed.install(matching_first());
+    app.synchronize()?;
+    let job = app.job.as_mut().context("job")?;
+    ensure!(job.deferred() == 0 && job.fetch(2) == [1], "reprice once");
+    Ok(())
+}
+
+#[tokio::test]
+async fn soft_refresh_supplies_compute_but_does_not_start_a_post() -> Result<()> {
+    let (mut app, _stream) = live_pair()?;
+    app.local_node.profile.threads = 1;
+    app.local_node.capacity = 4;
+    app.advertise();
+    let first = submission(&app, 0)?;
+    let other = submission(&app, 1)?;
+    let job = app.job.as_mut().context("job")?;
+    job.offer(0, first.work.challenge);
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    pipe.approved.push_back(other);
+    pipe.feed.request_refresh();
+    app.tick()?;
+    ensure!(!app.view.synced, "read in progress");
+    ensure!(app.local_node.inflight == 1, "priced work issued");
+    let waiting = app.pipeline.as_ref().context("pipeline")?;
+    ensure!(waiting.writes.is_empty(), "no POST");
+    ensure!(waiting.approved.len() == 1, "retain the proof");
+    app.cancel_leases();
+    Ok(())
+}
+
 fn ready_pair() -> Result<Runtime> {
     let mut app = open_pair()?;
     let first = submission(&app, 0)?;

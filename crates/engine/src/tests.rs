@@ -1,6 +1,6 @@
 use crate::{Job, Solution};
 use anyhow::{Result, ensure};
-use model::{BatchKey, Board, Challenge, Outcome, Pixel, Work};
+use model::{BatchKey, Board, Challenge, Outcome, Pixel, Snapshot, Work};
 use storage::{Checkpoint, Mark};
 
 fn board() -> Board {
@@ -398,13 +398,175 @@ fn revoked_leases_stop_after_repeated_disconnects() {
 }
 
 #[test]
+fn conflict_blocks_repricing_but_not_a_sibling_lease() {
+    let (mut job, first, second) = sibling_leases();
+    let reply = answer_for(first);
+    let proof = candidate(&mut job, "one", reply).expect("first solution");
+    job.intent_logged(proof.index);
+    job.conflict(proof.index);
+    assert_eq!(job.pending(), 0, "the rejected POST no longer blocks sync");
+    assert!(job.fetch(2).is_empty(), "wait for a confirmed snapshot");
+    assert!(!job.only_deferred(), "a sibling is still computing");
+    job.offer(proof.index, CHALLENGE);
+    assert_eq!(job.available(), 0, "ignore a stale quote during quarantine");
+    assert!(
+        candidate(&mut job, "one", reply).is_none(),
+        "the rejected proof cannot be replayed"
+    );
+    assert!(
+        candidate(&mut job, "one", answer_for(second)).is_some(),
+        "the sibling can finish before reconciliation"
+    );
+}
+
+fn conflict_with_pending_sibling() -> (Job, Pixel) {
+    let (mut job, first, second) = sibling_leases();
+    for work in [first, second] {
+        let proof = candidate(&mut job, "one", answer_for(work)).expect("solution");
+        job.intent_logged(proof.index);
+    }
+    job.observe(first.pixel);
+    job.conflict(0);
+    (job, second.pixel)
+}
+
+#[test]
+fn conflict_group_counts_each_pending_receipt_once() {
+    let (mut job, _) = conflict_with_pending_sibling();
+    job.conflict(0);
+    assert_eq!(job.deferred(), 1, "one rejected request");
+    assert!(!job.only_deferred(), "a second receipt is outstanding");
+    job.conflict(1);
+    let budget = Mark::Budget {
+        slices: 1,
+        conflicts: 1,
+        revoked: 0,
+    };
+    assert_eq!(job.changes(), [(0, budget), (1, budget)], "charge once");
+    assert!(job.only_deferred(), "refresh the tail without waiting");
+    assert!(!job.complete(), "both pixels still need reconciliation");
+    let mut view = Snapshot::default();
+    job.report(&mut view);
+    assert_eq!(view.queued, 2, "quarantined points remain outstanding");
+    assert_eq!(job.unpriced(), 0, "no prices before reconciliation");
+}
+
+fn replayed_pair() -> Job {
+    let (mut job, second) = conflict_with_pending_sibling();
+    job.conflict(1);
+    let _budgets = job.changes();
+    job.observe(second);
+    job.observe(Pixel::default());
+    job.release_deferred();
+    job.release_deferred();
+    job.observe(Pixel {
+        rgb: [0; 3],
+        ..second
+    });
+    job
+}
+
+#[test]
+fn conflict_group_uses_replayed_colors_and_reprices_each_miss_once() {
+    let mut job = replayed_pair();
+    let mut view = Snapshot::default();
+    job.report(&mut view);
+    assert_eq!(view.matched, 1, "a confirmed match is a one-shot success");
+    assert_eq!(view.on_board, 0, "later edits still affect the live count");
+    assert_eq!(view.queued, 1, "only the final mismatch needs a quote");
+    let recorded = job.changes();
+    assert_eq!(recorded, [(1, Mark::Matched)], "one saved match");
+    assert_eq!(job.deferred(), 0, "nothing left in quarantine");
+    assert_eq!(job.fetch(2), [0], "one fresh quote despite two releases");
+}
+
+fn exhausted_job() -> Job {
+    let last = Mark::Budget {
+        slices: 3,
+        conflicts: 0,
+        revoked: 0,
+    };
+    let mut job = Job::restore(checkpoint(), vec![last, Mark::Matched], &board()).expect("job");
+    let mut answer = next_lease(&mut job);
+    answer.nonce = None;
+    answer.hashes = 256;
+    assert!(
+        job.resolve_batch("one", &[answer], |_| panic!("no proof")),
+        "last slice"
+    );
+    assert_eq!(job.unresolved(), 1, "no more slices");
+    job
+}
+
+#[test]
+fn reconcile_exhausted_work_only_if_the_final_replay_color_matches() {
+    let mut job = exhausted_job();
+    let pixel = job.pixel(0).expect("first target");
+    job.observe(pixel);
+    job.observe(Pixel::default());
+    job.release_deferred();
+    assert_eq!(job.unresolved(), 1, "latest color is wrong");
+    let mut matched = exhausted_job();
+    matched.observe(pixel);
+    matched.release_deferred();
+    assert_eq!(matched.unresolved(), 0, "no retry for a match");
+    assert!(matched.complete(), "no new attempt");
+}
+
+#[test]
+fn conflict_recovery_skips_a_fresh_match_without_reopening_other_targets() {
+    let (mut job, _) = conflict_with_pending_sibling();
+    job.transition(1, Mark::Unresolved);
+    assert!(job.only_deferred(), "manual retries do not delay the tail");
+    let mut marks = vec![Mark::Pending; 2];
+    for (index, mark) in job.changes() {
+        marks[index] = mark;
+    }
+    let mut fresh = board();
+    fresh.rgb.swap(0, 1);
+    let mut restored = Job::restore(checkpoint(), marks, &fresh).expect("fresh board");
+    assert!(restored.complete(), "only the unresolved sibling remains");
+    assert_eq!(restored.unresolved(), 1, "no automatic sibling retry");
+    assert_eq!(restored.changes(), [(0, Mark::Matched)], "match on restore");
+    assert!(restored.fetch(2).is_empty(), "no redundant quote");
+}
+
+fn reject_next(job: &mut Job) {
+    let reply = next_lease(job);
+    let proof = candidate(job, "one", reply).expect("solution");
+    job.intent_logged(proof.index);
+    job.conflict(proof.index);
+}
+
+#[test]
+fn conflict_on_last_slice_needs_manual_retry() {
+    let spent = Mark::Budget {
+        slices: 3,
+        conflicts: 0,
+        revoked: 1,
+    };
+    let mut job = Job::restore(checkpoint(), vec![spent, Mark::Matched], &board()).expect("job");
+    reject_next(&mut job);
+    job.release_deferred();
+    assert!(job.complete(), "the slice budget also limits conflicts");
+    assert!(!job.only_deferred(), "no refresh for a finished job");
+    assert_eq!(job.unresolved(), 1, "only manual retry is possible");
+    assert_eq!(job.unpriced(), 0, "no automatic fifth lease");
+    job.retry();
+    reject_next(&mut job);
+    assert!(job.only_deferred(), "a new pass has a new retry budget");
+}
+
+#[test]
 fn conflicts_survive_recovery() {
     let (mut job, mut reply) = active_lease();
     for _ in 0..2 {
         assert!(candidate(&mut job, "one", reply).is_some(), "valid lease");
         job.transition(0, Mark::Pending);
         job.conflict(0);
+        assert!(job.only_deferred(), "the matching sibling is finished");
         job = resume(job);
+        assert_eq!(job.deferred(), 0, "restore already has a fresh board");
         reply = next_lease(&mut job);
     }
     assert!(candidate(&mut job, "one", reply).is_some(), "last attempt");
@@ -412,6 +574,8 @@ fn conflicts_survive_recovery() {
     job.conflict(0);
     assert!(job.complete(), "last conflict ends automatic retries");
     assert_eq!(job.unresolved(), 1, "conflict budget exhausted");
+    assert_eq!(job.deferred(), 0, "no more automatic refreshes");
+    assert!(resume(job).complete(), "exhaustion is durable");
 }
 
 #[test]

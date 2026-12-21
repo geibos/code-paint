@@ -34,6 +34,7 @@ const OUTBOX_LIMIT: usize = 256;
 // Stop admitting new marks during a stalled transaction. Already admitted
 // points can still retire, bounded by their respective queues.
 const PROGRESS_WATERMARK: usize = 2048;
+const CONFLICT_WINDOW: Duration = Duration::from_secs(1);
 const MAX_RETRIES: u32 = 4;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -54,6 +55,7 @@ pub(crate) struct Pipeline {
     logging: Vec<Solution>,
     approved: VecDeque<Solution>,
     supply: Supply,
+    conflict_since: Option<Instant>,
     pricing: usize,
     verifying: usize,
 }
@@ -93,6 +95,7 @@ impl Pipeline {
             logging: Vec::new(),
             approved: VecDeque::new(),
             supply: Supply::default(),
+            conflict_since: None,
             pricing: 0,
             verifying: 0,
         }
@@ -109,6 +112,30 @@ impl Pipeline {
             Some(report)=pipeline.requests.join_next()=>Ok(Ready(Completion::Work(report?))),
             else=>pending().await,
         }
+    }
+
+    pub(crate) fn can_compute(&self) -> bool {
+        self.feed.can_compute()
+    }
+
+    fn synchronize(&mut self, job: &mut Job) -> Action {
+        if job.only_deferred()
+            || self
+                .conflict_since
+                .is_some_and(|start| start.elapsed() >= CONFLICT_WINDOW)
+        {
+            self.feed.request_refresh();
+        }
+        let action = self.feed.poll(job);
+        if action != Action::Ready {
+            return action;
+        }
+        let confirmed = self.feed.confirm_ready();
+        if confirmed == Action::Ready && self.feed.take_refreshed() {
+            job.release_deferred();
+            self.conflict_since = None;
+        }
+        confirmed
     }
 
     pub(crate) const fn pricing(&self) -> usize {
@@ -403,8 +430,8 @@ impl Runtime {
             return Ok(());
         }
         self.synchronize()?;
-        if self.view.synced && self.view.phase == Phase::Running && !self.blocked() {
-            self.advance()?;
+        if self.view.phase == Phase::Running && !self.blocked() {
+            self.advance_available()?;
         }
         self.flush()
     }
@@ -437,8 +464,16 @@ impl Runtime {
             .pipeline
             .as_mut()
             .context("Missing Canvas connection")?;
-        let action = pipe.feed.poll(job);
+        let action = pipe.synchronize(job);
         self.view.synced = action == Action::Ready;
+        self.view.deferred = job.deferred();
+        pipe.feed
+            .sync_detail()
+            .clone_into(&mut self.view.sync_detail);
+        self.handle_sync(action)
+    }
+
+    fn handle_sync(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Disconnected => {
                 self.view.reconnects = self.view.reconnects.saturating_add(1);
@@ -446,8 +481,30 @@ impl Runtime {
             }
             Action::Forbidden => self.stop_canvas("Canvas WebSocket forbidden (HTTP 403)")?,
             Action::Limited(wait) => self.backoff("Canvas WebSocket rate limit", Some(wait))?,
-            Action::Refresh => pipe.refresh(),
+            Action::Refresh => {
+                self.view.refreshes = self.view.refreshes.saturating_add(1);
+                self.pipeline
+                    .as_mut()
+                    .context("Missing pipeline")?
+                    .refresh();
+            }
             Action::Wait | Action::Ready => {}
+        }
+        Ok(())
+    }
+
+    fn advance_available(&mut self) -> Result<()> {
+        if self.view.synced {
+            return self.advance();
+        }
+        // A soft read pauses new prices, intents and publications. The bounded
+        // verify queue can still absorb the cost of previously priced work.
+        if let Some(pipe) = &mut self.pipeline
+            && pipe.can_compute()
+        {
+            pipe.fill_outbox();
+            pipe.check_proofs();
+            self.distribute();
         }
         Ok(())
     }
@@ -765,9 +822,11 @@ impl Runtime {
             .as_mut()
             .context("Missing Canvas connection")?;
         let _unseen = pipe.feed.take_unobserved(pixel);
-        pipe.feed.invalidate();
-        self.view.synced = false;
-        self.job.as_mut().context("Missing job")?.conflict(index);
+        let job = self.job.as_mut().context("Missing job")?;
+        job.conflict(index);
+        if job.deferred() > 0 {
+            let _ = pipe.conflict_since.get_or_insert_with(Instant::now);
+        }
         self.view.conflicts = self.view.conflicts.saturating_add(1);
         Ok(())
     }

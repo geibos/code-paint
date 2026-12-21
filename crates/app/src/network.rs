@@ -185,7 +185,7 @@ impl Runtime {
         self.follow_coordinator();
     }
 
-    fn follow_coordinator(&mut self) {
+    pub(crate) fn follow_coordinator(&mut self) {
         if self.view.coordinator {
             return;
         }
@@ -574,8 +574,16 @@ impl Runtime {
             .map_or_else(|| job.available(), |pipe| pipe.dispatch_room(job))
     }
 
+    fn compute_blocked(&self) -> bool {
+        !self.view.synced
+            && self
+                .pipeline
+                .as_ref()
+                .is_some_and(|pipe| !pipe.can_compute())
+    }
+
     pub(crate) fn distribute(&mut self) {
-        if !self.can_issue() || (self.pipeline.is_some() && !self.view.synced) {
+        if !self.can_issue() || self.compute_blocked() {
             return;
         }
         self.refresh_demand();
