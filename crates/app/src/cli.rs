@@ -45,6 +45,9 @@ pub(crate) struct Options {
     /// Run the local CPU/GPU benchmark and exit.
     #[arg(long,conflicts_with_all=["coordinator","simulator","dry_run"])]
     pub benchmark: bool,
+    /// Measure the local worker queue with synthetic batches, without LAN or Canvas.
+    #[arg(long, conflicts_with_all = ["benchmark", "coordinator", "simulator", "dry_run"])]
+    pub bench_worker: bool,
     /// Disable GPU probing and use CPU only.
     #[arg(long)]
     pub no_gpu: bool,

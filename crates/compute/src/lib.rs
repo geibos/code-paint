@@ -9,7 +9,7 @@ mod search;
 
 pub use calibrate::{benchmark, calibrate, fingerprint};
 pub use cpu::verify;
-pub use search::{Execution, Progress, execute};
+pub use search::{Execution, Progress, Timings, execute};
 
 #[cfg(target_os = "macos")]
 #[expect(

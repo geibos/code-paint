@@ -114,6 +114,13 @@ fn restore_candidate(saved: &Checkpoint, board: &Board) -> Result<Candidate> {
     Ok(candidate)
 }
 
+fn placement_problem(error: &Error) -> String {
+    canvas::http_status(error).map_or_else(
+        || format!("{error:#}"),
+        |code| format!("Canvas HTTP {code}"),
+    )
+}
+
 fn restore_preview(saved: &Checkpoint, board: &Board) -> Result<Preview> {
     let candidate = restore_candidate(saved, board)?;
     let (width, height) = saved.size;
@@ -384,20 +391,18 @@ impl Runtime {
     fn preview_error(&mut self, error: &Error) -> Result<()> {
         if self.recovering && canvas::forbidden(error) {
             self.pause(Phase::Stopped)?;
-            self.status(format!(
-                "Canvas access denied · recovery stopped: {error:#}"
-            ));
+            self.status("Canvas access denied · recovery stopped: HTTP 403");
             return Ok(());
         }
         let delay = canvas::retry_after(error);
         if self.recovering {
-            return self.backoff(&error.to_string(), delay);
+            return self.backoff(&placement_problem(error), delay);
         }
         self.abort_preview();
         if let Some(wait) = delay {
             self.limit(wait);
         }
-        self.status(format!("Placement failed: {error:#}"));
+        self.status(format!("Placement failed: {}", placement_problem(error)));
         Ok(())
     }
 

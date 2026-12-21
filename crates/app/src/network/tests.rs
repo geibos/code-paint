@@ -220,6 +220,19 @@ fn active_peer(peer: &Node, count: u16) -> (Runtime, Outcome) {
 }
 
 #[tokio::test]
+async fn pricing_requires_unspent_pull_credit_even_with_stale_idle_stats() {
+    let (mut runtime, _) = active_peer(&remote(4_096.0, 2.0), 2);
+    assert!(runtime.has_work_demand(), "worker requested more than one");
+    pull(&mut runtime, 1);
+    runtime.view.nodes.last_mut().expect("peer").inflight = 0;
+    assert!(!runtime.has_work_demand(), "credit already in use");
+    pull(&mut runtime, 2);
+    assert!(runtime.has_work_demand(), "one more permitted");
+    pull(&mut runtime, 0);
+    assert!(!runtime.has_work_demand(), "withdrawn");
+}
+
+#[tokio::test]
 async fn lease_state_wins_over_delayed_statistics() {
     let mut peer = remote(4_096.0, 2.0);
     let (mut runtime, current) = active_peer(&peer, 1);

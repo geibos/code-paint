@@ -32,14 +32,15 @@ use tokio::{
 };
 use tower_http::compression::CompressionLayer;
 
-// Allow 64 writes and 16 price requests alongside idle sockets and /sim control.
-pub(super) const MAX_CONNECTIONS: usize = 96;
+// Leave room for board reads, idle sockets and /sim alongside 128 quotes and 64 writes.
+const MAX_CONNECTIONS: usize = 224;
 
 /// Serve a loopback-only development Canvas.
 ///
 /// `POST /sim` controls the next paint via
-/// `status` (400/403/409/429/5xx) or `drop_after_accept`, and persistent `delay_ms`
-/// and `read_only`. Use `expire`, `reload`, `disconnect` (true) or `pixel` (x, y, rgb)
+/// `status` (400/403/409/429/5xx) or `drop_after_accept`. Persistent settings include
+/// `read_only`, `delay_ms` for writes and `pricing_delay_ms` for challenges (0–30000 ms).
+/// Use `expire`, `reload`, `disconnect` (true) or `pixel` (x, y, rgb)
 /// to change state immediately. Drop the future to stop serving.
 ///
 /// # Errors
@@ -49,7 +50,7 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
         addr.ip().is_loopback(),
         "Canvas simulator must bind to loopback"
     );
-    run(TcpListener::bind(addr).await?).await
+    run(TcpListener::bind(addr).await?, MAX_CONNECTIONS).await
 }
 
 async fn board(State(server): State<Shared>) -> Vec<u8> {
@@ -78,13 +79,13 @@ fn routes() -> Router {
         }))
 }
 
-pub(super) async fn run(listener: TcpListener) -> Result<()> {
+pub(super) async fn run(listener: TcpListener, max_connections: usize) -> Result<()> {
     let app = routes();
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = connections.join_next(), if !connections.is_empty() => {},
-            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+            accepted = listener.accept(), if connections.len() < max_connections => {
                 let (tcp, _) = accepted?;
                 let service = TowerToHyperService::new(app.clone());
                 let _connection = connections.spawn(async move {
@@ -111,6 +112,7 @@ struct Faults {
     status: Option<StatusCode>,
     drop_after_accept: bool,
     delay: Duration,
+    pricing_delay: Duration,
     read_only: bool,
 }
 
@@ -119,6 +121,7 @@ struct Faults {
 struct Command {
     status: Option<u16>,
     delay_ms: Option<u64>,
+    pricing_delay_ms: Option<u64>,
     read_only: Option<bool>,
     drop_after_accept: Option<bool>,
     expire: bool,
@@ -130,6 +133,7 @@ struct Command {
 impl Command {
     fn valid(&self) -> bool {
         self.delay_ms.is_none_or(|millis| millis <= 30_000)
+            && self.pricing_delay_ms.is_none_or(|millis| millis <= 30_000)
             && self
                 .status
                 .is_none_or(|code| matches!(code, 400 | 403 | 409 | 429 | 500..=599))
@@ -156,6 +160,9 @@ impl Command {
         }
         if let Some(millis) = self.delay_ms {
             faults.delay = Duration::from_millis(millis);
+        }
+        if let Some(millis) = self.pricing_delay_ms {
+            faults.pricing_delay = Duration::from_millis(millis);
         }
     }
 }
@@ -196,6 +203,10 @@ async fn challenge(
     State(server): State<Shared>,
     Query(coords): Query<Coordinate>,
 ) -> Result<Json<Value>, StatusCode> {
+    let delay = server.faults.lock().await.pricing_delay;
+    if !delay.is_zero() {
+        sleep(delay).await;
+    }
     let pixel = Pixel {
         x: coords.column,
         y: coords.row,
@@ -268,7 +279,7 @@ async fn paint(State(server): State<Shared>, body: Bytes) -> Response {
     match server.board.paint(attempt).await {
         Ok(Reply::Accepted) => acknowledge(&server).await,
         Ok(Reply::Invalid(reason)) => invalid(&reason),
-        Ok(Reply::Conflict) => conflict(attempt.challenge.bits),
+        Ok(Reply::Conflict(_)) => conflict(attempt.challenge.bits),
         Ok(Reply::Closed(_) | Reply::Limited(_) | Reply::Server(_)) | Err(_) => {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }

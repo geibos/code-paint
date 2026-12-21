@@ -15,6 +15,9 @@ coordinator *options:
 bench *options:
     cargo run --locked --release -p code-paint -- --benchmark "$@"
 
+bench-worker *options:
+    cargo run --locked --release -p code-paint -- --bench-worker "$@"
+
 simulator *options:
     cargo run --locked --release -p code-paint -- --simulator "$@"
 

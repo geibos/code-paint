@@ -1,5 +1,7 @@
 use anyhow::Result;
 use hdrhistogram::Histogram;
+use http::Samples;
+pub use http::{HttpOutcome, Operation, RequestTiming};
 use model::Snapshot;
 use num_traits::ToPrimitive as _;
 use std::{
@@ -7,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod http;
 #[cfg(test)]
 mod tests;
 
@@ -14,16 +17,26 @@ mod tests;
 pub struct Metrics {
     api: Histogram<u64>,
     lan: Histogram<u64>,
+    pricing: Samples,
+    publish: Samples,
+    config: Samples,
+    board: Samples,
     requests: u32,
     accepted: u32,
     last: Instant,
     boundary: Instant,
 }
 
+fn histogram() -> Result<Histogram<u64>> {
+    Ok(Histogram::new_with_max(120_000_000, 2)?)
+}
+
+fn quantile(hist: &Histogram<u64>, fraction: f64) -> f64 {
+    Duration::from_micros(hist.value_at_quantile(fraction)).as_secs_f64() * 1000.0
+}
+
 fn quantiles(hist: &Histogram<u64>) -> [f64; 3] {
-    [0.50, 0.95, 0.99].map(|fraction| {
-        Duration::from_micros(hist.value_at_quantile(fraction)).as_secs_f64() * 1000.0
-    })
+    [0.50, 0.95, 0.99].map(|fraction| quantile(hist, fraction))
 }
 
 fn micros(duration: Duration) -> u64 {
@@ -45,48 +58,66 @@ impl Metrics {
     pub fn new() -> Result<Self> {
         let started = Instant::now();
         Ok(Self {
-            api: Histogram::new_with_max(120_000_000, 2)?,
-            lan: Histogram::new_with_max(120_000_000, 2)?,
+            api: histogram()?,
+            lan: histogram()?,
+            pricing: Samples::new()?,
+            publish: Samples::new()?,
+            config: Samples::new()?,
+            board: Samples::new()?,
             requests: 0,
             accepted: 0,
             last: started,
             boundary: started,
         })
     }
-    /// Record one completed API request, including errors.
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "The public API records the binary server receipt, not a mode switch"
-    )]
-    pub fn api(&mut self, duration: Duration, accepted: bool) {
-        self.api.saturating_record(micros(duration));
+
+    /// Record one completed call, including errors. Only a successful POST is an acceptance.
+    pub fn api(&mut self, operation: Operation, timing: RequestTiming, outcome: HttpOutcome) {
+        let samples = match operation {
+            Operation::Pricing => &mut self.pricing,
+            Operation::Publish => &mut self.publish,
+            Operation::Config => &mut self.config,
+            Operation::Board => &mut self.board,
+        };
+        samples.record(timing, outcome);
+        self.api.saturating_record(micros(timing.service));
         self.requests = self.requests.saturating_add(1);
-        self.accepted = self.accepted.saturating_add(u32::from(accepted));
+        if operation == Operation::Publish && outcome == HttpOutcome::Success {
+            self.accepted = self.accepted.saturating_add(1);
+        }
     }
+
     /// Record an observation from the local network.
     pub fn lan(&mut self, latency_ms: f64) {
         if let Ok(duration) = Duration::try_from_secs_f64(latency_ms / 1000.0) {
             self.lan.saturating_record(micros(duration));
         }
     }
-    /// Advance at most once per second; show no ETA without observed receipts.
+    /// Publish new outcomes now; advance rates and histories at one-second boundaries.
     pub fn refresh(&mut self, view: &mut Snapshot) {
         self.refresh_at(view, Instant::now());
     }
 
     fn refresh_at(&mut self, view: &mut Snapshot, now: Instant) {
         let seconds = now.saturating_duration_since(self.boundary).as_secs();
-        if seconds == 0 {
-            return;
+        let elapsed = (seconds > 0).then(|| now.saturating_duration_since(self.last).as_secs_f64());
+        self.pricing.refresh(&mut view.http.pricing, elapsed);
+        self.publish.refresh(&mut view.http.publish, elapsed);
+        self.config.refresh(&mut view.http.config, elapsed);
+        self.board.refresh(&mut view.http.board, elapsed);
+        if let Some(interval) = elapsed {
+            self.boundary = self
+                .boundary
+                .checked_add(Duration::from_secs(seconds))
+                .unwrap_or(now);
+            self.last = now;
+            self.advance(view, seconds, interval);
         }
-        let elapsed = now.saturating_duration_since(self.last);
-        self.boundary = self
-            .boundary
-            .checked_add(Duration::from_secs(seconds))
-            .unwrap_or(now);
-        self.last = now;
-        view.requests_ps = f64::from(mem::take(&mut self.requests)) / elapsed.as_secs_f64();
-        view.accepted_ps = f64::from(mem::take(&mut self.accepted)) / elapsed.as_secs_f64();
+    }
+
+    fn advance(&mut self, view: &mut Snapshot, seconds: u64, elapsed: f64) {
+        view.requests_ps = f64::from(mem::take(&mut self.requests)) / elapsed;
+        view.accepted_ps = f64::from(mem::take(&mut self.accepted)) / elapsed;
         view.rtt_ms = quantiles(&self.api);
         view.lan_ms = quantiles(&self.lan);
         for _ in 1..seconds.min(60) {

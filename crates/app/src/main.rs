@@ -21,7 +21,7 @@ use tokio::task;
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
-    if options.benchmark {
+    if options.benchmark || options.bench_worker {
         return benchmark(&options).await;
     }
     if let Some(addr) = options.simulator {
@@ -44,6 +44,9 @@ async fn benchmark(options: &Options) -> Result<()> {
     let guard = power::acquire().await;
     if let Err(reason) = &guard {
         writeln!(io::stderr(), "Idle sleep protection unavailable: {reason}")?;
+    }
+    if options.bench_worker {
+        return executor::worker_bench::run(options).await;
     }
     compute::benchmark(options.threads, !options.no_gpu)
 }

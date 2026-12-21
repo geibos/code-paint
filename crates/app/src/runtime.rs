@@ -362,8 +362,24 @@ impl Runtime {
             self.view.estimated_ps = calibrated / 2.0_f64.powi(i32::from(self.view.bits));
         }
         self.metrics.refresh(&mut self.view);
+        self.refresh_http();
         if self.view.phase != Phase::Running {
             self.view.eta = None;
+        }
+    }
+
+    fn refresh_http(&mut self) {
+        let http = &mut self.view.http;
+        if let Some(pipe) = &self.pipeline {
+            pipe.http_slots(http);
+        } else {
+            http.pricing.slots.used = 0;
+            http.publish.slots.used = 0;
+            http.config.slots.used = 0;
+            http.board.slots.used = 0;
+        }
+        if self.view.phase != Phase::Running {
+            http.pricing_pressure = 0.0;
         }
     }
 

@@ -521,17 +521,25 @@ async fn only_immediate_posts_are_ambiguous_after_crash() -> Result<()> {
     app.shutdown_writes().await
 }
 
-#[tokio::test]
-async fn stalled_posts_keep_the_reserve_recoverable_and_stop_reopens_intents() -> Result<()> {
-    let mut app = stall_posts().await?;
-    let (_, blocked) = active(&mut app)?;
+fn check_stalled_queues(app: &Runtime) -> Result<()> {
+    let blocked = app.pipeline.as_ref().context("pipeline")?;
     ensure!(blocked.writes.len() == WRITE_WINDOW, "full HTTP window");
     ensure!(blocked.approved.is_empty(), "no speculative commit");
     ensure!(blocked.logging.is_empty(), "all HTTP slots in use");
     let queues = app.queue_snapshot();
     ensure!(queues.publish.used == STALLED_POINTS, "including reserve");
+    let posts = super::http::slots(app)?.publish.slots;
+    ensure!(posts.used == WRITE_WINDOW, "exclude reserve from HTTP");
+    ensure!(posts.limit == WRITE_WINDOW, "show POST admission cap");
     ensure!(queues.journal.used == 0, "no duplicate counts");
     ensure!(queues.reason == WaitReason::Tail, "all points are draining");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_posts_keep_the_reserve_recoverable_and_stop_reopens_intents() -> Result<()> {
+    let mut app = stall_posts().await?;
+    check_stalled_queues(&app)?;
     app.pause(Phase::Stopped)?;
     app.shutdown_writes().await?;
     let (saved, marks) = app.store.idle()?.load()?.context("checkpoint")?;

@@ -1,7 +1,7 @@
 //! Metal backend for public Canvas messages. No keys or passwords enter this code.
 //! One owner submits and waits synchronously before reusing its buffers.
 
-use std::{ptr::NonNull, slice};
+use std::{ptr::NonNull, slice, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use model::Challenge;
@@ -16,7 +16,7 @@ use objc2_metal::{
     MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 
-use crate::{cpu, limits};
+use crate::{cpu, gpu, limits};
 
 // objc2-metal requires CoreGraphics for MTLCreateSystemDefaultDevice.
 // This block links the system framework without declaring any foreign functions.
@@ -38,6 +38,7 @@ type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type Command = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type Encoder = Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>;
 type Digests = Vec<[u8; 32]>;
+type Readback<'batch> = (&'batch mut Digests, Option<&'batch mut Duration>);
 
 /// A compiled set of kernels and reusable, device-local scratch storage.
 pub(super) struct Gpu {
@@ -164,15 +165,15 @@ impl Gpu {
         challenge: &Challenge,
         inputs: &[[u8; 15]],
     ) -> Result<Digests> {
-        self.hash_until(challenge, inputs, || false)
+        self.hash_until((challenge, inputs), || false, None)
     }
 
     /// Report only complete commands when cancellation interrupts a split batch.
     pub(super) fn hash_until(
         &mut self,
-        challenge: &Challenge,
-        inputs: &[[u8; 15]],
+        (challenge, inputs): gpu::Inputs<'_>,
         mut cancelled: impl FnMut() -> bool,
+        mut wait: Option<&mut Duration>,
     ) -> Result<Digests> {
         let budget = self
             .scratch_limit
@@ -187,7 +188,8 @@ impl Gpu {
             .context("Metal scratch size overflow")?;
         self.reserve_scratch(bytes, budget)?;
         for chunk in inputs.chunks(capacity).take_while(|_| !cancelled()) {
-            autoreleasepool(|_| self.dispatch(challenge, chunk, &mut outputs))?;
+            let target = (&mut outputs, wait.as_deref_mut());
+            autoreleasepool(|_| self.dispatch(challenge, chunk, target))?;
         }
         Ok(outputs)
     }
@@ -215,7 +217,7 @@ impl Gpu {
         &mut self,
         challenge: &Challenge,
         inputs: &[[u8; 15]],
-        outputs: &mut Digests,
+        target: Readback<'_>,
     ) -> Result<()> {
         let dispatch = Dispatch {
             command: self
@@ -229,12 +231,17 @@ impl Gpu {
                 .context("Missing Metal scratch buffer")?,
             staging: &mut self.staging,
         };
-        dispatch.run(&self.kernels, inputs, outputs)
+        dispatch.run(&self.kernels, inputs, target)
     }
 }
 
 impl Dispatch<'_> {
-    fn run(self, kernels: &Kernels, inputs: &[[u8; 15]], outputs: &mut Digests) -> Result<()> {
+    fn run(
+        self,
+        kernels: &Kernels,
+        inputs: &[[u8; 15]],
+        (outputs, wait): Readback<'_>,
+    ) -> Result<()> {
         let count = inputs.len();
         let mapping = self.staging.contents();
         // SAFETY: the shared allocation holds MAX_BATCH * 32 bytes. The input
@@ -246,7 +253,7 @@ impl Dispatch<'_> {
                 .copy_to_nonoverlapping(mapping.cast::<[u8; 15]>().as_ptr(), count);
         }
         self.encode(kernels, count)?;
-        self.submit()?;
+        self.submit(wait)?;
         // SAFETY: successful completion synchronizes shared storage. last_hash
         // initialized exactly count * 32 bytes; byte arrays require alignment 1.
         // Copy the data out before any subsequent dispatch reuses the mapping.
@@ -303,9 +310,9 @@ impl Dispatch<'_> {
         Ok(())
     }
 
-    fn submit(&self) -> Result<()> {
+    fn submit(&self, wait: Option<&mut Duration>) -> Result<()> {
         self.command.commit();
-        self.command.waitUntilCompleted();
+        gpu::timed_wait(wait, || self.command.waitUntilCompleted());
         ensure!(
             self.command.status() == MTLCommandBufferStatus::Completed,
             "Metal execution failed: {}",
@@ -406,7 +413,11 @@ mod tests {
         gpu.scratch_limit = 128 << 10;
         let mut stop = [false, true].into_iter();
         let actual = gpu
-            .hash_until(&challenge, &[[5; 15]; 5], || stop.next().unwrap_or(true))
+            .hash_until(
+                (&challenge, &[[5; 15]; 5]),
+                || stop.next().unwrap_or(true),
+                None,
+            )
             .expect("first command");
         let expected = cpu::hash_batch(&challenge, &[[5; 15]; 2]).expect("CPU reference");
         assert_eq!(actual, expected, "only the completed Metal command counts");

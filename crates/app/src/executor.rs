@@ -1,4 +1,6 @@
 //! Blocking compute stays off Tokio's network and terminal threads.
+pub(crate) mod worker_bench;
+
 use anyhow::{Context as _, Result};
 use compute::{Execution, Progress};
 use model::{BatchKey, Profile, WINDOW, Work};
@@ -102,11 +104,11 @@ struct Flight {
 }
 
 impl Flight {
-    fn new(batch: BatchKey) -> Self {
+    fn new(batch: BatchKey, progress: Progress) -> Self {
         Self {
             batch,
             key: Arc::default(),
-            progress: Progress::default(),
+            progress,
             started: OnceLock::new(),
             stopped: OnceLock::new(),
             observed_ns: AtomicU64::new(0),
@@ -216,6 +218,7 @@ pub(crate) struct Executor {
     waiting: VecDeque<Batch>,
     totals: Counters,
     calibrating: bool,
+    timed: bool,
 }
 
 impl Executor {
@@ -234,6 +237,7 @@ impl Executor {
             waiting: VecDeque::new(),
             totals: Counters::default(),
             calibrating: false,
+            timed: false,
         })
     }
 
@@ -325,7 +329,12 @@ impl Executor {
             self.waiting.push_back(batch);
             return true;
         }
-        let flight = Arc::new(Flight::new(batch.identity));
+        let progress = if self.timed {
+            Progress::timed()
+        } else {
+            Progress::default()
+        };
+        let flight = Arc::new(Flight::new(batch.identity, progress));
         if !self.submit(Request::Compute(batch, Arc::clone(&flight))) {
             return false;
         }
@@ -387,6 +396,29 @@ mod tests {
     use tokio::{sync::mpsc, task::yield_now, time::timeout};
 
     #[test]
+    fn worker_bench_cannot_enable_network_modes() {
+        use crate::Options;
+        use clap::Parser as _;
+
+        assert!(
+            Options::try_parse_from(["code-paint", "--bench-worker", "--no-gpu", "--threads", "1"])
+                .is_ok(),
+            "standalone CPU benchmark"
+        );
+        for mode in [
+            "--benchmark",
+            "--coordinator",
+            "--dry-run",
+            "--simulator=127.0.0.1:0",
+        ] {
+            assert!(
+                Options::try_parse_from(["code-paint", "--bench-worker", mode]).is_err(),
+                "conflicting mode {mode}"
+            );
+        }
+    }
+
+    #[test]
     fn stale_gpu_only_profile_cannot_disable_cpu_on_restart() {
         let profile = Profile {
             threads: 0,
@@ -431,7 +463,10 @@ mod tests {
             work: vec![task],
             until: lease(),
         };
-        Request::Compute(batch, Arc::new(Flight::new(identity)))
+        Request::Compute(
+            batch,
+            Arc::new(Flight::new(identity, compute::Progress::default())),
+        )
     }
 
     // Emulate only device availability: all search work still runs on the CPU.

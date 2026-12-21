@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 /// Completed nonce searches. Device counters exclude warm-up, checks and discarded GPU outputs.
@@ -33,6 +34,29 @@ pub struct Execution {
 #[derive(Default)]
 pub struct Progress {
     pixels: OnceLock<Vec<Counts>>,
+    measurements: Option<Box<Measurements>>,
+}
+
+#[derive(Default)]
+struct Measurements {
+    setup: OnceLock<Duration>,
+    join: OnceLock<Duration>,
+    device: OnceLock<gpu::DeviceTimes>,
+}
+
+/// Host wall times for a completed diagnostic pass. CPU lanes may run concurrently.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timings {
+    /// Assignment setup and CPU lane launch, excluding device initialization.
+    pub setup: Duration,
+    /// Waiting for CPU lanes after the calling thread finishes its work.
+    pub join: Duration,
+    /// Synchronous accelerator calls, including transfers and waits.
+    pub gpu_host: Duration,
+    /// Subset of `gpu_host` spent waiting for completion or synchronous readback.
+    pub gpu_wait: Duration,
+    /// Search submissions, before any splitting by the driver backend.
+    pub gpu_calls: u32,
 }
 
 struct Counts {
@@ -42,6 +66,29 @@ struct Counts {
 }
 
 impl Progress {
+    /// Enable diagnostic timing for this assignment only.
+    #[must_use]
+    pub fn timed() -> Self {
+        Self {
+            measurements: Some(Box::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Read host timings after a timed execution with a nonempty assignment.
+    #[must_use]
+    pub fn timings(&self) -> Option<Timings> {
+        let measurements = self.measurements.as_ref()?;
+        let device = measurements.device.get().copied().unwrap_or_default();
+        Some(Timings {
+            setup: *measurements.setup.get()?,
+            join: *measurements.join.get()?,
+            gpu_host: device.host,
+            gpu_wait: device.wait,
+            gpu_calls: device.calls,
+        })
+    }
+
     /// Completed CPU hashes, accepted GPU hashes and their total cost in KiB.
     /// Each pixel has at most 4,096 attempts; a batch has at most 64 pixels.
     #[must_use]
@@ -111,9 +158,26 @@ pub fn execute(
         report.warning = (!cancel.load(Ordering::Acquire)).then(|| gpu::fallback(&err));
         return Ok(report);
     }
-    run(profile, work, control, |challenge, inputs| {
-        gpu::search(challenge, inputs, cancel)
-    })
+    accelerated(profile, work, cancel, progress)
+}
+
+fn accelerated(
+    profile: &Profile,
+    work: &[Work],
+    cancel: &AtomicBool,
+    progress: &Progress,
+) -> Result<Execution> {
+    let mut device = progress
+        .measurements
+        .as_ref()
+        .map(|_| gpu::DeviceTimes::default());
+    let report = run(profile, work, (cancel, progress), |challenge, inputs| {
+        gpu::search(challenge, inputs, cancel, device.as_mut())
+    });
+    if let (Some(measurements), Some(times)) = (&progress.measurements, device) {
+        let _ = measurements.device.set(times);
+    }
+    report
 }
 
 type Dispatch<'call> = dyn FnMut(&Challenge, &[[u8; 15]]) -> Result<cpu::Digests> + 'call;
@@ -128,17 +192,16 @@ pub(super) fn run(
         profile.threads <= MAX_THREADS && (profile.gpu || profile.threads > 0),
         "Invalid compute profile"
     );
+    let timing = progress
+        .measurements
+        .as_deref()
+        .map(|probe| (probe, Instant::now()));
     let slots = assignments(work, progress)?;
     let warning = if !cancel.load(Ordering::Acquire)
         && let Some(max_cost) = work.iter().map(|task| task.challenge.kib).max()
     {
         let limits = Limits::new(profile.threads, max_cost, memory_kib())?;
-        let plan = Plan {
-            slots: &slots,
-            cancel,
-            limits,
-            team: Team::default(),
-        };
+        let plan = Plan::new(&slots, cancel, limits, timing);
         plan.start(profile.gpu.then_some(&mut dispatch))?
     } else {
         None
@@ -241,14 +304,33 @@ impl Attempt<'_> {
     }
 }
 
+type Timing<'work> = Option<(&'work Measurements, Instant)>;
+type Lanes<'scope> = Vec<thread::ScopedJoinHandle<'scope, Result<()>>>;
+
 struct Plan<'work> {
     slots: &'work [Slot<'work>],
     cancel: &'work AtomicBool,
     limits: Limits,
     team: Team,
+    timing: Timing<'work>,
 }
 
 impl<'work> Plan<'work> {
+    fn new(
+        slots: &'work [Slot<'work>],
+        cancel: &'work AtomicBool,
+        limits: Limits,
+        timing: Timing<'work>,
+    ) -> Self {
+        Self {
+            slots,
+            cancel,
+            limits,
+            team: Team::default(),
+            timing,
+        }
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
@@ -292,18 +374,30 @@ impl<'work> Plan<'work> {
                 let builder = thread::Builder::new();
                 lanes.push(builder.spawn_scoped(scope, move || self.cpu_lane(index, [first]))?);
             }
+            if let Some((probe, start)) = self.timing {
+                let _ = probe.setup.set(start.elapsed());
+            }
             let warning = if let Some(device) = dispatch {
                 self.drive(device, pending).err()
             } else {
                 self.cpu_lane(workers, [])?;
                 None
             };
-            for lane in lanes {
-                lane.join()
-                    .map_err(|_panic| anyhow!("CPU worker panicked"))??;
-            }
+            self.join(lanes)?;
             Ok(warning)
         })
+    }
+
+    fn join(&self, lanes: Lanes<'_>) -> Result<()> {
+        let joining = self.timing.map(|(probe, _)| (probe, Instant::now()));
+        for lane in lanes {
+            lane.join()
+                .map_err(|_panic| anyhow!("CPU worker panicked"))??;
+        }
+        if let Some((probe, start)) = joining {
+            let _ = probe.join.set(start.elapsed());
+        }
+        Ok(())
     }
 
     fn cpu_lane(

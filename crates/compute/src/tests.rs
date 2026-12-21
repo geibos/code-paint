@@ -193,6 +193,21 @@ fn executes_mixed_costs_and_exhaustion_in_input_order() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn timed_cpu_pass_keeps_verifiable_outputs_and_excludes_device_time() -> Result<()> {
+    let progress = Progress::timed();
+    let report = execute(&cpu_profile(1), &[WORK], &AtomicBool::new(false), &progress)?;
+    ensure!(report.outcomes == [HIT], "timing changed the search result");
+    let Some(sample) = progress.timings() else {
+        bail!("missing CPU sample");
+    };
+    ensure!(
+        sample.gpu_calls == 0 && sample.gpu_host.is_zero() && sample.gpu_wait.is_zero(),
+        "CPU-only work was attributed to the accelerator"
+    );
+    Ok(())
+}
+
 fn rejected(batch: &[Work]) -> bool {
     execute(
         &cpu_profile(1),

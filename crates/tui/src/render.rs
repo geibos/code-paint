@@ -1,5 +1,6 @@
 mod dialogs;
 mod flow;
+mod network;
 
 use core::time::Duration;
 use std::borrow::Cow;
@@ -282,16 +283,21 @@ fn timeline(block: Block<'static>) -> Block<'static> {
         .title_bottom(Line::from(" now ").right_aligned().fg(MUTED))
 }
 
-fn paint(frame: &mut Frame, (area, number): (Rect, usize), snapshot: &Snapshot, state: &State) {
+fn panel_block(area: Rect, number: usize, snapshot: &Snapshot, focus: usize) -> Block<'static> {
     let (name, color) = heading(snapshot, number);
-    let border = if number == state.focus { color } else { RULE };
+    let border = if number == focus { color } else { RULE };
     let base = panel(name, color, border);
-    let block = match number {
+    match number {
         1 if snapshot.coordinator => flow::limit(base, snapshot.queues.reason),
         2 | 5 => timeline(base),
         3 if snapshot.coordinator => flow::strip(base, area, &snapshot.queues),
+        4 => network::summary(base, area, snapshot),
         _ => base,
-    };
+    }
+}
+
+fn paint(frame: &mut Frame, (area, number): (Rect, usize), snapshot: &Snapshot, state: &State) {
+    let block = panel_block(area, number, snapshot, state.focus);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     match number {
@@ -299,7 +305,7 @@ fn paint(frame: &mut Frame, (area, number): (Rect, usize), snapshot: &Snapshot, 
         1 => job(frame, inner, snapshot),
         2 => compute(frame, inner, snapshot),
         3 => nodes(frame, inner, snapshot, state),
-        4 => network(frame, inner, snapshot),
+        4 => network::draw(frame, inner, snapshot),
         5 => canvas(frame, inner, snapshot),
         _ => logs(frame, inner, snapshot, state),
     }
@@ -455,22 +461,6 @@ fn latency(samples: [f64; 3]) -> String {
     } else {
         format!("{median:.1} / {p95:.1} / {p99:.1}")
     }
-}
-
-fn network(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
-    let speed = snapshot.requests_ps;
-    let queue = format!("p50/p95/p99   {speed:.1} req/s  Q {}", snapshot.queued);
-    let (errors, conflicts) = (snapshot.errors, snapshot.conflicts);
-    let failures = format!(
-        "Errors {errors}  Conflicts {conflicts}  Reconnects {}",
-        snapshot.reconnects
-    );
-    let lan = format!("LAN  {}", latency(snapshot.lan_ms));
-    let api = format!("API  {}", latency(snapshot.rtt_ms));
-    line(frame, row(area, 0), lan, SKY);
-    line(frame, row(area, 1), api, TEXT);
-    line(frame, row(area, 2), queue, MUTED);
-    line(frame, row(area, 3), failures, GOLD);
 }
 
 fn sync_status(snapshot: &Snapshot) -> &str {

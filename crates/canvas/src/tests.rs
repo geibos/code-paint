@@ -1,4 +1,6 @@
-use super::{Client, Reply, Update, forbidden, retry_after, serve, simulator};
+use super::{
+    Client, Conflict, Reply, Update, forbidden, http_status, retry_after, serve, simulator,
+};
 use anyhow::{Context as _, Result, ensure};
 use axum::{
     Json, Router,
@@ -37,6 +39,8 @@ const BLUE: Pixel = Pixel {
 const VALID: u64 = 6;
 const OTHER_VALID: u64 = 20;
 const DEADLINE: Duration = Duration::from_secs(3);
+// Saturate the real accept loop without requiring hundreds of test-process file descriptors.
+const TEST_CONNECTIONS: u16 = 16;
 const ROTATION: Duration = Duration::from_secs(61);
 
 #[tokio::test(start_paused = true)]
@@ -48,7 +52,10 @@ async fn late_first_read_does_not_extend_previous_epoch() -> Result<()> {
     ensure!(second.epoch != price.epoch, "first rotation missed");
     advance(Duration::from_secs(1)).await;
     let reply = client.paint(PIXEL, price, VALID, "abc").await?;
-    ensure!(reply == Reply::Conflict, "old epoch was extended past 120s");
+    ensure!(
+        matches!(reply, Reply::Conflict(_)),
+        "old epoch was extended past 120s"
+    );
     Ok(())
 }
 
@@ -179,7 +186,7 @@ async fn rejects_replayed_proof_even_at_new_price() -> Result<()> {
     // The same nonce also meets the increased price. Changing author must not reset spending.
     for challenge in [price, client.challenge(PIXEL).await?] {
         let replay = client.paint(PIXEL, challenge, VALID, "other").await?;
-        ensure!(replay == Reply::Conflict, "reused proof");
+        ensure!(matches!(replay, Reply::Conflict(_)), "reused proof");
     }
     Ok(())
 }
@@ -200,7 +207,7 @@ impl Server {
                 axum::serve(listener, app).await?;
                 Ok(())
             } else {
-                simulator::run(listener).await
+                simulator::run(listener, usize::from(TEST_CONNECTIONS)).await
             }
         });
         Ok(Self { base, client, task })
@@ -313,9 +320,11 @@ async fn rejects_bad_challenge_before_scheduling() -> Result<()> {
         let price = async move || Json(json!({"epoch":epoch,"bits":bits,"kib":kib}));
         let app = Router::new().route("/api/challenge", get(price));
         let server = Server::start(Some(app)).await?;
+        let result = server.client.challenge(PIXEL).await;
+        let error = result.err().context("accepted invalid price or epoch")?;
         ensure!(
-            server.client.challenge(PIXEL).await.is_err(),
-            "invalid price or epoch"
+            http_status(&error).is_none(),
+            "bad payload reported as HTTP failure"
         );
     }
     Ok(())
@@ -335,7 +344,8 @@ async fn paint_does_not_follow_redirects() -> Result<()> {
     let server = Server::start(Some(app)).await?;
     let price = Client::dry().challenge(PIXEL).await?;
     let response = server.client.paint(PIXEL, price, VALID, "abc").await;
-    ensure!(response.is_err(), "redirect followed");
+    let error = response.err().context("redirect followed")?;
+    ensure!(http_status(&error) == Some(307), "lost redirect status");
     Ok(())
 }
 
@@ -380,7 +390,7 @@ async fn ensure_bad_work_rejected(client: &Client, price: Challenge) -> Result<(
 async fn idle_quotes_leave_room_for_the_simulator_control_channel() -> Result<()> {
     use futures_util::future::join_all;
     let server = Server::start(None).await?;
-    let columns = 0..u16::try_from(simulator::MAX_CONNECTIONS)?;
+    let columns = 0..TEST_CONNECTIONS;
     let quotes = columns.map(|column| server.client.challenge(Pixel { x: column, ..PIXEL }));
     for quote in timeout(DEADLINE, join_all(quotes)).await? {
         let _price = quote?;
@@ -395,6 +405,48 @@ async fn idle_quotes_leave_room_for_the_simulator_control_channel() -> Result<()
 }
 
 #[tokio::test]
+async fn simulator_pricing_delay_is_independent_and_persistent() -> Result<()> {
+    use tokio::time::Instant;
+    let server = Server::start(None).await?;
+    let client = &server.client;
+    let price = client.challenge(PIXEL).await?;
+    server.control(json!({"pricing_delay_ms": 25})).await?;
+    for _ in 0..2 {
+        let start = Instant::now();
+        let quote = timeout(DEADLINE, client.challenge(PIXEL)).await??;
+        ensure!(
+            start.elapsed() >= Duration::from_millis(25),
+            "undelayed price"
+        );
+        ensure!(quote == price, "delay changed the price");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pricing_delay_preserves_post_limits_and_can_be_reset() -> Result<()> {
+    let server = Server::start(None).await?;
+    let client = &server.client;
+    let price = client.challenge(PIXEL).await?;
+    server
+        .control(json!({"pricing_delay_ms": 30_000, "status": 429}))
+        .await?;
+    let invalid = server
+        .control(json!({"pricing_delay_ms": 30_001, "status": 403}))
+        .await;
+    ensure!(invalid.is_err(), "accepted excessive pricing delay");
+    let reply = timeout(DEADLINE, client.paint(PIXEL, price, VALID, "abc")).await??;
+    ensure!(
+        reply == Reply::Limited(Duration::from_secs(60)),
+        "lost POST limit"
+    );
+    server.control(json!({"pricing_delay_ms": 0})).await?;
+    let reset = timeout(DEADLINE, client.challenge(PIXEL)).await??;
+    ensure!(reset == price, "could not reset pricing delay");
+    Ok(())
+}
+
+#[tokio::test]
 async fn simulator_reports_non_success_without_writes() -> Result<()> {
     let server = Server::start(None).await?;
     let client = &server.client;
@@ -402,7 +454,7 @@ async fn simulator_reports_non_success_without_writes() -> Result<()> {
     ensure_bad_work_rejected(client, price).await?;
     for (code, expected) in [
         (403, Reply::Closed("Canvas is closed".into())),
-        (409, Reply::Conflict),
+        (409, Reply::Conflict(Conflict::default())),
         (429, Reply::Limited(Duration::from_secs(60))),
         (503, Reply::Server(503)),
     ] {
@@ -448,7 +500,10 @@ async fn simulator_expires_outstanding_work() -> Result<()> {
         "epoch not rotated"
     );
     let reply = client.paint(PIXEL, price, OTHER_VALID, "abc").await?;
-    ensure!(reply == Reply::Conflict, "expired proof accepted");
+    ensure!(
+        matches!(reply, Reply::Conflict(details) if details.bits == Some(price.bits)),
+        "expired proof accepted or advertised price lost"
+    );
     Ok(())
 }
 
@@ -538,7 +593,7 @@ async fn spend_concurrently(client: &Client, price: Challenge) -> Result<()> {
     ensure!(
         matches!(
             (first?, second?),
-            (Reply::Accepted, Reply::Conflict) | (Reply::Conflict, Reply::Accepted)
+            (Reply::Accepted, Reply::Conflict(_)) | (Reply::Conflict(_), Reply::Accepted)
         ),
         "non-atomic spend"
     );
@@ -561,7 +616,7 @@ async fn dry_epoch_accepts_previous_once_but_not_expired_work() -> Result<()> {
         ..price
     };
     let reply = client.paint(PIXEL, expired, OTHER_VALID, "abc").await?;
-    ensure!(reply == Reply::Conflict, "older epoch accepted");
+    ensure!(matches!(reply, Reply::Conflict(_)), "older epoch accepted");
     Ok(())
 }
 
@@ -606,6 +661,132 @@ async fn forbidden_preserves_safe_reason_even_when_body_is_oversized() -> Result
     Ok(())
 }
 
+async fn check_conflict(body: String, bits: Option<u8>, reason: Option<String>) -> Result<()> {
+    let price = Client::dry().challenge(PIXEL).await?;
+    let response = move || ready((StatusCode::CONFLICT, body.clone()));
+    let app = Router::new().route("/api/paint", post(response));
+    let server = Server::start(Some(app)).await?;
+    let reply = server.client.paint(PIXEL, price, VALID, "abc").await?;
+    ensure!(
+        reply == Reply::Conflict(Conflict { bits, reason }),
+        "lost or unsafe conflict details"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflict_keeps_only_bounded_advisory_fields() -> Result<()> {
+    let rejected = json!({"bits":9,"error":"old\n\u{1b} price","nonce":123});
+    check_conflict(rejected.to_string(), Some(9), Some("old price".into())).await?;
+    let oversized = json!({"bits":256,"message":"é".repeat(300)});
+    check_conflict(oversized.to_string(), None, Some("é".repeat(256))).await?;
+    let malformed = json!({"bits":12,"error":false});
+    check_conflict(malformed.to_string(), Some(12), None).await?;
+    let fallback = json!({"error":"\n \t","message":"duplicate"});
+    check_conflict(fallback.to_string(), None, Some("duplicate".into())).await
+}
+
+#[tokio::test]
+async fn invalid_or_oversized_bodies_never_turn_conflicts_into_ambiguous_writes() -> Result<()> {
+    let oversized = json!({"bits":9,"message":"a".repeat(17 * 1024)});
+    check_conflict(oversized.to_string(), None, None).await?;
+    check_conflict(r#"{"error":"secret""#.into(), None, None).await?;
+    check_conflict("private response".into(), None, None).await
+}
+
+async fn stop_after_handoff(client: &Client, price: Challenge) -> Result<Reply> {
+    use core::pin::pin;
+    use futures_util::poll;
+    let writer = client.clone();
+    let mut pending = pin!(writer.paint(PIXEL, price, VALID, "abc"));
+    ensure!(poll!(&mut pending).is_pending(), "expected HTTP handoff");
+    client.stop_diagnostics();
+    timeout(DEADLINE, pending).await?
+}
+
+#[tokio::test]
+async fn stopping_before_headers_only_skips_diagnostics_for_existing_posts() -> Result<()> {
+    let server = Server::start(Some(feedback(StatusCode::CONFLICT))).await?;
+    let price = Client::dry().challenge(PIXEL).await?;
+    let stopped = stop_after_handoff(&server.client, price).await?;
+    ensure!(
+        stopped == Reply::Conflict(Conflict::default()),
+        "lost late 409 or read its body"
+    );
+    let resumed = server.client.paint(PIXEL, price, VALID, "abc").await?;
+    ensure!(
+        matches!(resumed, Reply::Conflict(details) if details.reason.as_deref() == Some("bad color")),
+        "lost diagnostics after resume"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_diagnostics_never_converts_a_truncated_ack_to_success() -> Result<()> {
+    let server = Server::start(None).await?;
+    server.control(json!({"drop_after_accept":true})).await?;
+    let price = server.client.challenge(PIXEL).await?;
+    let result = stop_after_handoff(&server.client, price).await;
+    ensure!(
+        result.is_err(),
+        "missing acknowledgement treated as success"
+    );
+    ensure!(
+        server.client.snapshot().await?.1.matches(PIXEL),
+        "write cancelled"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_diagnostics_preserves_server_limits_and_prohibitions() -> Result<()> {
+    let price = Client::dry().challenge(PIXEL).await?;
+    for (status, expected) in [
+        (StatusCode::FORBIDDEN, Reply::Closed("bad color".into())),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Reply::Limited(Duration::from_secs(75)),
+        ),
+    ] {
+        let server = Server::start(Some(feedback(status))).await?;
+        let reply = stop_after_handoff(&server.client, price).await?;
+        ensure!(reply == expected, "lost {status} while stopping");
+    }
+    Ok(())
+}
+
+fn stalled_response(status: StatusCode) -> Router {
+    use axum::body::{Body, Bytes};
+    use futures_util::stream;
+    use std::io;
+    let response = async move || {
+        let body = Body::from_stream(stream::pending::<io::Result<Bytes>>());
+        (status, [(header::RETRY_AFTER, "75")], body)
+    };
+    Router::new().route("/api/paint", post(response))
+}
+
+#[tokio::test]
+async fn stalled_refusal_body_does_not_hide_the_status() -> Result<()> {
+    let price = Client::dry().challenge(PIXEL).await?;
+    for (status, expected) in [
+        (StatusCode::CONFLICT, Reply::Conflict(Conflict::default())),
+        (
+            StatusCode::FORBIDDEN,
+            Reply::Closed("Canvas is closed".into()),
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Reply::Limited(Duration::from_secs(75)),
+        ),
+    ] {
+        let server = Server::start(Some(stalled_response(status))).await?;
+        let reply = timeout(DEADLINE, server.client.paint(PIXEL, price, VALID, "abc")).await??;
+        ensure!(reply == expected, "stalled body hid {status}");
+    }
+    Ok(())
+}
+
 fn denied(path: &str, status: StatusCode) -> Router {
     let refusal = async move || (status, [(header::RETRY_AFTER, "123")], "board closed");
     match path {
@@ -629,10 +810,78 @@ async fn get_error(path: &str, status: StatusCode) -> Result<anyhow::Error> {
 }
 
 #[tokio::test]
+async fn get_errors_do_not_expose_coordinates_or_unstructured_refusals() -> Result<()> {
+    for (status, body) in [
+        (StatusCode::BAD_REQUEST, "unavailable"),
+        (StatusCode::FORBIDDEN, "private data: /challenge?x=10&y=20"),
+        (
+            StatusCode::FORBIDDEN,
+            r#"{"message":"private data: ?x=10&y=20"}"#,
+        ),
+    ] {
+        let refusal = async move || (status, body);
+        let app = Router::new().route("/api/challenge", get(refusal));
+        let server = Server::start(Some(app)).await?;
+        let result = server.client.challenge(PIXEL).await;
+        let error = result.err().context("ignored refusal")?;
+        ensure!(http_status(&error) == Some(status.as_u16()), "lost status");
+        let rendered = format!("{error:#}");
+        ensure!(!rendered.contains("x=10"), "query leaked");
+        ensure!(!rendered.contains("private data"), "response body leaked");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_transport_errors_do_not_expose_coordinates() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+    let disconnect = async {
+        let (socket, _) = listener.accept().await?;
+        drop(socket);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, closed) = tokio::join!(client.challenge(PIXEL), disconnect);
+    closed?;
+    let error = result.err().context("accepted missing response")?;
+    ensure!(http_status(&error).is_none(), "transport error has status");
+    ensure!(
+        !format!("{error:#}").contains("x=10"),
+        "transport leaked query"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unexpected_get_status_survives_context_without_parsing_text() -> Result<()> {
+    for (path, status) in [
+        ("/api/config", StatusCode::NO_CONTENT),
+        ("/api/board", StatusCode::BAD_GATEWAY),
+        ("/api/challenge", StatusCode::BAD_REQUEST),
+    ] {
+        let error = get_error(path, status).await?.context("HTTP 429");
+        ensure!(
+            http_status(&error) == Some(status.as_u16()),
+            "lost status for {path}"
+        );
+        ensure!(
+            !forbidden(&error) && retry_after(&error).is_none(),
+            "false refusal"
+        );
+    }
+    ensure!(
+        http_status(&anyhow::anyhow!("HTTP 429")).is_none(),
+        "matched untyped error"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn all_get_limits_survive_context_and_optional_heat() -> Result<()> {
     for path in ["/api/config", "/api/board", "/api/heat", "/api/challenge"] {
         let error = get_error(path, StatusCode::TOO_MANY_REQUESTS).await?;
         ensure!(!forbidden(&error), "throttling is not permanent");
+        ensure!(http_status(&error) == Some(429), "lost 429 for {path}");
         ensure!(
             retry_after(&error) == Some(Duration::from_secs(123)),
             "lost limit for {path}"
@@ -650,6 +899,7 @@ async fn forbidden_gets_are_not_transient_even_for_heat() -> Result<()> {
     for path in ["/api/config", "/api/board", "/api/heat", "/api/challenge"] {
         let error = get_error(path, StatusCode::FORBIDDEN).await?;
         ensure!(forbidden(&error), "lost 403 for {path}");
+        ensure!(http_status(&error) == Some(403), "misclassified {path}");
         ensure!(
             retry_after(&error).is_none(),
             "403 with Retry-After was treated as temporary"

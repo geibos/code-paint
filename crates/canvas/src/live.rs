@@ -1,4 +1,4 @@
-use crate::{Attempt, Config, Refresh, Reply, Source, Update, validate_work};
+use crate::{Attempt, Config, Conflict, Refresh, Reply, Source, Update, validate_work};
 use anyhow::{Context as _, Result, bail, ensure};
 use core::{fmt, net::SocketAddr, time::Duration};
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -10,8 +10,12 @@ use reqwest::{
     redirect, retry,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{sync::Arc, time::SystemTime};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::timeout,
+};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{Error as SocketError, Message, protocol::WebSocketConfig},
@@ -23,39 +27,61 @@ const CONNECT: Duration = Duration::from_secs(8);
 const IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
-struct Throttled(Duration);
+enum HttpFailure {
+    Throttled(Duration),
+    Forbidden(&'static str),
+    Get(StatusCode, String),
+    Paint(StatusCode),
+}
 
-impl fmt::Display for Throttled {
+impl fmt::Display for HttpFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Canvas HTTP 429: retry after {} s", self.0.as_secs_f64())
+        match self {
+            Self::Throttled(wait) => {
+                write!(f, "Canvas HTTP 429: retry after {} s", wait.as_secs_f64())
+            }
+            Self::Forbidden(reason) => write!(f, "Canvas HTTP 403: {reason}"),
+            Self::Get(status, path) => write!(f, "Canvas {path}: {status}"),
+            Self::Paint(status) => write!(f, "Unexpected Canvas paint status: {status}"),
+        }
     }
 }
 
-#[derive(Debug)]
-struct Forbidden(String);
-
-impl fmt::Display for Forbidden {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Canvas HTTP 403: {}", self.0)
-    }
+/// Recover a failed GET or unexpected POST status through added error context.
+/// Transport and decoding failures have no status.
+#[must_use]
+pub fn http_status(error: &anyhow::Error) -> Option<u16> {
+    Some(match error.downcast_ref::<HttpFailure>()? {
+        HttpFailure::Throttled(_) => 429,
+        HttpFailure::Forbidden(_) => 403,
+        HttpFailure::Get(status, _) | HttpFailure::Paint(status) => status.as_u16(),
+    })
 }
 
 /// Return whether this Canvas GET failed permanently with a server prohibition.
 #[must_use]
 pub fn forbidden(error: &anyhow::Error) -> bool {
-    error.is::<Forbidden>()
+    matches!(
+        error.downcast_ref::<HttpFailure>(),
+        Some(HttpFailure::Forbidden(_))
+    )
 }
 
 /// Retrieve the server's wait interval from a rate-limited Canvas GET, even with added context.
 #[must_use]
 pub fn retry_after(error: &anyhow::Error) -> Option<Duration> {
-    error.downcast_ref::<Throttled>().map(|limited| limited.0)
+    if let Some(HttpFailure::Throttled(wait)) = error.downcast_ref::<HttpFailure>() {
+        Some(*wait)
+    } else {
+        None
+    }
 }
 
 pub(super) struct Remote {
     http: Client,
     api: String,
     websocket: String,
+    stop_diagnostics: Notify,
 }
 
 #[derive(Deserialize)]
@@ -134,23 +160,28 @@ impl Remote {
             http,
             api,
             websocket,
+            stop_diagnostics: Notify::new(),
         })
     }
 
     async fn get(&self, path: &str) -> Result<Response> {
-        let response = self.http.get(format!("{}/{path}", self.api)).send().await?;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            bail!(Throttled(retry_delay(response.headers())));
+        let response = self
+            .http
+            .get(format!("{}/{path}", self.api))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        match response.status() {
+            StatusCode::OK => Ok(response),
+            StatusCode::TOO_MANY_REQUESTS => {
+                bail!(HttpFailure::Throttled(retry_delay(response.headers())))
+            }
+            StatusCode::FORBIDDEN => bail!(HttpFailure::Forbidden(get_denial(response).await)),
+            status => {
+                let endpoint = path.split_once('?').map_or(path, |(name, _)| name);
+                bail!(HttpFailure::Get(status, endpoint.into()))
+            }
         }
-        if response.status() == StatusCode::FORBIDDEN {
-            bail!(Forbidden(denial_reason(response).await));
-        }
-        ensure!(
-            response.status() == StatusCode::OK,
-            "Canvas {path}: {}",
-            response.status()
-        );
-        Ok(response)
     }
 
     async fn settings(&self) -> Result<(Settings, usize)> {
@@ -215,6 +246,10 @@ impl Remote {
         })
     }
 
+    pub(super) fn stop_diagnostics(&self) {
+        self.stop_diagnostics.notify_waiters();
+    }
+
     pub(super) async fn paint(&self, attempt: Attempt<'_>) -> Result<Reply> {
         validate_work(attempt.challenge.bits, attempt.challenge.kib)?;
         let payload = Submission {
@@ -225,13 +260,15 @@ impl Remote {
             nonce: attempt.nonce,
             name: attempt.name,
         };
+        // Register before handoff: notify_waiters also reaches unpolled Notified futures.
+        let stopped = self.stop_diagnostics.notified();
         let response = self
             .http
             .post(format!("{}/paint", self.api))
             .json(&payload)
             .send()
             .await?;
-        classify(response).await
+        classify(response, stopped).await
     }
 
     /// cancel-safe: yes; dropping the receiver discards the connection and its partial frame.
@@ -297,19 +334,56 @@ fn resolve_layers(pixels: Result<()>, heat: Result<Vec<u8>>) -> Result<OptionalH
     };
     let limits = [board.as_ref().err(), map.as_ref().err()];
     if let Some(delay) = limits.into_iter().flatten().filter_map(retry_after).max() {
-        bail!(Throttled(delay));
+        bail!(HttpFailure::Throttled(delay));
     }
     board.context("Invalid Canvas RGB board")?;
     Ok(map.ok())
 }
 
-async fn denial_reason(response: Response) -> String {
-    // A read failure must never turn an explicit stop into a retryable error.
-    let bytes = body(response).await.unwrap_or_default();
-    reason(&bytes, "Canvas is closed")
+/// cancel-safe: yes; only the optional reason is discarded, never the refusal.
+async fn refusal_body(response: Response) -> Vec<u8> {
+    // A slow or malformed diagnostic must not hide a definitive 403 or 409.
+    match timeout(Duration::from_millis(500), body(response)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(_) => Vec::new(),
+    }
 }
 
-async fn classify(response: Response) -> Result<Reply> {
+async fn get_denial(response: Response) -> &'static str {
+    // GET errors may echo a request URL even inside an error field.
+    let bytes = refusal_body(response).await;
+    let known = ["board closed", "event ended", "Canvas is closed"];
+    let message = reason(&bytes, "");
+    known
+        .into_iter()
+        .find(|text| text.as_bytes() == bytes || *text == message)
+        .unwrap_or("Canvas is closed")
+}
+
+async fn conflict(
+    diagnostic: impl Future<Output = Vec<u8>>,
+    stopped: impl Future<Output = ()>,
+) -> Conflict {
+    let bytes = tokio::select! {
+        biased;
+        () = stopped => return Conflict::default(),
+        bytes = diagnostic => bytes,
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
+        return Conflict::default();
+    };
+    // Ignore malformed fields independently, and never use the raw body as a reason.
+    let bits = payload
+        .get("bits")
+        .and_then(Value::as_u64)
+        .and_then(|difficulty| u8::try_from(difficulty).ok());
+    let reason = ["error", "message"]
+        .into_iter()
+        .find_map(|key| safe_text(payload.get(key)?.as_str()?));
+    Conflict { bits, reason }
+}
+
+async fn classify(response: Response, stopped: impl Future<Output = ()>) -> Result<Reply> {
     Ok(match response.status() {
         StatusCode::OK => {
             // A truncated response, even after seeing headers, needs reconciliation.
@@ -320,11 +394,13 @@ async fn classify(response: Response) -> Result<Reply> {
             &body(response).await?,
             "Canvas rejected the request",
         )),
-        StatusCode::FORBIDDEN => Reply::Closed(denial_reason(response).await),
-        StatusCode::CONFLICT => Reply::Conflict,
+        StatusCode::FORBIDDEN => {
+            Reply::Closed(reason(&refusal_body(response).await, "Canvas is closed"))
+        }
+        StatusCode::CONFLICT => Reply::Conflict(conflict(refusal_body(response), stopped).await),
         StatusCode::TOO_MANY_REQUESTS => Reply::Limited(retry_delay(response.headers())),
         status if status.is_server_error() => Reply::Server(status.as_u16()),
-        status => bail!("Unexpected Canvas paint status: {status}"),
+        status => bail!(HttpFailure::Paint(status)),
     })
 }
 
@@ -371,7 +447,11 @@ fn parse_pixel(line: &str) -> Result<Pixel> {
 
 async fn read_exact(mut response: Response, mut dest: &mut [u8]) -> Result<()> {
     // Bound the *decompressed* body, including chunked gzip responses without a length.
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         let (prefix, rest) = dest
             .split_at_mut_checked(chunk.len())
             .context("Oversized Canvas response")?;
@@ -382,9 +462,14 @@ async fn read_exact(mut response: Response, mut dest: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// cancel-safe: yes; cancellation drops the response and its partial body together.
 async fn body(mut response: Response) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         ensure!(
             bytes.len().saturating_add(chunk.len()) <= MAX_JSON,
             "Canvas response too large"
@@ -400,20 +485,19 @@ fn reason(bytes: &[u8], fallback: &str) -> String {
         #[serde(alias = "message")]
         error: String,
     }
-    let error = serde_json::from_slice::<Rejection>(bytes).map_or_else(
-        |_| String::from_utf8_lossy(bytes).into_owned(),
-        |rejection| rejection.error,
-    );
-    let message: String = error
+    serde_json::from_slice::<Rejection>(bytes)
+        .ok()
+        .and_then(|rejection| safe_text(&rejection.error))
+        .unwrap_or_else(|| fallback.into())
+}
+
+fn safe_text(text: &str) -> Option<String> {
+    let message: String = text
         .chars()
         .filter(|letter| !letter.is_control())
         .take(256)
         .collect();
-    if message.trim().is_empty() {
-        fallback.into()
-    } else {
-        message
-    }
+    (!message.trim().is_empty()).then_some(message)
 }
 
 fn retry_delay(headers: &HeaderMap) -> Duration {
@@ -430,3 +514,6 @@ fn retry_delay(headers: &HeaderMap) -> Duration {
     }
     Duration::from_secs(60)
 }
+
+#[cfg(test)]
+mod tests;

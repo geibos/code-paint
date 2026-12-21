@@ -3,6 +3,7 @@
 use std::{
     ptr,
     sync::{Mutex, PoisonError},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -11,7 +12,7 @@ use khronos_egl as egl;
 use model::Challenge;
 
 use crate::{
-    cpu,
+    cpu, gpu,
     limits::{MAX_BATCH, memory_kib},
 };
 
@@ -403,15 +404,15 @@ impl Gpu {
         challenge: &Challenge,
         inputs: &[[u8; 15]],
     ) -> Result<Digests> {
-        self.hash_until(challenge, inputs, || false)
+        self.hash_until((challenge, inputs), || false, None)
     }
 
     /// Report only complete commands when cancellation interrupts a split batch.
     pub(super) fn hash_until(
         &mut self,
-        challenge: &Challenge,
-        inputs: &[[u8; 15]],
+        (challenge, inputs): gpu::Inputs<'_>,
         mut cancelled: impl FnMut() -> bool,
+        mut wait: Option<&mut Duration>,
     ) -> Result<Digests> {
         let chunk = batch_size(challenge, inputs.len(), self.device.budget)?;
         if chunk == 0 {
@@ -424,7 +425,7 @@ impl Gpu {
             if cancelled() {
                 break;
             }
-            self.dispatch(challenge, messages, digests)?;
+            self.dispatch((challenge, messages), digests, wait.as_deref_mut())?;
             completed = completed.saturating_add(digests.len());
         }
         output.truncate(completed);
@@ -448,9 +449,9 @@ impl Gpu {
 
     fn dispatch(
         &self,
-        challenge: &Challenge,
-        messages: &[[u8; 15]],
+        (challenge, messages): gpu::Inputs<'_>,
         digests: &mut [[u8; 32]],
+        wait: Option<&mut Duration>,
     ) -> Result<()> {
         let graphics = &self.graphics;
         let count = u32::try_from(messages.len())?;
@@ -465,11 +466,13 @@ impl Gpu {
         }
         check_gl(graphics, "uploading OpenGL inputs")?;
         self.run_stages(challenge.kib, count);
-        // SAFETY: GetBufferSubData is synchronous; digests exclusively borrows
-        // the output and has the same count as the dispatched messages.
-        unsafe {
-            graphics.get_buffer_sub_data(SHADER_STORAGE_BUFFER, 0, digests.as_flattened_mut());
-        }
+        gpu::timed_wait(wait, || {
+            // SAFETY: GetBufferSubData is synchronous; digests exclusively borrows
+            // the output and has the same count as the dispatched messages.
+            unsafe {
+                graphics.get_buffer_sub_data(SHADER_STORAGE_BUFFER, 0, digests.as_flattened_mut());
+            }
+        });
         check_gl(graphics, "executing OpenGL Argon2id")
     }
 
@@ -607,7 +610,11 @@ mod tests {
         gpu.device.budget = 128 << 10;
         let mut stop = [false, true].into_iter();
         let actual = gpu
-            .hash_until(&challenge, &[[5; 15]; 5], || stop.next().unwrap_or(true))
+            .hash_until(
+                (&challenge, &[[5; 15]; 5]),
+                || stop.next().unwrap_or(true),
+                None,
+            )
             .expect("first dispatch");
         let expected = cpu::hash_batch(&challenge, &[[5; 15]; 2]).expect("CPU reference");
         assert_eq!(actual, expected, "only the completed GL dispatch counts");

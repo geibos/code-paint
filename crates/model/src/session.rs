@@ -81,6 +81,8 @@ pub struct Snapshot {
     pub queued: usize,
     /// Coordinator pipeline occupancy, independent of unpriced image coordinates.
     pub queues: crate::Queues,
+    /// Local operation metrics for the coordinator.
+    pub http: crate::HttpStats,
     /// Elapsed job time in seconds.
     pub elapsed: f64,
     /// Observed confirmed writes per second.

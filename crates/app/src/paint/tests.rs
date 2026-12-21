@@ -1,9 +1,9 @@
-use super::{Feed, Pipeline, Receipt, Report, Saved, gate::Gate};
+use super::{Feed, Pipeline, Receipt, Report, Saved, Timed, gate::Gate};
 use crate::Runtime;
 use anyhow::{Context as _, Result, ensure};
-use canvas::{Client, Reply, Update};
+use canvas::{Client, Conflict, Reply, Update};
 use core::{
-    future::poll_fn,
+    future::{poll_fn, ready as completed},
     pin::pin,
     sync::atomic::AtomicBool,
     task::{Context, Poll, Waker},
@@ -19,8 +19,9 @@ use std::{
 use storage::{Checkpoint, Mark, Store};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
-    net::TcpListener,
-    sync::{mpsc, oneshot},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::timeout,
 };
 
 fn refused_handshake(update: Update) -> Result<Runtime> {
@@ -140,19 +141,18 @@ fn submission(app: &Runtime, index: usize) -> Result<Solution> {
 fn enqueue(app: &mut Runtime, index: usize, reply: Reply) -> Result<()> {
     let solution = submission(app, index)?;
     let pipe = app.pipeline.as_mut().context("active pipeline")?;
+    let admitted = Instant::now();
     let _task = pipe.writes.spawn(async move {
-        Receipt::Sent {
+        Receipt::Sent(
             solution,
-            duration: Duration::ZERO,
-            response: Ok(reply),
-        }
+            Timed::measure(admitted, completed(Ok(reply))).await,
+        )
     });
     Ok(())
 }
 
 #[tokio::test]
 async fn receipt_wakes_a_stalled_publisher_and_stops_on_limit() -> Result<()> {
-    use tokio::time::timeout;
     let mut app = pending_pair()?;
     enqueue(&mut app, 0, Reply::Limited(Duration::from_secs(60)))?;
     let ready = timeout(
@@ -220,12 +220,11 @@ async fn a_rate_limit_revokes_an_unstarted_board_request() -> Result<()> {
     )?;
     ensure!(app.view.phase == Phase::Paused, "pause all admissions");
     let draining = app.pipeline.as_mut().context("draining")?;
-    let report = draining
-        .requests
-        .join_next()
-        .await
-        .context("board request")??;
-    ensure!(matches!(report, Report::Cancelled), "GET after 429");
+    let report = draining.requests.join_next().await.context("RGB")??;
+    ensure!(matches!(report, Report::Colors(None)), "GET after 429");
+    app.handle_report(report)?;
+    app.metrics.refresh(&mut app.view);
+    ensure!(app.view.http.board.total == 0, "no cancelled calls");
     ensure!(app.ensure_rate_limit().is_err(), "respect Retry-After");
     app.shutdown_writes().await
 }
@@ -281,7 +280,7 @@ async fn one_conflict_does_not_freeze_its_neighbour() -> Result<()> {
         .as_mut()
         .context("job")?
         .transition(0, Mark::Pending);
-    app.receipt(first, Ok(Reply::Conflict))?;
+    app.receipt(first, Ok(Reply::Conflict(Conflict::default())))?;
     app.synchronize()?;
     ensure!(app.view.synced, "do not reload on one conflict");
     let job = app.job.as_mut().context("job")?;
@@ -303,7 +302,10 @@ async fn conflict_tail_refreshes_once_and_skips_a_new_match() -> Result<()> {
     for index in 0..2 {
         let job = app.job.as_mut().context("job")?;
         job.transition(index, Mark::Pending);
-        app.receipt(submission(&app, index)?, Ok(Reply::Conflict))?;
+        app.receipt(
+            submission(&app, index)?,
+            Ok(Reply::Conflict(Conflict::default())),
+        )?;
     }
     app.synchronize()?;
     app.synchronize()?;
@@ -519,6 +521,15 @@ async fn rejected_intent_transaction_stops_pass_without_submitting() -> Result<(
     Ok(())
 }
 
+fn check_detached_posts(app: &mut Runtime) -> Result<()> {
+    app.metrics.refresh(&mut app.view);
+    let posts = app.view.http.publish;
+    ensure!(posts.total == 2, "both detached receipts");
+    ensure!(posts.status.success == 1, "one accepted");
+    ensure!(posts.status.limited == 1, "one limited");
+    Ok(())
+}
+
 #[tokio::test]
 async fn failed_journal_drains_late_limits_without_overwriting_pending() -> Result<()> {
     let mut app = pending_pair()?;
@@ -533,6 +544,7 @@ async fn failed_journal_drains_late_limits_without_overwriting_pending() -> Resu
     app.progress(ready)?;
     app.shutdown_writes().await?;
     ensure!(app.ensure_rate_limit().is_err(), "Retry-After lost");
+    check_detached_posts(&mut app)?;
     ensure!(app.pause_until.is_none(), "scheduled a failed pass");
     let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
     ensure!(marks == [Mark::Pending; 2], "failed job wrote receipts");
@@ -540,7 +552,7 @@ async fn failed_journal_drains_late_limits_without_overwriting_pending() -> Resu
 }
 
 /// cancel-safe: yes; timeout drops the test listener and any accepted socket.
-async fn refuse_quote(listener: TcpListener) -> Result<()> {
+async fn accept_read(listener: TcpListener) -> Result<TcpStream> {
     let (mut socket, _) = listener.accept().await?;
     let mut request = BufReader::new(&mut socket).lines();
     while let Some(line) = request.next_line().await? {
@@ -548,37 +560,40 @@ async fn refuse_quote(listener: TcpListener) -> Result<()> {
             break;
         }
     }
+    Ok(socket)
+}
+
+/// cancel-safe: yes; the listener is local and no request is retried.
+async fn refuse_read(mut socket: TcpStream) -> Result<()> {
     let reply = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\n\r\n";
     socket.write_all(reply).await?;
     Ok(())
 }
 
-fn start_quote(app: &mut Runtime, client: Client) -> Result<oneshot::Receiver<()>> {
+async fn start_quote(app: &mut Runtime) -> Result<TcpStream> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let pipe = app.pipeline.as_mut().context("pipeline")?;
-    let (sent, received) = oneshot::channel();
-    let _task = pipe.requests.spawn(async move {
-        let quote = client.challenge(Pixel::default()).await;
-        let _ = sent.send(());
-        Report::Quote(0, Duration::ZERO, quote)
-    });
-    Ok(received)
+    pipe.client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+    pipe.schedule_quote(app.job.as_ref().context("job")?, 0, None);
+    timeout(Duration::from_secs(3), accept_read(listener)).await?
 }
 
 #[tokio::test]
 async fn failed_journal_waits_for_late_get_before_manual_resume() -> Result<()> {
-    use tokio::time::timeout;
     let mut app = pending_pair()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let client = Client::local(&format!("http://{}", listener.local_addr()?))?;
-    let received = start_quote(&mut app, client)?;
+    let socket = start_quote(&mut app).await?;
     app.store.record(vec![(2, Mark::Matched)])?;
     acknowledge(&mut app).await?;
     ensure!(app.action(Action::Resume).await.is_err(), "raced GET");
-    timeout(Duration::from_secs(3), refuse_quote(listener)).await??;
-    timeout(Duration::from_secs(3), received).await??;
-    app.tick()?;
+    let limit = Duration::from_secs(3);
+    timeout(limit, refuse_read(socket)).await??;
+    let ready = timeout(limit, Pipeline::next(app.pipeline.as_mut())).await??;
+    app.progress(ready)?;
     ensure!(!app.drain_writes(), "GET did not drain");
     ensure!(app.ensure_rate_limit().is_err(), "lost GET Retry-After");
+    app.metrics.refresh(&mut app.view);
+    let price = app.view.http.pricing;
+    ensure!(price.total == 1 && price.status.limited == 1, "late GET");
     ensure!(app.pause_until.is_none(), "unexpected retry");
     Ok(())
 }
@@ -620,6 +635,7 @@ async fn requested_resume_never_uses_an_expired_auto_retry() -> Result<()> {
     Ok(())
 }
 
+mod http;
 mod stages;
 
 #[test]
@@ -686,6 +702,11 @@ async fn stop_before_first_poll_reopens_unsent_intent() -> Result<()> {
     pipe.submit(sent, "invalid!".into(), None);
     app.pause(Phase::Stopped)?;
     app.shutdown_writes().await?;
+    app.metrics.refresh(&mut app.view);
+    ensure!(
+        app.view.http.publish.total == 0,
+        "unsent POST is not a call"
+    );
     let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
     ensure!(
         marks == [Mark::Open, Mark::Pending],
@@ -767,13 +788,13 @@ async fn rejection_stops_on_repeat_and_exposes_reason() -> Result<()> {
     let mut app = pending_pair()?;
     for index in 0..2 {
         let sent = submission(&app, index)?;
-        app.receipt(sent, Ok(Reply::Invalid("bad proof".into())))?;
+        app.receipt(sent, Ok(Reply::Invalid("private proof".into())))?;
     }
     ensure!(
         app.view.phase == Phase::Stopped,
         "recurring rejection stops the pass"
     );
-    ensure!(app.view.status.contains("bad proof"), "show the rejection");
+    http::check_safe_log(&app, "POST HTTP 400")?;
     app.shutdown_writes().await?;
     let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
     ensure!(marks == [Mark::Unresolved; 2], "no automatic replay");
@@ -784,12 +805,9 @@ async fn rejection_stops_on_repeat_and_exposes_reason() -> Result<()> {
 async fn forbidden_cancels_automatic_recovery() -> Result<()> {
     let mut app = pending_pair()?;
     let sent = submission(&app, 0)?;
-    app.receipt(sent, Ok(Reply::Closed("event ended".into())))?;
+    app.receipt(sent, Ok(Reply::Closed("private event".into())))?;
     ensure!(app.view.phase == Phase::Stopped, "forbidden is terminal");
-    ensure!(
-        app.view.status.contains("event ended"),
-        "show server reason"
-    );
+    http::check_safe_log(&app, "POST HTTP 403")?;
     ensure!(app.pause_until.is_none(), "manual review required");
     Ok(())
 }

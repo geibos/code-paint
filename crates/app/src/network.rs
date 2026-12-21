@@ -521,6 +521,14 @@ impl Runtime {
         self.view.coordinator && self.view.phase == Phase::Running && !self.blocked()
     }
 
+    pub(crate) fn has_work_demand(&self) -> bool {
+        self.can_issue()
+            && self.view.nodes.iter().any(|node| {
+                let active = self.deadlines.for_node(&node.id).count();
+                self.eligible(node, active)
+            })
+    }
+
     fn ready_pool(&self, slot: usize) -> Ready {
         let workers = self
             .view

@@ -10,6 +10,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::{Session, input::State, render};
 
+mod network;
+
 struct Operator {
     state: State,
     snapshot: Snapshot,

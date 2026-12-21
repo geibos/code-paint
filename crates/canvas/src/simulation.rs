@@ -1,4 +1,4 @@
-use crate::{Attempt, Config, Reply};
+use crate::{Attempt, Config, Conflict, Reply};
 use anyhow::{Context as _, Result, ensure};
 use argon2::{Algorithm, Argon2, Params, Version};
 use core::{
@@ -85,7 +85,7 @@ impl State {
             || self.price(index).bits != attempt.challenge.bits
             || attempt.challenge.kib != KIB
         {
-            return Err(Reply::Conflict);
+            return Err(Reply::Conflict(Conflict::default()));
         }
         Ok(proof)
     }
@@ -217,7 +217,7 @@ impl Simulation {
             return Ok(Reply::Invalid("Invalid proof of work".into()));
         }
         if zeros < u32::from(attempt.challenge.bits) {
-            return Ok(Reply::Conflict);
+            return Ok(Reply::Conflict(Conflict::default()));
         }
         self.commit(attempt).await
     }

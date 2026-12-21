@@ -1,15 +1,16 @@
 //! Bounded asynchronous work. Only this coordinator module can publish a pixel.
 use crate::runtime::Runtime;
 use anyhow::{Context as _, Error, Result, ensure};
-use canvas::{Client, Refresh, Reply, forbidden, retry_after};
+use canvas::{Client, Refresh, Reply, forbidden, http_status, retry_after};
 use cluster::Link;
-use core::time::Duration;
-use engine::{Job, Solution};
+use core::{fmt::Write as _, time::Duration};
+use engine::{HttpOutcome, Job, Operation, RequestTiming, Solution};
 use feed::{Action, Feed};
 use gate::{BlockFlag, Denied, Gate};
 use journal::Done;
 pub(crate) use journal::{Journal, Saved};
-use model::{Board, Challenge, Phase, Queues, Snapshot as View, Stage, WaitReason};
+use model::{Board, Challenge, HttpStats, Phase, Queues, Snapshot as View, Stage, WaitReason};
+use pressure::PriceWindow;
 use std::{collections::VecDeque, future::pending, time::Instant};
 use storage::Mark;
 use supply::{MAX_READY, Supply};
@@ -18,6 +19,7 @@ use tokio::{task::JoinSet, time::timeout};
 mod feed;
 mod gate;
 mod journal;
+mod pressure;
 mod supply;
 #[cfg(test)]
 mod tests;
@@ -54,26 +56,54 @@ pub(crate) struct Pipeline {
     logging: Vec<Solution>,
     approved: VecDeque<Solution>,
     supply: Supply,
+    window: PriceWindow,
+    // The feed owns one snapshot slot, moving from configuration to RGB.
+    reading: Option<Operation>,
     conflict_since: Option<Instant>,
     pricing: usize,
     verifying: usize,
 }
 
+struct Timed<Response> {
+    start: Duration,
+    service: Duration,
+    completed: Instant,
+    response: Result<Response>,
+}
+
+impl<Response> Timed<Response> {
+    // For gated requests this future is first polled only after permission is granted.
+    async fn measure(admitted: Instant, request: impl Future<Output = Result<Response>>) -> Self {
+        let started = Instant::now();
+        let response = request.await;
+        let completed = Instant::now();
+        Self {
+            start: started.saturating_duration_since(admitted),
+            service: completed.saturating_duration_since(started),
+            completed,
+            response,
+        }
+    }
+
+    fn timing(&self) -> RequestTiming {
+        RequestTiming {
+            start: self.start,
+            service: self.service,
+            delivery: self.completed.elapsed(),
+        }
+    }
+}
+
 enum Report {
-    Quote(usize, Duration, Result<Challenge>),
+    Quote(usize, Option<Timed<Challenge>>),
     Verified(Solution, bool),
-    Configured(Result<Refresh>),
-    Colors(Result<Board>),
-    Cancelled,
+    Configured(Option<Timed<Refresh>>),
+    Colors(Option<Timed<Board>>),
 }
 
 enum Receipt {
     Unsent(Solution, Denied),
-    Sent {
-        solution: Solution,
-        duration: Duration,
-        response: Result<Reply>,
-    },
+    Sent(Solution, Timed<Reply>),
 }
 
 pub(crate) struct Ready(Completion);
@@ -97,6 +127,8 @@ impl Pipeline {
             logging: Vec::new(),
             approved: VecDeque::new(),
             supply: Supply::default(),
+            window: PriceWindow::default(),
+            reading: None,
             conflict_since: None,
             pricing: 0,
             verifying: 0,
@@ -198,33 +230,35 @@ impl Pipeline {
             .min(MAX_READY.saturating_sub(leased))
     }
 
-    fn prefetch(&mut self, job: &mut Job, view: &View) {
+    fn prefetch(&mut self, job: &mut Job, view: &View, link: Option<&Link>) {
         self.supply.observe(&view.accepted_history);
-        if self.pricing == PRICE_WINDOW || job.unpriced() == 0 {
+        let limit = self.window.limit();
+        if self.pricing >= limit || job.unpriced() == 0 {
             return;
         }
         let target = self.ready_limit(job, view, job.leased());
-        let slots = PRICE_WINDOW.min(target.saturating_sub(job.available()));
+        let slots = limit.min(target.saturating_sub(job.available()));
         while self.pricing < slots && job.unpriced() != 0 && job.dirty() < PROGRESS_WATERMARK {
             let count = slots
                 .saturating_sub(self.pricing)
                 .min(PROGRESS_WATERMARK.saturating_sub(job.dirty()));
             for index in job.fetch(count) {
-                self.schedule_quote(job, index);
+                self.schedule_quote(job, index, link.map(Link::block_flag));
             }
         }
     }
 
-    fn schedule_quote(&mut self, job: &Job, index: usize) {
+    fn schedule_quote(&mut self, job: &Job, index: usize, blocked: Option<BlockFlag>) {
         let Some(pixel) = job.pixel(index) else {
             return;
         };
         let client = self.client.clone();
+        let gate = self.reads.clone();
         self.pricing = self.pricing.saturating_add(1);
+        let admitted = Instant::now();
         let _task = self.requests.spawn(async move {
-            let started = Instant::now();
-            let quote = client.challenge(pixel).await;
-            Report::Quote(index, started.elapsed(), quote)
+            let request = Timed::measure(admitted, client.challenge(pixel));
+            Report::Quote(index, gate.start(blocked, request).await.ok())
         });
     }
 
@@ -262,7 +296,7 @@ impl Pipeline {
         let leased = job.leased();
         let stage = |used, limit| Stage { used, limit };
         Queues {
-            pricing: stage(self.pricing, PRICE_WINDOW),
+            pricing: stage(self.pricing, self.window.limit()),
             ready: stage(job.available(), self.ready_limit(job, view, leased)),
             computing: stage(leased, self.computing_limit()),
             verify: stage(self.verify_used(), RETURN_LIMIT),
@@ -272,19 +306,33 @@ impl Pipeline {
         }
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn http_slots(&self, stats: &mut HttpStats) {
+        let stage = |used, limit| Stage { used, limit };
+        stats.pricing.slots = stage(self.pricing, self.window.limit());
+        stats.publish.slots = stage(self.writes.len(), WRITE_WINDOW);
+        stats.config.slots = stage(usize::from(self.reading == Some(Operation::Config)), 1);
+        stats.board.slots = stage(usize::from(self.reading == Some(Operation::Board)), 1);
+        stats.pricing_pressure = self.window.pressure();
+    }
+
+    fn refresh(&mut self, blocked: Option<BlockFlag>) {
         let client = self.client.clone();
-        let _task = self
-            .requests
-            .spawn(async move { Report::Configured(client.refresh().await) });
+        let gate = self.reads.clone();
+        self.reading = Some(Operation::Config);
+        let admitted = Instant::now();
+        let _task = self.requests.spawn(async move {
+            let request = Timed::measure(admitted, client.refresh());
+            Report::Configured(gate.start(blocked, request).await.ok())
+        });
     }
 
     fn read_board(&mut self, plan: Refresh, blocked: Option<BlockFlag>) {
         let gate = self.reads.clone();
+        self.reading = Some(Operation::Board);
+        let admitted = Instant::now();
         let _task = self.requests.spawn(async move {
-            gate.start(blocked, plan.read())
-                .await
-                .map_or(Report::Cancelled, Report::Colors)
+            let request = Timed::measure(admitted, plan.read());
+            Report::Colors(gate.start(blocked, request).await.ok())
         });
     }
 
@@ -293,17 +341,12 @@ impl Pipeline {
         let gate = self.feed.gate().clone();
         let work = solution.work;
         self.feed.submitted(work.pixel);
+        let admitted = Instant::now();
         let _task = self.writes.spawn(async move {
-            let started = Instant::now();
             let request = client.paint(work.pixel, work.challenge, solution.nonce, &author);
-            let response = match gate.start(blocked, request).await {
-                Ok(reply) => reply,
-                Err(reason) => return Receipt::Unsent(solution, reason),
-            };
-            Receipt::Sent {
-                solution,
-                duration: started.elapsed(),
-                response,
+            match gate.start(blocked, Timed::measure(admitted, request)).await {
+                Ok(reply) => Receipt::Sent(solution, reply),
+                Err(reason) => Receipt::Unsent(solution, reason),
             }
         });
     }
@@ -476,6 +519,9 @@ impl Runtime {
             .context("Missing Canvas connection")?;
         let action = pipe.synchronize(job);
         self.view.synced = matches!(action, Action::Ready | Action::Background);
+        if !self.view.synced {
+            pipe.window.suspend();
+        }
         self.view.deferred = job.deferred();
         pipe.feed
             .sync_detail()
@@ -496,7 +542,7 @@ impl Runtime {
                 self.pipeline
                     .as_mut()
                     .context("Missing pipeline")?
-                    .refresh();
+                    .refresh(self.link.as_ref().map(Link::block_flag));
             }
             Action::Wait | Action::Ready => {}
         }
@@ -534,8 +580,9 @@ impl Runtime {
             pipe.batch(job);
         }
         pipe.check_proofs();
-        pipe.prefetch(job, &self.view);
+        pipe.prefetch(job, &self.view, self.link.as_ref());
         self.distribute();
+        pressure::observe(self);
         Ok(())
     }
 
@@ -555,42 +602,75 @@ impl Runtime {
 
     fn handle_report(&mut self, report: Report) -> Result<()> {
         match report {
-            Report::Quote(index, duration, quote) => self.quote(index, duration, quote),
-            Report::Verified(solution, true) => self.verified(solution),
-            Report::Verified(solution, false) => self.reject_proof(solution),
-            Report::Configured(Ok(plan)) => self.request_board(plan),
-            Report::Colors(Ok(board)) => {
-                let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
-                pipe.feed.install(board);
-                Ok(())
+            Report::Quote(index, quote) => return self.quote(index, quote),
+            Report::Verified(..) if self.view.phase != Phase::Running => {
+                return self.check_finished();
             }
-            Report::Configured(Err(error)) | Report::Colors(Err(error)) => {
-                self.request_failed(&error)
+            Report::Verified(solution, true) => return self.verified(solution),
+            Report::Verified(solution, false) => return self.reject_proof(solution),
+            Report::Configured(config) => {
+                if let Some(plan) = self.snapshot_result(Operation::Config, config)? {
+                    self.request_board(plan)?;
+                }
             }
-            Report::Cancelled => Ok(()),
+            Report::Colors(colors) => {
+                if let Some(board) = self.snapshot_result(Operation::Board, colors)? {
+                    let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
+                    pipe.feed.install(board);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot_result<Response>(
+        &mut self,
+        operation: Operation,
+        read: Option<Timed<Response>>,
+    ) -> Result<Option<Response>> {
+        self.pipeline.as_mut().context("Missing pipeline")?.reading = None;
+        let Some(call) = read else {
+            return Ok(None);
+        };
+        self.record_http(operation, call.timing(), read_outcome(&call.response));
+        match call.response {
+            Ok(payload) if self.view.phase == Phase::Running => Ok(Some(payload)),
+            Ok(_) => Ok(None),
+            Err(error) => {
+                self.request_failed(operation, &error)?;
+                Ok(None)
+            }
         }
     }
 
-    fn quote(&mut self, index: usize, duration: Duration, quote: Result<Challenge>) -> Result<()> {
-        self.metrics.api(duration, false);
-        let pipe = self
-            .pipeline
-            .as_mut()
-            .context("Missing Canvas connection")?;
+    fn quote(&mut self, index: usize, read: Option<Timed<Challenge>>) -> Result<()> {
+        let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
         pipe.pricing = pipe.pricing.saturating_sub(1);
+        let Some(call) = read else {
+            return Ok(());
+        };
+        let timing = call.timing();
+        let quote = call.response;
+        pipe.window.completed(call.completed, call.service, &quote);
+        self.record_http(Operation::Pricing, timing, read_outcome(&quote));
         match quote {
-            Ok(_) if self.view.phase != Phase::Running => Ok(()),
-            Ok(price) => {
-                self.view.kib = price.kib;
-                pipe.supply.quoted(price);
-                self.job
-                    .as_mut()
-                    .context("Missing job")?
-                    .offer(index, price);
-                Ok(())
-            }
-            Err(error) => self.request_failed(&error),
+            Ok(price) => self.offer_price(index, price),
+            Err(error) => self.request_failed(Operation::Pricing, &error),
         }
+    }
+
+    fn offer_price(&mut self, index: usize, price: Challenge) -> Result<()> {
+        count_quote(&mut self.view, price.bits);
+        if self.view.phase == Phase::Running {
+            let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
+            self.view.kib = price.kib;
+            pipe.supply.quoted(price);
+            self.job
+                .as_mut()
+                .context("Missing job")?
+                .offer(index, price);
+        }
+        Ok(())
     }
 
     fn verified(&mut self, solution: Solution) -> Result<()> {
@@ -665,6 +745,7 @@ impl Runtime {
         if let Some(pipe) = &mut self.pipeline {
             pipe.feed.gate().stop();
             pipe.reads.stop();
+            pipe.client.stop_diagnostics();
             if let Some(job) = &mut self.job {
                 pipe.withdraw(job);
             }
@@ -699,25 +780,14 @@ impl Runtime {
         Ok(())
     }
 
-    fn retire_report(&mut self, report: Report) -> Result<()> {
-        // Concurrent GETs may carry a longer Retry-After than the request that paused us.
-        match report {
-            Report::Quote(index, duration, quote) => self.quote(index, duration, quote),
-            Report::Configured(Err(error)) | Report::Colors(Err(error)) => {
-                self.request_failed(&error)
-            }
-            Report::Verified(..) => self.check_finished(),
-            Report::Configured(Ok(_)) | Report::Colors(Ok(_)) | Report::Cancelled => Ok(()),
-        }
-    }
-
     fn finish_pause(&mut self) -> Result<()> {
         while let Some(done) = self
             .pipeline
             .as_mut()
             .and_then(|pipe| pipe.requests.try_join_next())
         {
-            self.retire_report(done?)?;
+            // Concurrent GETs can extend Retry-After; discard only their successful payloads.
+            self.handle_report(done?)?;
         }
         self.flush()?;
         if !self.drain_writes() {
@@ -754,22 +824,41 @@ impl Runtime {
         Ok(())
     }
 
-    fn record_receipt(&mut self, receipt: Receipt) -> Result<()> {
-        match receipt {
-            Receipt::Unsent(solution, reason) => self.unsent(solution, reason),
-            Receipt::Sent {
-                solution,
-                duration,
-                response,
-            } => {
-                self.metrics
-                    .api(duration, matches!(response, Ok(Reply::Accepted)));
-                if self.job.is_none() && self.view.phase != Phase::Running {
-                    return self.detached_response(response);
-                }
-                self.receipt(solution, response)
-            }
+    fn record_http(&mut self, operation: Operation, timing: RequestTiming, outcome: HttpOutcome) {
+        self.metrics.api(operation, timing, outcome);
+        if outcome == HttpOutcome::Success {
+            return;
         }
+        let label = operation_label(operation);
+        let problem = &mut self.view.http.last_problem;
+        problem.clear();
+        if let HttpOutcome::Status(code) = outcome {
+            let _ = write!(problem, "{label} HTTP {code}");
+        } else {
+            let _ = write!(problem, "{label} failed");
+        }
+    }
+
+    fn record_receipt(&mut self, receipt: Receipt) -> Result<()> {
+        let (solution, call) = match receipt {
+            Receipt::Unsent(solution, reason) => return self.unsent(solution, reason),
+            Receipt::Sent(solution, call) => (solution, call),
+        };
+        let timing = call.timing();
+        let outcome = post_outcome(&call.response);
+        self.record_http(Operation::Publish, timing, outcome);
+        if outcome != HttpOutcome::Success
+            && let Some(pipe) = &mut self.pipeline
+        {
+            pipe.window.rejected();
+        }
+        if let Ok(Reply::Conflict(conflict)) = &call.response {
+            record_conflict(&mut self.view.http, conflict);
+        }
+        if self.job.is_none() && self.view.phase != Phase::Running {
+            return self.detached_response(call.response);
+        }
+        self.receipt(solution, call.response)
     }
 
     fn unsent(&mut self, solution: Solution, reason: Denied) -> Result<()> {
@@ -795,10 +884,12 @@ impl Runtime {
         // Never write a late success or rejection over the durable Pending
         // marker once the transaction history is no longer trustworthy.
         match response {
-            Ok(Reply::Limited(wait)) => self.backoff("Canvas rate limit", Some(wait)),
-            Ok(Reply::Closed(reason)) => self.stop_canvas(&format!("Canvas closed: {reason}")),
-            Ok(Reply::Accepted | Reply::Conflict | Reply::Invalid(_) | Reply::Server(_)) => Ok(()),
-            Err(error) => self.request_failed(&error),
+            Ok(Reply::Limited(wait)) => self.backoff("POST HTTP 429 · rate limit", Some(wait)),
+            Ok(Reply::Closed(_)) => self.stop_canvas("POST HTTP 403 · forbidden"),
+            Ok(Reply::Accepted | Reply::Conflict(_) | Reply::Invalid(_) | Reply::Server(_)) => {
+                Ok(())
+            }
+            Err(error) => self.request_failed(Operation::Publish, &error),
         }
     }
 
@@ -814,12 +905,12 @@ impl Runtime {
         }
         match response {
             Ok(Reply::Accepted) => self.accepted(solution),
-            Ok(Reply::Conflict) => self.reprice(index, solution.work.pixel),
-            Ok(Reply::Invalid(reason)) => self.invalid_request(index, &reason),
-            Ok(Reply::Limited(wait)) => self.backoff("Canvas rate limit", Some(wait)),
-            Ok(Reply::Closed(reason)) => self.stop_canvas(&format!("Canvas closed: {reason}")),
-            Ok(Reply::Server(code)) => self.backoff(&format!("Canvas HTTP {code}"), None),
-            Err(error) => self.request_failed(&error),
+            Ok(Reply::Conflict(_)) => self.reprice(index, solution.work.pixel),
+            Ok(Reply::Invalid(_)) => self.invalid_request(index),
+            Ok(Reply::Limited(wait)) => self.backoff("POST HTTP 429 · rate limit", Some(wait)),
+            Ok(Reply::Closed(_)) => self.stop_canvas("POST HTTP 403 · forbidden"),
+            Ok(Reply::Server(code)) => self.backoff(&format!("POST HTTP {code}"), None),
+            Err(error) => self.request_failed(Operation::Publish, &error),
         }
     }
 
@@ -852,14 +943,14 @@ impl Runtime {
         Ok(())
     }
 
-    fn invalid_request(&mut self, index: usize, reason: &str) -> Result<()> {
+    fn invalid_request(&mut self, index: usize) -> Result<()> {
         let job = self.job.as_mut().context("Missing job")?;
         job.transition(index, Mark::Unresolved);
         self.invalid = self.invalid.saturating_add(1);
         self.view.errors = self.view.errors.saturating_add(1);
-        let message = format!("Rejected: {reason}");
+        let message = "POST HTTP 400 · invalid request";
         if self.invalid >= 2 {
-            return self.stop_canvas(&message);
+            return self.stop_canvas(message);
         }
         self.status(message);
         Ok(())
@@ -875,11 +966,16 @@ impl Runtime {
         Ok(())
     }
 
-    fn request_failed(&mut self, error: &Error) -> Result<()> {
+    fn request_failed(&mut self, operation: Operation, error: &Error) -> Result<()> {
+        let label = operation_label(operation);
+        let message = http_status(error).map_or_else(
+            || format!("{label} failed"),
+            |code| format!("{label} HTTP {code}"),
+        );
         if forbidden(error) {
-            return self.stop_canvas(&format!("Canvas refused request: {error:#}"));
+            return self.stop_canvas(&message);
         }
-        self.backoff(&error.to_string(), retry_after(error))
+        self.backoff(&message, retry_after(error))
     }
 
     pub(crate) fn limit(&mut self, wait: Duration) {
@@ -951,6 +1047,66 @@ impl Runtime {
             self.status("Pass complete");
         }
     }
+}
+
+const fn count_quote(view: &mut View, bits: u8) {
+    let count = if bits == view.bits {
+        &mut view.http.base_quotes
+    } else {
+        &mut view.http.other_quotes
+    };
+    *count = count.saturating_add(1);
+}
+
+const fn operation_label(operation: Operation) -> &'static str {
+    match operation {
+        Operation::Pricing => "Price",
+        Operation::Publish => "POST",
+        Operation::Config => "Config",
+        Operation::Board => "RGB",
+    }
+}
+
+fn read_outcome<Response>(response: &Result<Response>) -> HttpOutcome {
+    match response {
+        Ok(_) => HttpOutcome::Success,
+        Err(error) => http_status(error).map_or(HttpOutcome::Failed, HttpOutcome::Status),
+    }
+}
+
+fn post_outcome(response: &Result<Reply>) -> HttpOutcome {
+    match response {
+        Ok(Reply::Accepted) => HttpOutcome::Success,
+        Ok(Reply::Invalid(_)) => HttpOutcome::Status(400),
+        Ok(Reply::Closed(_)) => HttpOutcome::Status(403),
+        Ok(Reply::Conflict(_)) => HttpOutcome::Status(409),
+        Ok(Reply::Limited(_)) => HttpOutcome::Status(429),
+        Ok(Reply::Server(code)) => HttpOutcome::Status(*code),
+        Err(error) => http_status(error).map_or(HttpOutcome::Failed, HttpOutcome::Status),
+    }
+}
+
+fn record_conflict(stats: &mut HttpStats, conflict: &canvas::Conflict) {
+    stats.conflict_bits = conflict.bits;
+    if let Some(reason) = conflict.reason.as_deref() {
+        stats.last_problem.push_str(conflict_category(reason));
+    }
+}
+
+// A server can echo coordinates, author or proof in a reason. Only publish known categories.
+fn conflict_category(reason: &str) -> &'static str {
+    for word in reason.split(|letter: char| !letter.is_ascii_alphabetic()) {
+        if word.eq_ignore_ascii_case("duplicate") || word.eq_ignore_ascii_case("spent") {
+            return " · duplicate";
+        }
+        if word.eq_ignore_ascii_case("stale") || word.eq_ignore_ascii_case("expired") {
+            return " · stale";
+        }
+        if word.eq_ignore_ascii_case("price") || word.eq_ignore_ascii_case("bits") {
+            return " · price";
+        }
+    }
+    " · conflict"
 }
 
 fn retry_deadline(wait: Duration) -> Instant {

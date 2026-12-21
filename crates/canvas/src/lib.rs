@@ -21,7 +21,7 @@ struct Attempt<'author> {
     name: &'author str,
 }
 
-pub use live::{forbidden, retry_after};
+pub use live::{forbidden, http_status, retry_after};
 pub use simulator::serve;
 
 /// Event metadata. Work must use a fresh per-pixel challenge instead of these defaults.
@@ -37,6 +37,15 @@ pub struct Config {
     pub read_only: bool,
 }
 
+/// Optional diagnostics from a rejected write, never a substitute for a fresh challenge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Conflict {
+    /// Price advertised by the server, if present.
+    pub bits: Option<u8>,
+    /// Bounded text from the server's error or message field, without control characters.
+    pub reason: Option<String>,
+}
+
 /// Explicit outcomes of a single paint attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -47,7 +56,7 @@ pub enum Reply {
     /// The server no longer accepts writes. Includes a bounded, sanitized reason.
     Closed(String),
     /// Stale, duplicate or repriced work.
-    Conflict,
+    Conflict(Conflict),
     /// Suspend all writes for at least this long.
     Limited(Duration),
     /// HTTP 5xx; reconcile before retrying.
@@ -196,6 +205,14 @@ impl Client {
         match &self.0 {
             Backend::Http(remote) => remote.challenge(pixel).await,
             Backend::Dry(board) => board.challenge(pixel).await,
+        }
+    }
+
+    /// Skip optional 409 diagnostics for writes already started on this client or its clones.
+    /// Does not cancel requests or affect writes started after this call.
+    pub fn stop_diagnostics(&self) {
+        if let Backend::Http(remote) = &self.0 {
+            remote.stop_diagnostics();
         }
     }
 
