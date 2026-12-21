@@ -1,4 +1,5 @@
 use self::throughput::Throughput;
+use self::waits::Waits;
 use crate::{
     Options,
     control::{describe, destination},
@@ -33,6 +34,7 @@ use tokio::{
 };
 
 mod throughput;
+mod waits;
 
 type PreviewOrigin = (Phase, bool);
 type Session = (Ipv4Addr, Option<Link>, Snapshot);
@@ -48,6 +50,7 @@ pub(crate) struct Runtime {
     pub executor: Executor,
     pub metrics: Metrics,
     pub meter: Throughput,
+    pub waits: Waits,
     pub power: Inhibitor,
     pub conflict: bool,
     pub pending: JoinSet<Result<Prepared>>,
@@ -108,7 +111,7 @@ impl Runtime {
         let (interface, link, view) = connected;
         Ok(Self {
             options,
-            store: Journal::new(store),
+            store: Journal::new(store)?,
             view,
             local_node,
             interface,
@@ -117,6 +120,7 @@ impl Runtime {
             executor: Executor::new()?,
             metrics: Metrics::new()?,
             meter: Throughput::new(Instant::now()),
+            waits: Waits::default(),
             power: Inhibitor::default(),
             conflict: false,
             pending: JoinSet::new(),
@@ -350,6 +354,28 @@ impl Runtime {
         let _previous = sender.send_replace(self.view.clone());
     }
 
+    pub(crate) fn reset_diagnostics(&mut self) {
+        self.store.reset_stats();
+        self.waits = Waits::default();
+        self.view.diagnostics = model::Diagnostics::default();
+        self.view.lan_ms = [0.0; 3];
+    }
+
+    fn observe_idle(&mut self) {
+        let now = Instant::now();
+        if self.view.phase != Phase::Running || !self.view.coordinator {
+            self.waits.suspend(now);
+            return;
+        }
+        let reason = self.idle_executor().then(|| self.blocking_stage());
+        self.waits.observe(now, reason);
+    }
+
+    fn refresh_diagnostics(&mut self) {
+        self.view.diagnostics.journal = self.store.stats();
+        self.view.diagnostics.waits = self.waits.snapshot(Instant::now());
+    }
+
     fn refresh_metrics(&mut self) {
         if self.view.bits > 0 {
             let calibrated: f64 = self
@@ -362,6 +388,7 @@ impl Runtime {
             self.view.estimated_ps = calibrated / 2.0_f64.powi(i32::from(self.view.bits));
         }
         self.metrics.refresh(&mut self.view);
+        self.refresh_diagnostics();
         self.refresh_http();
         if self.view.phase != Phase::Running {
             self.view.eta = None;
@@ -380,6 +407,7 @@ impl Runtime {
         }
         if self.view.phase != Phase::Running {
             http.pricing_pressure = 0.0;
+            http.publish_pressure = 0.0;
         }
     }
 
@@ -412,6 +440,7 @@ impl Runtime {
         let mut timers = (frame, clock);
         self.power_state();
         while self.cycle(commands, snapshots, &mut timers).await? {
+            self.observe_idle();
             self.power_state();
         }
         Ok(())
@@ -485,6 +514,16 @@ impl Runtime {
         Ok(())
     }
 
+    fn timed_network(&mut self, (event, queue): (Event, Duration)) -> Result<()> {
+        let active = self.view.coordinator && self.view.phase == Phase::Running;
+        let start = Instant::now();
+        let outcome = self.after_network(event);
+        if active {
+            self.metrics.lan_event(queue, start.elapsed());
+        }
+        outcome
+    }
+
     fn after_network(&mut self, event: Event) -> Result<()> {
         let changed = matches!(
             event,
@@ -528,16 +567,16 @@ impl Runtime {
             Some(prepared) = self.pending.join_next() => self.preparation_done(prepared?)?,
             Some(done) = self.store.next() => self.committed(done)?,
             _ = clock.tick(), if active => self.advance_clock()?,
-            message = receive(link) => self.after_network(message.context("Cluster channel closed")?)?,
+            message = receive(link) => self.timed_network(message.context("Cluster channel closed")?)?,
             ready = Pipeline::next(self.pipeline.as_mut()), if self.view.phase==Phase::Running => self.progress(ready?)?,
         }
         Ok(true)
     }
 }
 
-async fn receive(link: Option<&mut Link>) -> Option<Event> {
+async fn receive(link: Option<&mut Link>) -> Option<(Event, Duration)> {
     match link {
-        Some(active) => active.recv().await,
+        Some(active) => active.recv_timed().await,
         None => pending().await,
     }
 }

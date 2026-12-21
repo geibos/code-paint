@@ -2,6 +2,7 @@ use anyhow::Result;
 use hdrhistogram::Histogram;
 use http::Samples;
 pub use http::{HttpOutcome, Operation, RequestTiming};
+pub use journal::JournalMeter;
 use model::Snapshot;
 use num_traits::ToPrimitive as _;
 use std::{
@@ -10,6 +11,7 @@ use std::{
 };
 
 mod http;
+mod journal;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +19,8 @@ mod tests;
 pub struct Metrics {
     api: Histogram<u64>,
     lan: Histogram<u64>,
+    lan_queue: Histogram<u64>,
+    lan_handle: Histogram<u64>,
     pricing: Samples,
     publish: Samples,
     config: Samples,
@@ -60,6 +64,8 @@ impl Metrics {
         Ok(Self {
             api: histogram()?,
             lan: histogram()?,
+            lan_queue: histogram()?,
+            lan_handle: histogram()?,
             pricing: Samples::new()?,
             publish: Samples::new()?,
             config: Samples::new()?,
@@ -93,6 +99,21 @@ impl Metrics {
             self.lan.saturating_record(micros(duration));
         }
     }
+
+    /// Measure local dispatch independently of heartbeat round trips.
+    pub fn lan_event(&mut self, queue: Duration, handling: Duration) {
+        self.lan_queue.saturating_record(micros(queue));
+        self.lan_handle.saturating_record(micros(handling));
+    }
+
+    fn refresh_lan(&self, view: &mut Snapshot) {
+        view.lan_ms = quantiles(&self.lan);
+        let stats = &mut view.diagnostics;
+        stats.lan_events = self.lan_queue.len();
+        stats.lan_queue_ms = quantiles(&self.lan_queue);
+        stats.lan_handle_ms = quantiles(&self.lan_handle);
+    }
+
     /// Publish new outcomes now; advance rates and histories at one-second boundaries.
     pub fn refresh(&mut self, view: &mut Snapshot) {
         self.refresh_at(view, Instant::now());
@@ -105,6 +126,7 @@ impl Metrics {
         self.publish.refresh(&mut view.http.publish, elapsed);
         self.config.refresh(&mut view.http.config, elapsed);
         self.board.refresh(&mut view.http.board, elapsed);
+        self.refresh_lan(view);
         if let Some(interval) = elapsed {
             self.boundary = self
                 .boundary
@@ -119,7 +141,6 @@ impl Metrics {
         view.requests_ps = f64::from(mem::take(&mut self.requests)) / elapsed;
         view.accepted_ps = f64::from(mem::take(&mut self.accepted)) / elapsed;
         view.rtt_ms = quantiles(&self.api);
-        view.lan_ms = quantiles(&self.lan);
         for _ in 1..seconds.min(60) {
             sample(&mut view.compute_history, 0.0);
             sample(&mut view.accepted_history, 0.0);

@@ -139,12 +139,19 @@ impl Remote {
             addr.ip().is_loopback() && addr.port() != 0,
             "Simulator must be on loopback"
         );
-        // Idle keep-alives also consume the loopback server's connection budget.
         Self::new(
             format!("http://{addr}/api"),
             format!("ws://{addr}/api/ws"),
-            Client::builder().pool_max_idle_per_host(8),
+            Self::simulator_pool(),
         )
+    }
+
+    fn simulator_pool() -> ClientBuilder {
+        // Reuse sockets between bursts instead of consuming an ephemeral port
+        // per request. Release idle connections promptly for simulator control.
+        Client::builder()
+            .pool_max_idle_per_host(super::request_ceiling().saturating_mul(2))
+            .pool_idle_timeout(Duration::from_secs(1))
     }
 
     fn new(api: String, websocket: String, builder: ClientBuilder) -> Result<Self> {

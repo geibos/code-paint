@@ -24,6 +24,7 @@ use tokio::{
     net::TcpListener,
     sync::{Notify, mpsc},
     task::JoinSet,
+    time::Instant,
 };
 
 pub use discovery::interfaces;
@@ -44,8 +45,10 @@ pub enum Event {
     Online(Node),
     /// The connection ended; cancel outstanding work for this ID.
     Offline(String),
-    /// Latest remote measurements, including measured network latency.
+    /// Latest remote measurements, including the last known RTT for scheduling.
     Stats(Node),
+    /// One fresh round-trip sample from a validated pong, delivered best effort.
+    Heartbeat(Duration),
     /// A live worker requests one refill, replacing any earlier demand.
     Pull {
         /// Stable worker ID.
@@ -120,6 +123,27 @@ impl From<Event> for Delivery {
     }
 }
 
+// Stamp before waiting for a bounded channel slot, not after admission.
+struct QueuedEvent {
+    delivery: Delivery,
+    emitted: Instant,
+}
+
+impl QueuedEvent {
+    fn new(delivery: Delivery) -> Self {
+        Self {
+            delivery,
+            emitted: Instant::now(),
+        }
+    }
+}
+
+impl From<Event> for QueuedEvent {
+    fn from(event: Event) -> Self {
+        Self::new(event.into())
+    }
+}
+
 // Each input fence is raised before the network actor receives its message.
 // Each clear is retired in FIFO order only after the engine observes the pause.
 #[derive(Default)]
@@ -170,7 +194,7 @@ impl Shared {
 
 /// A running cluster endpoint. Dropping it cancels discovery, streams and listener.
 pub struct Link {
-    events: mpsc::Receiver<Delivery>,
+    events: mpsc::Receiver<QueuedEvent>,
     sessions: Sessions,
     replies: Weak<worker::Replies>,
     offers: Offers,
@@ -182,7 +206,7 @@ type Sessions = BTreeMap<String, Weak<str>>;
 type Offers = Option<mpsc::Sender<Offer>>;
 type Endpoint = (JoinSet<()>, Offers);
 type Updates = mpsc::Receiver<Vec<Leader>>;
-type Events = mpsc::Sender<Delivery>;
+type Events = mpsc::Sender<QueuedEvent>;
 
 struct Engine {
     shared: Arc<Shared>,
@@ -340,10 +364,17 @@ impl Link {
     /// A worker becomes assignable only on receipt of its own [`Event::Online`].
     /// Cancel-safe: session changes are synchronous after the channel receive.
     pub async fn recv(&mut self) -> Option<Event> {
+        self.recv_timed().await.map(|(event, _)| event)
+    }
+
+    /// Like [`Self::recv`], with the local delay since emission, including any
+    /// wait for channel capacity. Filtered requests yield no event or sample.
+    /// Cancel-safe: only stale requests can be discarded before the next await.
+    pub async fn recv_timed(&mut self) -> Option<(Event, Duration)> {
         loop {
-            let delivery = self.events.recv().await?;
-            if let Some(event) = self.deliver(delivery) {
-                return Some(event);
+            let queued = self.events.recv().await?;
+            if let Some(event) = self.deliver(queued.delivery) {
+                return Some((event, queued.emitted.elapsed()));
             }
         }
     }

@@ -111,9 +111,7 @@ async fn cancel_fences_queued_work_and_old_job_stats_even_under_pressure() -> Re
 }
 
 async fn active(worker: &mut Link) -> Result<bool> {
-    let stats = timeout(LIMIT, worker.recv())
-        .await?
-        .context("closed link")?;
+    let stats = timeout(LIMIT, next_non_heartbeat(worker)).await??;
     let Event::Stats(peer) = stats else {
         anyhow::bail!("expected measurements")
     };

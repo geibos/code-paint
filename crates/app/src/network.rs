@@ -66,6 +66,11 @@ impl Runtime {
             Event::Conflict(true) => (),
             Event::Online(node) => self.online(node),
             Event::Stats(node) => self.stats(node),
+            Event::Heartbeat(rtt) => {
+                if self.view.phase == Phase::Running {
+                    self.metrics.lan(rtt.as_secs_f64() * 1_000.0);
+                }
+            }
             Event::Pull { node, slots } => self.accept_request(&node, slots),
             Event::Offline(identity) => self.offline(&identity),
             Event::Assigned {
@@ -151,9 +156,6 @@ impl Runtime {
         };
         if !stored.connected || peer.id == self.local_node.id {
             return;
-        }
-        if peer.rtt_ms.is_finite() && peer.rtt_ms > 0.0 {
-            self.metrics.lan(peer.rtt_ms);
         }
         peer.connected = true;
         if self.view.coordinator {
@@ -519,6 +521,15 @@ impl Runtime {
 
     fn can_issue(&self) -> bool {
         self.view.coordinator && self.view.phase == Phase::Running && !self.blocked()
+    }
+
+    pub(crate) fn idle_executor(&self) -> bool {
+        self.view.nodes.iter().any(|node| {
+            node.connected
+                && node.capacity > 0
+                && self.deadlines.for_node(&node.id).next().is_none()
+                && (node.id != self.local_node.id || !self.executor.busy())
+        })
     }
 
     pub(crate) fn has_work_demand(&self) -> bool {

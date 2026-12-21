@@ -4,7 +4,7 @@ use model::{Challenge, Pixel};
 use protocol::{Frame, frame::Payload};
 use tokio::{
     task::yield_now,
-    time::{Instant, advance, pause, resume, timeout},
+    time::{advance, pause, resume, timeout},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Streaming};
@@ -74,10 +74,19 @@ pub(super) async fn leader(identity: &str) -> Result<(Link, Leader)> {
     Ok((link, address))
 }
 
+async fn next_non_heartbeat(link: &mut Link) -> Result<Event> {
+    loop {
+        let event = link.recv().await.context("link closed")?;
+        if !matches!(event, Event::Heartbeat(_)) {
+            return Ok(event);
+        }
+    }
+}
+
 async fn next(link: &mut Link) -> Result<Event> {
     timeout(LIMIT, async {
         loop {
-            let event = link.recv().await.context("link closed")?;
+            let event = next_non_heartbeat(link).await?;
             if !matches!(event, Event::Notice(_) | Event::Stats(_)) {
                 return Ok(event);
             }

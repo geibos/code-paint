@@ -24,6 +24,22 @@ use tokio::{
     time::{advance, pause, timeout},
 };
 
+#[test]
+fn windows_share_the_file_budget_and_reserve_control_connections() {
+    assert_eq!(super::request_limit(256), 32, "low descriptor limit");
+    assert_eq!(
+        super::request_limit(1024),
+        416,
+        "leave space for LAN, DB and feed"
+    );
+    assert_eq!(super::request_limit(2240), 1024, "two full windows");
+    assert_eq!(
+        super::request_limit(usize::MAX),
+        1024,
+        "bounded on unlimited systems"
+    );
+}
+
 const PIXEL: Pixel = Pixel {
     x: 10,
     y: 20,

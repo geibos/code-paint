@@ -10,7 +10,7 @@ use gate::{BlockFlag, Denied, Gate};
 use journal::Done;
 pub(crate) use journal::{Journal, Saved};
 use model::{Board, Challenge, HttpStats, Phase, Queues, Snapshot as View, Stage, WaitReason};
-use pressure::PriceWindow;
+use pressure::HttpWindow;
 use std::{collections::VecDeque, future::pending, time::Instant};
 use storage::Mark;
 use supply::{MAX_READY, Supply};
@@ -28,11 +28,9 @@ const PRICE_WINDOW: usize = 16;
 const WRITE_WINDOW: usize = 64;
 const VERIFY_WINDOW: usize = 2;
 // A lease reserves verification, a running check reserves a verified slot.
-// Keep one HTTP window of journal slots separate for committing intents.
+// The separate intent reservation follows the current POST window.
 const RETURN_LIMIT: usize = 1024;
-const JOURNAL_LIMIT: usize = 512;
-const VERIFIED_LIMIT: usize = JOURNAL_LIMIT - WRITE_WINDOW;
-const OUTBOX_LIMIT: usize = 256;
+const VERIFIED_LIMIT: usize = 448;
 // Stop admitting new marks during a stalled transaction. Already admitted
 // points can still retire, bounded by their respective queues.
 const PROGRESS_WATERMARK: usize = 2048;
@@ -56,7 +54,8 @@ pub(crate) struct Pipeline {
     logging: Vec<Solution>,
     approved: VecDeque<Solution>,
     supply: Supply,
-    window: PriceWindow,
+    window: HttpWindow,
+    posts: HttpWindow,
     // The feed owns one snapshot slot, moving from configuration to RGB.
     reading: Option<Operation>,
     conflict_since: Option<Instant>,
@@ -115,6 +114,7 @@ enum Completion {
 
 impl Pipeline {
     pub(crate) fn new(client: Client) -> Self {
+        let ceiling = client.request_ceiling();
         Self {
             feed: Feed::new(client.listen()),
             reads: Gate::default(),
@@ -127,7 +127,8 @@ impl Pipeline {
             logging: Vec::new(),
             approved: VecDeque::new(),
             supply: Supply::default(),
-            window: PriceWindow::default(),
+            window: HttpWindow::new(PRICE_WINDOW, ceiling),
+            posts: HttpWindow::new(WRITE_WINDOW, ceiling),
             reading: None,
             conflict_since: None,
             pricing: 0,
@@ -193,6 +194,18 @@ impl Pipeline {
 
     fn publish_used(&self) -> usize {
         self.outbox.len().saturating_add(self.committed_slots())
+    }
+
+    fn outbox_limit(&self) -> usize {
+        self.posts.limit().saturating_mul(2).clamp(256, 1024)
+    }
+
+    fn post_backlog(&self) -> bool {
+        // An in-progress commit already owns the next slots. Actual HTTP
+        // service time, not the commit itself, must justify growing the window.
+        self.committed_slots().saturating_add(self.logging.len())
+            >= self.posts.limit().saturating_mul(4).div_ceil(5)
+            && (!self.outbox.is_empty() || !self.verified.is_empty())
     }
 
     fn computing_limit(&self) -> usize {
@@ -267,7 +280,7 @@ impl Pipeline {
             WaitReason::Compute
         } else if self.verified.len().saturating_add(self.verifying) < VERIFIED_LIMIT {
             WaitReason::Verify
-        } else if self.publish_used() == OUTBOX_LIMIT {
+        } else if self.publish_used() >= self.outbox_limit() {
             WaitReason::Publish
         } else {
             WaitReason::Journal
@@ -287,6 +300,8 @@ impl Pipeline {
             WaitReason::Scheduler
         } else if self.pricing > 0 || job.unpriced() > 0 {
             WaitReason::Pricing
+        } else if self.post_backlog() && self.publish_used() >= self.outbox_limit() {
+            WaitReason::Publish
         } else {
             WaitReason::Tail
         }
@@ -300,8 +315,11 @@ impl Pipeline {
             ready: stage(job.available(), self.ready_limit(job, view, leased)),
             computing: stage(leased, self.computing_limit()),
             verify: stage(self.verify_used(), RETURN_LIMIT),
-            journal: stage(self.journal_used(), JOURNAL_LIMIT),
-            publish: stage(self.publish_used(), OUTBOX_LIMIT),
+            journal: stage(
+                self.journal_used(),
+                VERIFIED_LIMIT.saturating_add(self.posts.limit()),
+            ),
+            publish: stage(self.publish_used(), self.outbox_limit()),
             reason: self.wait_reason(job, view, leased),
         }
     }
@@ -309,7 +327,8 @@ impl Pipeline {
     pub(crate) fn http_slots(&self, stats: &mut HttpStats) {
         let stage = |used, limit| Stage { used, limit };
         stats.pricing.slots = stage(self.pricing, self.window.limit());
-        stats.publish.slots = stage(self.writes.len(), WRITE_WINDOW);
+        stats.publish.slots = stage(self.writes.len(), self.posts.limit());
+        stats.publish_pressure = self.posts.pressure();
         stats.config.slots = stage(usize::from(self.reading == Some(Operation::Config)), 1);
         stats.board.slots = stage(usize::from(self.reading == Some(Operation::Board)), 1);
         stats.pricing_pressure = self.window.pressure();
@@ -354,7 +373,8 @@ impl Pipeline {
     // These proofs are still recoverable as ordinary work after a crash.
     // A committing intent already has a reserved spot in the outbox.
     fn fill_outbox(&mut self) {
-        let room = OUTBOX_LIMIT
+        let room = self
+            .outbox_limit()
             .saturating_sub(self.publish_used())
             .saturating_sub(self.logging.len());
         let count = room.min(self.verified.len());
@@ -363,7 +383,7 @@ impl Pipeline {
 
     fn batch(&mut self, job: &mut Job) {
         // Pending is ambiguous after a crash: only log targets with a POST slot.
-        let slots = WRITE_WINDOW.saturating_sub(self.committed_slots());
+        let slots = self.posts.limit().saturating_sub(self.committed_slots());
         while self.logging.len() < slots {
             let Some(solution) = self.outbox.pop_front() else {
                 break;
@@ -380,7 +400,7 @@ impl Pipeline {
 
     fn publish(&mut self, job: &mut Job, link: Option<&Link>) {
         // A refresh or a WS edit could have arrived during the commit.
-        while self.writes.len() < WRITE_WINDOW {
+        while self.writes.len() < self.posts.limit() {
             let Some(solution) = self.approved.pop_front() else {
                 break;
             };
@@ -410,6 +430,13 @@ impl Pipeline {
     reason = "Runtime's coordinator pipeline is separate from UI and LAN lifecycle methods"
 )]
 impl Runtime {
+    pub(crate) fn blocking_stage(&self) -> WaitReason {
+        match (&self.job, &self.pipeline) {
+            (Some(job), Some(pipe)) => pipe.wait_reason(job, &self.view, job.leased()),
+            _ => WaitReason::Unknown,
+        }
+    }
+
     pub(crate) fn queue_snapshot(&self) -> Queues {
         if self.view.coordinator
             && self.view.phase == Phase::Running
@@ -521,6 +548,7 @@ impl Runtime {
         self.view.synced = matches!(action, Action::Ready | Action::Background);
         if !self.view.synced {
             pipe.window.suspend();
+            pipe.posts.suspend();
         }
         self.view.deferred = job.deferred();
         pipe.feed
@@ -651,8 +679,9 @@ impl Runtime {
         };
         let timing = call.timing();
         let quote = call.response;
-        pipe.window.completed(call.completed, call.service, &quote);
-        self.record_http(Operation::Pricing, timing, read_outcome(&quote));
+        let outcome = read_outcome(&quote);
+        pipe.window.completed(call.completed, call.service, outcome);
+        self.record_http(Operation::Pricing, timing, outcome);
         match quote {
             Ok(price) => self.offer_price(index, price),
             Err(error) => self.request_failed(Operation::Pricing, &error),
@@ -847,10 +876,11 @@ impl Runtime {
         let timing = call.timing();
         let outcome = post_outcome(&call.response);
         self.record_http(Operation::Publish, timing, outcome);
-        if outcome != HttpOutcome::Success
-            && let Some(pipe) = &mut self.pipeline
-        {
-            pipe.window.rejected();
+        if let Some(pipe) = &mut self.pipeline {
+            pipe.posts.completed(call.completed, call.service, outcome);
+            if outcome != HttpOutcome::Success {
+                pipe.window.rejected();
+            }
         }
         if let Ok(Reply::Conflict(conflict)) = &call.response {
             record_conflict(&mut self.view.http, conflict);

@@ -23,6 +23,30 @@ fn idle_runtime_does_not_poll_the_fast_timer() {
     assert!(app.needs_tick(), "backoff expiry must wake the job");
 }
 
+#[test]
+fn heartbeat_samples_are_not_repeated_by_later_stats() {
+    let mut app = connected_worker();
+    app.view.coordinator = true;
+    app.view.phase = Phase::Running;
+    let mut peer = app.view.nodes.last().expect("remote").clone();
+    peer.rtt_ms = 100.0;
+    app.network(cluster::Event::Stats(peer)).expect("stats");
+    app.timed_network((
+        cluster::Event::Heartbeat(Duration::from_millis(7)),
+        Duration::from_millis(20),
+    ))
+    .expect("heartbeat");
+    app.view.phase = Phase::Finished;
+    app.timed_network((
+        cluster::Event::Heartbeat(Duration::from_secs(1)),
+        Duration::from_secs(1),
+    ))
+    .expect("late heartbeat");
+    app.refresh_metrics();
+    assert_eq!(app.view.diagnostics.lan_events, 1, "one delivery");
+    assert!((app.view.lan_ms[2] - 7.0).abs() < 0.1, "new Pong only");
+}
+
 fn broken_range() -> Work {
     Work {
         generation: 1,

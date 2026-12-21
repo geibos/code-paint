@@ -24,6 +24,31 @@ struct Attempt<'author> {
 pub use live::{forbidden, http_status, retry_after};
 pub use simulator::serve;
 
+const MAX_REQUESTS: usize = 1024;
+
+fn request_ceiling() -> usize {
+    #[cfg(unix)]
+    let open_files = {
+        use rustix::process::{Resource, getrlimit};
+        getrlimit(Resource::Nofile)
+            .current
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(usize::MAX)
+    };
+    #[cfg(not(unix))]
+    let open_files = usize::MAX;
+    request_limit(open_files)
+}
+
+fn request_limit(open_files: usize) -> usize {
+    // 128 established/handshaking LAN connections plus 64 for discovery,
+    // SQLite, DNS, feed, idle sockets and control traffic.
+    open_files
+        .saturating_sub(192)
+        .div_euclid(2)
+        .clamp(1, MAX_REQUESTS)
+}
+
 /// Event metadata. Work must use a fresh per-pixel challenge instead of these defaults.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Config {
@@ -135,6 +160,15 @@ impl Refresh {
 }
 
 impl Client {
+    /// Per-operation ceiling, accounting for the local socket budget.
+    #[must_use]
+    pub fn request_ceiling(&self) -> usize {
+        match self.0 {
+            Backend::Http(_) => request_ceiling(),
+            Backend::Dry(_) => MAX_REQUESTS,
+        }
+    }
+
     /// Prepare the official HTTPS/WSS client without opening a connection.
     ///
     /// # Errors

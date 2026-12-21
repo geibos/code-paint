@@ -62,4 +62,7 @@ pub struct HttpStats {
     pub conflict_bits: Option<u8>,
     /// Fraction of the last control interval spent waiting on a saturated price window.
     pub pricing_pressure: f64,
+    /// Fraction of the control interval with a backlog and at least 80% of POST slots reserved.
+    #[serde(default)]
+    pub publish_pressure: f64,
 }

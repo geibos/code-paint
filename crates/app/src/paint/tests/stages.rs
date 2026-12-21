@@ -505,6 +505,65 @@ async fn resync_cannot_reactivate_the_old_task_and_submits_a_fresh_one() -> Resu
 }
 
 #[tokio::test]
+async fn near_capacity_posts_with_a_backlog_do_not_hide_ready_work() -> Result<()> {
+    let mut app = row(270)?;
+    let (job, _) = active(&mut app)?;
+    let _fetched = job.fetch(270);
+    job.offer(269, PRICE);
+    commit_outbox(&mut app, 0, 256).await?;
+    let (_, active_pipe) = active(&mut app)?;
+    active_pipe.approved.truncate(60);
+    ensure!(
+        active_pipe.post_backlog(),
+        "60 of 64 reserved during refill"
+    );
+    commit_outbox(&mut app, 256, 260).await?;
+    ensure!(
+        app.queue_snapshot().reason == WaitReason::Scheduler,
+        "dispatch still possible"
+    );
+    Ok(())
+}
+
+async fn reserved_full_window() -> Result<Runtime> {
+    let mut app = row(1026)?;
+    let (job, pipe) = active(&mut app)?;
+    let _priced = job.fetch(1026);
+    pipe.posts = super::super::pressure::HttpWindow::new(1024, 1024);
+    for (start, end) in [(0, 400), (400, 800), (800, 1026)] {
+        commit_outbox(&mut app, start, end).await?;
+    }
+    let (_, reserved) = active(&mut app)?;
+    ensure!(
+        reserved.approved.len() == 1024,
+        "old fixed buffer clipped admission"
+    );
+    Ok(app)
+}
+
+#[tokio::test]
+async fn full_sized_window_reserves_every_intent_but_no_more() -> Result<()> {
+    let mut app = reserved_full_window().await?;
+    let (job, pipe) = active(&mut app)?;
+    pipe.posts = super::super::pressure::HttpWindow::new(64, 1024);
+    pipe.publish(job, None);
+    pipe.batch(job);
+    ensure!(
+        pipe.writes.len() == 64 && pipe.approved.len() == 960,
+        "drain under smaller limit"
+    );
+    ensure!(pipe.logging.is_empty(), "no new intents until drain");
+    app.pause(Phase::Stopped)?;
+    app.shutdown_writes().await?;
+    let (_, marks) = app.store.idle()?.load()?.context("checkpoint")?;
+    ensure!(
+        marks.iter().all(|mark| *mark == Mark::Open),
+        "stranded intent"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_immediate_posts_are_ambiguous_after_crash() -> Result<()> {
     let mut app = stall_posts().await?;
     ensure!(!app.store.busy(), "no speculative Pending");

@@ -291,13 +291,16 @@ fn panel_block(area: Rect, number: usize, snapshot: &Snapshot, focus: usize) -> 
         1 if snapshot.coordinator => flow::limit(base, snapshot.queues.reason),
         2 | 5 => timeline(base),
         3 if snapshot.coordinator => flow::strip(base, area, &snapshot.queues),
-        4 => network::summary(base, area, snapshot),
         _ => base,
     }
 }
 
 fn paint(frame: &mut Frame, (area, number): (Rect, usize), snapshot: &Snapshot, state: &State) {
     let block = panel_block(area, number, snapshot, state.focus);
+    if number == 4 {
+        network::draw(frame, area, block, (snapshot, state));
+        return;
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     match number {
@@ -305,7 +308,6 @@ fn paint(frame: &mut Frame, (area, number): (Rect, usize), snapshot: &Snapshot, 
         1 => job(frame, inner, snapshot),
         2 => compute(frame, inner, snapshot),
         3 => nodes(frame, inner, snapshot, state),
-        4 => network::draw(frame, inner, snapshot),
         5 => canvas(frame, inner, snapshot),
         _ => logs(frame, inner, snapshot, state),
     }

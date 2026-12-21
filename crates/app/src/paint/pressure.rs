@@ -1,11 +1,7 @@
-//! Expand admission only when the ready queue is empty and request time accounts
-//! for the occupied slots. A slow event loop by itself is not network pressure.
-use super::{
-    OUTBOX_LIMIT, PRICE_WINDOW, PROGRESS_WATERMARK, Pipeline, Runtime, VERIFIED_LIMIT, WRITE_WINDOW,
-};
-use anyhow::Result;
-use engine::Job;
-use model::Challenge;
+//! Both windows require unmet demand and HTTP service time, not just delayed
+//! processing of completed requests. A POST only counts when Canvas accepts it.
+use super::{PROGRESS_WATERMARK, Pipeline, Runtime, VERIFIED_LIMIT};
+use engine::{HttpOutcome, Job};
 use num_traits::ToPrimitive as _;
 use std::{
     mem,
@@ -15,7 +11,6 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-const CEILING: usize = 128;
 const INTERVAL: Duration = Duration::from_secs(1);
 const COOLDOWN: u8 = 15;
 
@@ -34,24 +29,37 @@ struct Interval {
     failed: bool,
 }
 
-pub(super) struct PriceWindow {
+#[derive(Clone, Copy)]
+struct Baseline {
+    limit: usize,
+    rate: f64,
+}
+
+pub(super) struct HttpWindow {
+    floor: usize,
+    ceiling: usize,
     limit: usize,
     since: Instant,
+    check_after: Duration,
     last: Instant,
     demand: Demand,
     interval: Interval,
     pressure: f64,
-    baseline: Option<f64>,
+    baseline: Option<Baseline>,
     cooldown: u8,
     quiet: u8,
 }
 
-impl Default for PriceWindow {
-    fn default() -> Self {
+impl HttpWindow {
+    pub(super) fn new(initial: usize, ceiling: usize) -> Self {
         let now = Instant::now();
+        let floor = initial.min(ceiling);
         Self {
-            limit: PRICE_WINDOW,
+            floor,
+            ceiling,
+            limit: floor,
             since: now,
+            check_after: INTERVAL,
             last: now,
             demand: Demand::Satisfied,
             interval: Interval::default(),
@@ -61,9 +69,7 @@ impl Default for PriceWindow {
             quiet: 0,
         }
     }
-}
 
-impl PriceWindow {
     pub(super) const fn limit(&self) -> usize {
         self.limit
     }
@@ -72,13 +78,11 @@ impl PriceWindow {
         self.pressure
     }
 
-    pub(super) fn completed(
-        &mut self,
-        end: Instant,
-        duration: Duration,
-        quote: &Result<Challenge>,
-    ) {
-        self.interval.failed |= quote.is_err();
+    pub(super) fn completed(&mut self, end: Instant, duration: Duration, outcome: HttpOutcome) {
+        if outcome != HttpOutcome::Success {
+            self.rejected();
+            return;
+        }
         if end <= self.since {
             return;
         }
@@ -92,7 +96,11 @@ impl PriceWindow {
     }
 
     pub(super) fn suspend(&mut self) {
+        if self.interval.failed {
+            self.shrink();
+        }
         self.since = Instant::now();
+        self.check_after = INTERVAL;
         self.last = self.since;
         self.interval = Interval::default();
         self.baseline = None;
@@ -109,27 +117,31 @@ impl PriceWindow {
         self.last = now;
         self.demand = demand;
         let elapsed = now.saturating_duration_since(self.since);
-        if elapsed >= INTERVAL {
-            self.since = now;
-            let sample = mem::take(&mut self.interval);
-            self.adjust(&sample, elapsed.as_secs_f64());
+        if elapsed >= self.check_after {
+            self.adjust(now, elapsed);
         }
     }
 
-    fn adjust(&mut self, sample: &Interval, elapsed: f64) {
-        self.pressure = (sample.starved.as_secs_f64() / elapsed).min(1.0);
-        let rate = f64::from(sample.count) / elapsed;
+    fn adjust(&mut self, now: Instant, elapsed: Duration) {
+        let seconds = elapsed.as_secs_f64();
+        self.pressure = self.interval.starved.as_secs_f64() / seconds;
         let slots = self.limit.to_f64().unwrap_or_default();
-        let busy = sample.service.as_secs_f64() / elapsed;
-        if sample.failed {
+        let count = f64::from(self.interval.count);
+        let service = self.interval.service.as_secs_f64();
+        // Keep the same origin across slow replies. Short reset intervals
+        // otherwise discard both partial windows and most of their service.
+        let sparse = count < slots || seconds * count < 3.0 * service;
+        if self.starved() && sparse && !self.interval.failed && elapsed < Duration::from_secs(20) {
+            self.check_after = elapsed.saturating_add(INTERVAL);
+            return;
+        }
+        self.since = now;
+        self.check_after = INTERVAL;
+        if mem::take(&mut self.interval).failed || (self.starved() && sparse) {
             self.shrink();
-            return;
+        } else {
+            self.evaluate(count / seconds, service / seconds, slots);
         }
-        // Wait for a full window of completions before judging a new limit.
-        if self.starved() && f64::from(sample.count) < slots {
-            return;
-        }
-        self.evaluate(rate, busy, slots);
     }
 
     const fn starved(&self) -> bool {
@@ -138,11 +150,13 @@ impl PriceWindow {
 
     fn evaluate(&mut self, rate: f64, busy: f64, slots: f64) {
         let hungry = self.starved();
-        let previous = self.baseline.take();
         self.cooldown = self.cooldown.saturating_sub(1);
-        if hungry && previous.is_some_and(|old| rate < old * 1.1) {
+        if hungry && self.baseline.is_some_and(|old| rate < old.rate * 1.1) {
             self.shrink();
-        } else if hungry && busy >= slots * 0.65 && rate >= slots / 2.0 {
+            return;
+        }
+        self.baseline = None;
+        if hungry && busy >= slots * 0.65 {
             self.grow(rate);
         } else if !hungry && busy < slots * 0.25 {
             self.idle();
@@ -153,22 +167,27 @@ impl PriceWindow {
 
     fn idle(&mut self) {
         self.quiet = self.quiet.saturating_add(1);
-        if self.quiet >= 5 && self.limit > PRICE_WINDOW {
+        if self.quiet >= 5 && self.limit > self.floor {
             self.shrink();
         }
     }
 
     fn grow(&mut self, rate: f64) {
         self.quiet = 0;
-        if self.limit < CEILING && self.cooldown == 0 {
-            self.baseline = Some(rate);
-            self.limit = self.limit.saturating_mul(2).min(CEILING);
+        if self.limit < self.ceiling && self.cooldown == 0 {
+            self.baseline = Some(Baseline {
+                limit: self.limit,
+                rate,
+            });
+            self.limit = self.limit.saturating_mul(2).min(self.ceiling);
         }
     }
 
     fn shrink(&mut self) {
-        self.limit = self.limit.div_ceil(2).max(PRICE_WINDOW);
-        self.baseline = None;
+        self.limit = self
+            .baseline
+            .take()
+            .map_or_else(|| self.limit.div_ceil(2).max(self.floor), |old| old.limit);
         self.quiet = 0;
         self.cooldown = COOLDOWN;
     }
@@ -181,13 +200,22 @@ pub(super) fn observe(app: &mut Runtime) {
     let (Some(job), Some(pipe)) = (&app.job, &app.pipeline) else {
         return;
     };
-    let demand = if needs_quotes(pipe, job) && app.has_work_demand() {
-        Demand::Starved
-    } else {
-        Demand::Satisfied
-    };
+    let prices = Demand::from(needs_quotes(pipe, job) && app.has_work_demand());
+    let posts = Demand::from(pipe.post_backlog());
     if let Some(active) = &mut app.pipeline {
-        active.window.observe(Instant::now(), demand);
+        let now = Instant::now();
+        active.window.observe(now, prices);
+        active.posts.observe(now, posts);
+    }
+}
+
+impl From<bool> for Demand {
+    fn from(saturated: bool) -> Self {
+        if saturated {
+            Self::Starved
+        } else {
+            Self::Satisfied
+        }
     }
 }
 
@@ -197,7 +225,7 @@ fn needs_quotes(pipe: &Pipeline, job: &Job) -> bool {
         && job.unpriced() > 0
         && job.dirty() < PROGRESS_WATERMARK
         && job.leased() < pipe.computing_limit()
-        && pipe.publish_used() < OUTBOX_LIMIT
-        && pipe.committed_slots() < WRITE_WINDOW
+        && pipe.publish_used() < pipe.outbox_limit()
+        && pipe.committed_slots() < pipe.posts.limit()
         && pipe.verified.len() < VERIFIED_LIMIT
 }

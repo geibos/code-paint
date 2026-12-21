@@ -46,6 +46,7 @@ pub(crate) struct State {
     pub hidden: Vec<usize>,
     pub node: usize,
     pub log_offset: usize,
+    pub network_page: u8,
     pub help_offset: usize,
     pub preview: Option<Arc<Preview>>,
     pub first_target: bool,
@@ -448,6 +449,7 @@ impl State {
             }
         }
         self.navigate(snapshot, code);
+        self.update_network_page(code);
         None
     }
 
@@ -485,6 +487,18 @@ impl State {
             }
             _ => self.focus_key(snapshot, code),
         }
+    }
+
+    const fn update_network_page(&mut self, code: Key) {
+        self.network_page = if !self.expanded || self.focus != 4 {
+            0
+        } else if matches!(code, Key::Up | Key::PageUp) {
+            self.network_page.wrapping_sub(1)
+        } else if matches!(code, Key::Down | Key::PageDown) {
+            self.network_page.wrapping_add(1)
+        } else {
+            self.network_page
+        };
     }
 
     fn focus_key(&mut self, snapshot: &Snapshot, code: Key) {
@@ -742,6 +756,7 @@ pub(crate) const HELP: &[&str] = &[
     "1-6 Focus panel          Tab Next panel",
     "z   Expand / restore     h   Hide panel",
     "a   Show all             ↑↓  Nodes / log",
+    "↑↓  Network pages when expanded (4, z)",
     "?   Help                 q   Quit",
     "Settings: w/h scale, p position, a Auto",
     "r changes order. Enter finds placements.",

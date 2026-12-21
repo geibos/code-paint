@@ -266,6 +266,7 @@ impl Runtime {
 
     fn reset_counters(&mut self) -> Result<()> {
         self.metrics = Metrics::new()?;
+        self.reset_diagnostics();
         self.view.http = model::HttpStats::default();
         self.view.requests_ps = 0.0;
         self.view.rtt_ms = [0.0; 3];

@@ -83,6 +83,9 @@ pub struct Snapshot {
     pub queues: crate::Queues,
     /// Local operation metrics for the coordinator.
     pub http: crate::HttpStats,
+    /// Timings and wait distribution observed locally by the coordinator.
+    #[serde(default)]
+    pub diagnostics: crate::Diagnostics,
     /// Elapsed job time in seconds.
     pub elapsed: f64,
     /// Observed confirmed writes per second.

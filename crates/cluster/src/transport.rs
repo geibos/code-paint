@@ -15,7 +15,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use model::{Node, WINDOW};
-use std::{error::Error, fmt, net::SocketAddr, sync::Arc};
+use std::{error::Error, fmt, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc::{self, error::TrySendError},
@@ -177,7 +177,7 @@ impl Heartbeat {
         Ok(())
     }
 
-    pub(crate) fn pong(&mut self, token: u64) -> Result<()> {
+    pub(crate) fn pong(&mut self, token: u64) -> Result<Duration> {
         ensure!(token == self.nonce, "stale heartbeat");
         let Probe::Queued(sent) = self.probe else {
             anyhow::bail!("unexpected heartbeat");
@@ -186,7 +186,7 @@ impl Heartbeat {
         ensure!(elapsed < DEAD, Disconnect::Timeout);
         self.rtt_ms = elapsed.as_secs_f64() * 1000.0;
         self.probe = Probe::Idle;
-        Ok(())
+        Ok(elapsed)
     }
 }
 

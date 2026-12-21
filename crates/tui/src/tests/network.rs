@@ -1,7 +1,9 @@
 use anyhow::{Result, ensure};
-use model::{HttpStats, Phase, RequestStats, Stage, StatusCounts};
+use model::{
+    Diagnostics, HttpStats, JournalStats, Phase, RequestStats, Stage, StatusCounts, WaitStats,
+};
 
-use super::{Operator, loaded_cluster, running};
+use super::{Key, Operator, loaded_cluster, running};
 
 fn pricing() -> RequestStats {
     let slots = Stage {
@@ -64,7 +66,13 @@ fn coordinator() -> Operator {
     snapshot.requests_ps = 142.5;
     snapshot.reconnects = 17;
     snapshot.conflicts = 3;
-    snapshot.http = HttpStats {
+    snapshot.http = http();
+    snapshot.http.config.slots = Stage { used: 1, limit: 1 };
+    user
+}
+
+fn http() -> HttpStats {
+    HttpStats {
         pricing: pricing(),
         publish: publish(),
         config: RequestStats::default(),
@@ -74,9 +82,193 @@ fn coordinator() -> Operator {
         last_problem: "POST 409 price changed".into(),
         conflict_bits: Some(12),
         pricing_pressure: 0.375,
+        publish_pressure: 0.625,
+    }
+}
+
+fn saturated() -> Operator {
+    let mut user = coordinator();
+    let full = Stage {
+        used: 1024,
+        limit: 1024,
     };
-    snapshot.http.config.slots = Stage { used: 1, limit: 1 };
+    user.snapshot.http.pricing.slots = full;
+    user.snapshot.http.publish.slots = full;
+    user.snapshot.http.publish_pressure = 1.0;
+    user.snapshot.http.pricing.rate = 999_999.0;
+    user.snapshot.http.pricing.service_ms = [0.0001, 0.025, 345_678.0];
     user
+}
+
+#[test]
+fn network_pages_keep_full_windows_and_backpressure_during_drain() -> Result<()> {
+    let mut user = saturated();
+    let compact = user.screen(78, 24)?.text;
+    ensure!(compact.matches("1024/1024").count() == 2, "{compact}");
+    ensure!(compact.contains("POST stall 100.0%"), "{compact}");
+    ensure!(user.key('4').is_none());
+    ensure!(user.key('z').is_none());
+    user.snapshot.http.publish.slots.limit = 768;
+    let text = user.screen(50, 24)?.text;
+    check_rows(
+        &text,
+        &[
+            "GET price 1024/1024 1.0M <0.001 0.025 345678",
+            "POST 1024/768",
+            "37.5%",
+            "100.0%",
+            "POST 409",
+            "429",
+        ],
+    )
+}
+
+fn measurements() -> Diagnostics {
+    Diagnostics {
+        lan_events: 100,
+        lan_queue_ms: [0.0, 0.002, 0.099],
+        lan_handle_ms: [1.2, 3.4, 5.6],
+        journal: JournalStats {
+            transactions: 21,
+            failures: 2,
+            last_rows: 512,
+            max_rows: 1024,
+            rows: 5678,
+            queue_ms: [2.0, 4.0, 6.0],
+            service_ms: [3.0, 5.0, 7.0],
+            delivery_ms: [4.0, 6.0, 8.0],
+        },
+        waits: WaitStats {
+            observed_secs: 42.0,
+            waiting_secs: 36.5,
+            reasons: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        },
+    }
+}
+
+const DIAGNOSTICS: &[&str] = &[
+    "LAN events 100 p50 p95 p99",
+    "LAN queue 0.0 0.002 0.099",
+    "LAN handler 1.2 3.4 5.6",
+    "SQLite queue 2.0 4.0 6.0",
+    "SQLite service 3.0 5.0 7.0",
+    "SQLite delivery 4.0 6.0 8.0",
+    "SQLite tx 21 failed 2",
+    "Rows 5678 last 512 max 1024",
+    "60s",
+    "36.50s of 42.00s",
+    "Pricing 1.00",
+    "Scheduler 2.00",
+    "Compute 3.00",
+    "Verify 4.00",
+    "Journal 5.00",
+    "Publish 6.00",
+    "Sync 7.00",
+    "Tail 8.00",
+    "Unknown 0.50",
+];
+
+fn check_rows(text: &str, expected: &[&str]) -> Result<()> {
+    let rows = text
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>();
+    for field in expected {
+        ensure!(
+            rows.iter().any(|row| row.contains(field)),
+            "missing {field}: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tall_network_shows_http_transport_and_local_timings_together() -> Result<()> {
+    let mut user = coordinator();
+    user.snapshot.diagnostics = measurements();
+    ensure!(user.key('4').is_none());
+    ensure!(user.key('z').is_none());
+    for width in [50, 120] {
+        let text = user.screen(width, 36)?.text;
+        check_rows(&text, DIAGNOSTICS)?;
+        for field in ["LAN RTT", "1.0 / 2.0 / 3.0", "POST 409", "429", "Delivery"] {
+            ensure!(text.contains(field), "missing {field}: {text}");
+        }
+    }
+    Ok(())
+}
+
+fn browse(width: u16, height: u16, pages: u8) -> Result<String> {
+    let mut user = coordinator();
+    user.snapshot.diagnostics = measurements();
+    ensure!(user.key('4').is_none());
+    ensure!(user.key('z').is_none());
+    let first = user.screen(width, height)?.text;
+    ensure!(first.contains("↑↓"), "{first}");
+    let mut text = first.clone();
+    for _ in 1..pages {
+        ensure!(user.press(Key::Down).is_none());
+        text.push_str(&user.screen(width, height)?.text);
+    }
+    ensure!(user.press(Key::Down).is_none());
+    ensure!(user.screen(width, height)?.text == first);
+    ensure!(user.press(Key::Up).is_none());
+    ensure!(user.screen(width, height)?.text.contains("Tail"));
+    ensure!(user.key('z').is_none());
+    ensure!(user.key('z').is_none());
+    ensure!(user.screen(width, height)?.text == first);
+    Ok(text)
+}
+
+#[test]
+fn short_network_pages_reach_every_section_then_return_to_http() -> Result<()> {
+    for (width, height, pages) in [(50, 15, 4), (80, 24, 2)] {
+        let text = browse(width, height, pages)?;
+        check_rows(&text, DIAGNOSTICS)?;
+        for field in ["429", "Outcomes", "Wait p95", "POST 409 price changed"] {
+            ensure!(text.contains(field), "missing {field}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn absent_samples_have_no_percentiles_or_idle_times() -> Result<()> {
+    let mut user = coordinator();
+    ensure!(user.key('4').is_none());
+    ensure!(user.key('z').is_none());
+    let blank = user.screen(50, 36)?.text;
+    check_rows(
+        &blank,
+        &[
+            "LAN queue -- -- --",
+            "SQLite service -- -- --",
+            "Idle · last 60s --",
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn single_events_distinguish_measured_zero_from_missing_samples() -> Result<()> {
+    let mut user = coordinator();
+    ensure!(user.key('4').is_none());
+    ensure!(user.key('z').is_none());
+    let diagnostics = &mut user.snapshot.diagnostics;
+    diagnostics.lan_events = 1;
+    diagnostics.journal.transactions = 1;
+    diagnostics.journal.failures = 1;
+    diagnostics.waits.observed_secs = 0.001;
+    let observed = user.screen(50, 36)?.text;
+    check_rows(
+        &observed,
+        &[
+            "LAN queue 0.0 0.0 0.0",
+            "SQLite service 0.0 0.0 0.0",
+            "SQLite tx 1 failed 1",
+            "0.00s of <0.01s",
+        ],
+    )
 }
 
 #[test]
@@ -127,16 +319,7 @@ fn expanded_network_keeps_waits_and_outcomes_with_their_operations() -> Result<(
     ensure!(user.key('z').is_none());
     for width in [50, 80, 144] {
         let text = user.screen(width, 24)?.text;
-        let rows: Vec<_> = text
-            .lines()
-            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect();
-        for field in EXPECTED {
-            ensure!(
-                rows.iter().any(|row| row.contains(field)),
-                "missing {field}: {text}"
-            );
-        }
+        check_rows(&text, EXPECTED)?;
     }
     ensure!(user.key('z').is_none());
     ensure!(user.screen(80, 24)?.text.contains("5 Canvas"));
@@ -192,13 +375,13 @@ fn switching_to_a_dry_preview_never_relabels_the_previous_live_pass() -> Result<
     user.snapshot.dry_run = true;
     user.snapshot.phase = Phase::Preparing;
     let preview = user.screen(50, 15)?.text;
-    ensure!(
-        preview.contains("LAN") && preview.contains("Reconnects 17"),
-        "{preview}"
-    );
+    check_rows(&preview, &["LAN", "Reconnects 17"])?;
     for field in ["price changed", "142.5 req/s", "128/128", "12 bits"] {
         ensure!(!preview.contains(field), "{preview}");
     }
+    ensure!(user.key('z').is_none());
+    let tall = user.screen(50, 36)?.text;
+    ensure!(!tall.contains("SQLite") && !tall.contains("Idle"), "{tall}");
     Ok(())
 }
 

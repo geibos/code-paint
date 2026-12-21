@@ -53,6 +53,23 @@ fn a_late_frame_does_not_shift_the_next_second() {
     assert_eq!(screen.compute_history.len(), 60, "charts stay aligned");
 }
 
+#[test]
+fn local_event_wait_and_processing_do_not_inflate_heartbeat_rtt() {
+    let mut metrics = Metrics::new().expect("histograms");
+    metrics.lan_event(Duration::from_millis(72), Duration::from_millis(5));
+    metrics.lan(12.0);
+    let mut screen = Snapshot::default();
+    metrics.refresh_at(&mut screen, next_second(metrics.last));
+    let observed = screen.diagnostics;
+    assert_eq!(observed.lan_events, 1, "one timestamped event");
+    assert!((screen.lan_ms[1] - 12.0).abs() < 0.2, "RTT from pong only");
+    assert!(
+        (observed.lan_queue_ms[1] - 72.0).abs() < 1.0,
+        "channel wait"
+    );
+    assert!((observed.lan_handle_ms[1] - 5.0).abs() < 0.1, "service");
+}
+
 fn timing(millis: u64) -> RequestTiming {
     RequestTiming {
         start: Duration::from_millis(2),

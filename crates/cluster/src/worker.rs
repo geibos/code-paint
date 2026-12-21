@@ -1,6 +1,6 @@
 use crate::{
-    CONNECT, DEAD, Delivery, Engine, Event, HEARTBEAT, Lan, Leader, MAX_PEERS, Signal, Updates,
-    VERSION,
+    CONNECT, DEAD, Delivery, Engine, Event, HEARTBEAT, Lan, Leader, MAX_PEERS, QueuedEvent, Signal,
+    Updates, VERSION,
     protocol::{self, frame::Payload},
     transport::{self, Disconnect, Heartbeat, Tick, Timers},
     wire::{self, Lease},
@@ -130,7 +130,7 @@ impl Session {
             Payload::Ping(token) => self.heartbeat.respond(&self.output, token, |payload| {
                 wire::frame(&self.token, payload)
             })?,
-            Payload::Pong(token) => self.heartbeat.pong(token)?,
+            Payload::Pong(token) => return Ok(Some(Event::Heartbeat(self.heartbeat.pong(token)?))),
             Payload::Results(_) | Payload::Hello(_) | Payload::Decline(_) | Payload::Pull(_) => {
                 anyhow::bail!("unexpected coordinator message")
             }
@@ -154,8 +154,8 @@ impl Session {
 
     // The engine can only submit replies and pulls to a session it has observed.
     // Dropping or replacing this outbox invalidates even queued event handles.
-    fn ready(&self, event: Event) -> Delivery {
-        Delivery::Worker(event, Arc::downgrade(&self.replies))
+    fn ready(&self, event: Event) -> QueuedEvent {
+        QueuedEvent::new(Delivery::Worker(event, Arc::downgrade(&self.replies)))
     }
 
     async fn deliver(
@@ -165,7 +165,7 @@ impl Session {
         frame: protocol::Frame,
     ) -> Result<()> {
         match self.receive(leader, frame)? {
-            Some(stats @ Event::Stats(_)) => engine.measurements(stats),
+            Some(event @ (Event::Stats(_) | Event::Heartbeat(_))) => engine.measurements(event),
             Some(_) if engine.shared.blocked.load(Ordering::Acquire) => self.replies.clear()?,
             Some(event) if matches!(&event, Event::Assigned { items: batch, .. } if batch.is_empty()) =>
             {

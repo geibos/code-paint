@@ -1,3 +1,6 @@
+mod diagnostics;
+
+use core::fmt::Write as _;
 use core::iter::once;
 
 use model::{HttpStats, Phase, RequestStats, Snapshot, Stage, StatusCounts};
@@ -9,7 +12,7 @@ use ratatui::{
     widgets::{Block, Row, Table},
 };
 
-use super::{CORAL, GOLD, IRIS, MUTED, SKY, TEXT, clean, latency, line, middle, rate, row};
+use super::{CORAL, GOLD, IRIS, MUTED, SKY, State, TEXT, clean, line, middle, rate, row};
 
 // Choosing a new destination changes dry_run before the old pass is cleared.
 const fn show_pass(phase: Phase) -> bool {
@@ -19,20 +22,31 @@ const fn show_pass(phase: Phase) -> bool {
     )
 }
 
+fn traffic(width: u16, snapshot: &Snapshot) -> String {
+    let requests = request_rate(snapshot.requests_ps);
+    let mut footer = format!(" {requests} req/s ");
+    let available = usize::from(width.saturating_sub(2)).saturating_sub(footer.len());
+    if available >= 7 {
+        let digits = u16::try_from(available.saturating_sub(3)).unwrap_or_default();
+        let queue = count(u64::try_from(snapshot.queued).unwrap_or(u64::MAX), digits);
+        let _ = write!(footer, "Q {queue} ");
+    }
+    footer
+}
+
 fn totals(width: u16, snapshot: &Snapshot) -> String {
     let reconnects = format!("Reconnects {} ", snapshot.reconnects);
     if !show_pass(snapshot.phase) {
         return format!(" {reconnects}");
     }
-    let (requests, queue) = (rate(snapshot.requests_ps), snapshot.queued);
     let (errors, conflicts) = (snapshot.errors, snapshot.conflicts);
-    let mut footer = format!(" {requests} req/s Q {queue} ");
+    let mut footer = traffic(width, snapshot);
     let counts = if width >= 64 {
         format!(" Errors {errors}  Conflicts {conflicts}  ")
     } else {
         format!("Err {errors} Conf {conflicts} ")
     };
-    for part in [counts, reconnects] {
+    for part in [reconnects, counts] {
         if footer.len().saturating_add(part.len()) <= usize::from(width.saturating_sub(2)) {
             footer.push_str(&part);
         }
@@ -40,20 +54,49 @@ fn totals(width: u16, snapshot: &Snapshot) -> String {
     footer
 }
 
-pub(super) fn summary(block: Block<'static>, area: Rect, snapshot: &Snapshot) -> Block<'static> {
-    let http = &snapshot.http;
-    let base = block.title_bottom(Line::from(totals(area.width, snapshot)).fg(MUTED));
-    if snapshot.phase != Phase::Running || http.pricing.slots.limit == 0 {
-        return base;
+fn pressure(label: &str, fraction: f64) -> Span<'static> {
+    let color = if fraction > 0.0 { GOLD } else { MUTED };
+    let percent = fraction * 100.0;
+    if percent > 0.0 && percent < 0.1 {
+        format!(" {label} <0.1% ").fg(color)
+    } else {
+        format!(" {label} {percent:.1}% ").fg(color)
     }
-    let stall = http.pricing_pressure * 100.0;
-    let color = if stall > 0.0 { GOLD } else { MUTED };
-    let reason = if area.width >= 54 { " (full GET)" } else { "" };
-    base.title(
-        Line::from(format!(" Price stall {stall:.1}%{reason} "))
-            .right_aligned()
-            .fg(color),
-    )
+}
+
+fn stalls(width: u16, http: &HttpStats, top: &mut Line<'static>, bottom: &mut Line<'static>) {
+    let short = (50..57).contains(&width) && http.pricing.slots.limit != 0;
+    if http.pricing.slots.limit != 0 {
+        let label = if short { "Stall GET" } else { "Price stall" };
+        top.push_span(pressure(label, http.pricing_pressure));
+    }
+    if http.publish.slots.limit != 0 {
+        let target = if width < 50 { bottom } else { top };
+        let label = if short { "POST" } else { "POST stall" };
+        target.push_span(pressure(label, http.publish_pressure));
+    }
+}
+
+fn summary(
+    block: Block<'static>,
+    width: u16,
+    snapshot: &Snapshot,
+    (page, pages): (u8, u8),
+) -> Block<'static> {
+    let mut top = Line::default();
+    let mut bottom = Line::default();
+    if pages > 1 {
+        bottom.push_span(format!(" ↑↓ {}/{pages} ", page.saturating_add(1)).fg(SKY));
+    }
+    if snapshot.phase == Phase::Running {
+        stalls(width, &snapshot.http, &mut top, &mut bottom);
+    }
+    let taken = u16::try_from(bottom.width()).unwrap_or_default();
+    let footer = totals(width.saturating_sub(taken), snapshot);
+    block
+        .title(top.right_aligned())
+        .title_bottom(Line::from(footer).fg(MUTED))
+        .title_bottom(bottom.right_aligned())
 }
 
 type Operation<'pass> = (&'static str, &'pass RequestStats);
@@ -80,14 +123,14 @@ fn slots(stage: Stage) -> Span<'static> {
     format!("{}/{}", stage.used, stage.limit).fg(color)
 }
 
-fn millis(stats: &RequestStats, duration: f64) -> String {
-    if stats.total == 0 {
+fn millis(samples: u64, duration: f64) -> String {
+    if samples == 0 {
         "--".into()
     } else if duration > 0.0 && duration < 0.001 {
         "<0.001".into()
     } else if duration > 0.0 && duration < 0.1 {
         format!("{duration:.3}")
-    } else if duration >= 1_000_000.0 {
+    } else if duration >= 999_999.5 {
         format!("{duration:.1e}")
     } else if duration >= 1000.0 {
         format!("{duration:.0}")
@@ -96,14 +139,24 @@ fn millis(stats: &RequestStats, duration: f64) -> String {
     }
 }
 
+fn request_rate(speed: f64) -> String {
+    if speed >= 999_950_000.0 {
+        format!("{speed:.0e}")
+    } else if speed >= 999_950.0 {
+        format!("{:.1}M", speed / 1_000_000.0)
+    } else {
+        rate(speed)
+    }
+}
+
 fn compact(frame: &mut Frame, area: Rect, name: &'static str, stats: &RequestStats) {
     let [_, p95, _] = stats.service_ms;
     let mut request = Line::from(vec![
         format!("{name:<10}").fg(SKY),
         slots(stats.slots),
-        format!("  {}/s", rate(stats.rate)).fg(TEXT),
+        format!("  {}/s", request_rate(stats.rate)).fg(TEXT),
     ]);
-    let timing = format!("  p95 {}", millis(stats, p95));
+    let timing = format!("  p95 {}", millis(stats.total, p95));
     if request.width().saturating_add(timing.len()) <= usize::from(area.width) {
         request.push_span(timing.fg(MUTED));
     }
@@ -138,7 +191,7 @@ fn table<const N: usize>(
 
 fn service(http: &HttpStats) -> Table<'static> {
     let columns = [
-        ("Slots", 7),
+        ("Slots", 9),
         ("req/s", 6),
         ("p50", 6),
         ("p95", 6),
@@ -148,10 +201,10 @@ fn service(http: &HttpStats) -> Table<'static> {
         let [median, p95, p99] = stats.service_ms;
         [
             slots(stats.slots),
-            Span::raw(rate(stats.rate)),
-            Span::raw(millis(stats, median)),
-            Span::raw(millis(stats, p95)),
-            Span::raw(millis(stats, p99)),
+            Span::raw(request_rate(stats.rate)),
+            Span::raw(millis(stats.total, median)),
+            Span::raw(millis(stats.total, p95)),
+            Span::raw(millis(stats.total, p99)),
         ]
     })
 }
@@ -160,8 +213,8 @@ fn waits(http: &HttpStats) -> Table<'static> {
     let columns = [("Start", 7), ("Delivery", 9), ("Total", 9), ("OK", 9)];
     table(http, "Wait p95", columns, |stats| {
         [
-            Span::raw(millis(stats, stats.start_ms)),
-            Span::raw(millis(stats, stats.delivery_ms)),
+            Span::raw(millis(stats.total, stats.start_ms)),
+            Span::raw(millis(stats.total, stats.delivery_ms)),
             Span::raw(count(stats.total, 9)),
             Span::raw(count(stats.status.success, 9)),
         ]
@@ -233,13 +286,19 @@ fn requests(frame: &mut Frame, area: Rect, http: &HttpStats) -> Rect {
 }
 
 fn aggregate(frame: &mut Frame, area: Rect, name: &str, samples: [f64; 3]) {
-    let timing = latency(samples);
-    let label = format!("{name} p50/p95/p99  {timing}");
+    let [_, _, high] = samples;
+    let label = if high > 0.0 {
+        let [median, p95, p99] = samples.map(|duration| millis(1, duration));
+        format!("{name} p50/p95/p99  {median} / {p95} / {p99}")
+    } else {
+        format!("{name} p50/p95/p99  --")
+    };
     if label.len() <= usize::from(area.width) {
         line(frame, area, label, MUTED);
     } else {
         let [_, p95, _] = samples;
-        line(frame, area, format!("{name} p95 {p95:.1}"), MUTED);
+        let delay = millis(u64::from(high > 0.0), p95);
+        line(frame, area, format!("{name} p95 {delay}"), MUTED);
     }
 }
 
@@ -251,15 +310,10 @@ const fn source(snapshot: &Snapshot) -> &'static str {
     }
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
-    if !show_pass(snapshot.phase) {
-        aggregate(frame, row(area, 0), "LAN", snapshot.lan_ms);
-        line(frame, row(area, 1), "No active pass", MUTED);
-        return;
-    }
+fn overview(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     let http = &snapshot.http;
     let rest = requests(frame, area, http);
-    aggregate(frame, row(rest, 0), "LAN", snapshot.lan_ms);
+    aggregate(frame, row(rest, 0), "LAN RTT", snapshot.lan_ms);
     aggregate(frame, row(rest, 1), source(snapshot), snapshot.rtt_ms);
     if rest.height > 2 && !http.last_problem.is_empty() {
         let problem = format!("Last: {}", clean(&http.last_problem));
@@ -267,5 +321,53 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     }
     if rest.height > 3 {
         prices(frame, row(rest, 3), http);
+    }
+}
+
+// Four sections fit in pairs at 24 rows, or together at 36. Each page
+// count divides the wrapping key counter so Up also cycles from page 1.
+const fn pagination(height: u16, phase: Phase, state: &State) -> (u8, u8) {
+    let pages = match height {
+        _ if !show_pass(phase) || !state.expanded => 1,
+        0..19 => 4,
+        19..31 => 2,
+        _ => 1,
+    };
+    (state.network_page.rem_euclid(pages), pages)
+}
+
+fn section(frame: &mut Frame, area: Rect, snapshot: &Snapshot, page: (u8, u8)) {
+    let stats = &snapshot.diagnostics;
+    match page {
+        (0, _) => {
+            overview(frame, area, snapshot);
+            if area.height >= 31 && area.width >= 48 {
+                diagnostics::draw(frame, middle(area, 19, 0), stats);
+            }
+        }
+        (_, 2) => diagnostics::draw(frame, area, stats),
+        (1, _) => {
+            frame.render_widget(waits(&snapshot.http), area);
+            frame.render_widget(outcomes(&snapshot.http, area), middle(area, 5, 0));
+        }
+        (2, _) => diagnostics::timings(frame, area, stats),
+        _ => diagnostics::idle(frame, area, &stats.waits),
+    }
+}
+
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    block: Block<'static>,
+    (snapshot, state): (&Snapshot, &State),
+) {
+    let inner = block.inner(area);
+    let page = pagination(inner.height, snapshot.phase, state);
+    frame.render_widget(summary(block, area.width, snapshot, page), area);
+    if show_pass(snapshot.phase) {
+        section(frame, inner, snapshot, page);
+    } else {
+        aggregate(frame, row(inner, 0), "LAN RTT", snapshot.lan_ms);
+        line(frame, row(inner, 1), "No active pass", MUTED);
     }
 }

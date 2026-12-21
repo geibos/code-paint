@@ -32,9 +32,6 @@ use tokio::{
 };
 use tower_http::compression::CompressionLayer;
 
-// Leave room for board reads, idle sockets and /sim alongside 128 quotes and 64 writes.
-const MAX_CONNECTIONS: usize = 224;
-
 /// Serve a loopback-only development Canvas.
 ///
 /// `POST /sim` controls the next paint via
@@ -50,7 +47,11 @@ pub async fn serve(addr: SocketAddr) -> Result<()> {
         addr.ip().is_loopback(),
         "Canvas simulator must bind to loopback"
     );
-    run(TcpListener::bind(addr).await?, MAX_CONNECTIONS).await
+    // The two HTTP windows share one origin. Keep room for idle sockets and /sim.
+    let sockets = super::request_ceiling()
+        .saturating_mul(2)
+        .saturating_add(32);
+    run(TcpListener::bind(addr).await?, sockets).await
 }
 
 async fn board(State(server): State<Shared>) -> Vec<u8> {

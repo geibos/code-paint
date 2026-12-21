@@ -1,5 +1,5 @@
 use crate::{
-    Delivery, Engine, Event, Leader, MAX_PEERS, Offer, Shared, Signal, Updates,
+    Delivery, Engine, Event, Leader, MAX_PEERS, Offer, QueuedEvent, Shared, Signal, Updates,
     protocol::{self, frame::Payload},
     transport::{self, Disconnect, Heartbeat, Incoming, Join, ResponseTx, Tick, Timers, enqueue},
     wire::{self, Lease},
@@ -246,7 +246,9 @@ impl Worker {
             Payload::Ping(token) => self.heartbeat.respond(&self.output, token, |payload| {
                 Ok((wire::frame(&self.session, payload), None))
             })?,
-            Payload::Pong(token) => self.heartbeat.pong(token)?,
+            Payload::Pong(token) => {
+                return Ok(Some(Event::Heartbeat(self.heartbeat.pong(token)?).into()));
+            }
             Payload::Assign(_) | Payload::Hello(_) | Payload::Cancel(_) | Payload::Expire(_) => {
                 anyhow::bail!("unexpected worker message")
             }
@@ -290,7 +292,7 @@ impl Pool {
     // Reliable events apply backpressure but cannot stall a priority cancel.
     // Keep the original send future so a wakeup never loses its queue position.
     async fn emit(&mut self, engine: &mut Engine, event: impl Into<Delivery>) {
-        let delivery = engine.events.send(event.into());
+        let delivery = engine.events.send(QueuedEvent::new(event.into()));
         tokio::pin!(delivery);
         let mut retry = true;
         loop {
@@ -409,7 +411,9 @@ impl Pool {
             None => Err(Disconnect::Closed.into()),
         };
         match received {
-            Ok(Some(Delivery::Event(event @ Event::Stats(_)))) => engine.measurements(event),
+            Ok(Some(Delivery::Event(event @ (Event::Stats(_) | Event::Heartbeat(_))))) => {
+                engine.measurements(event);
+            }
             Ok(Some(event)) => self.emit(engine, event).await,
             Ok(None) => (),
             Err(error) => self.remove(engine, identity, error.into()).await,

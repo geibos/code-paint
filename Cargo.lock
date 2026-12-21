@@ -422,6 +422,7 @@ dependencies = [
  "hyper-util",
  "paint-model",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
