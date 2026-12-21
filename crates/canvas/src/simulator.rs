@@ -32,6 +32,9 @@ use tokio::{
 };
 use tower_http::compression::CompressionLayer;
 
+// Allow 64 writes and 16 price requests alongside idle sockets and /sim control.
+pub(super) const MAX_CONNECTIONS: usize = 96;
+
 /// Serve a loopback-only development Canvas.
 ///
 /// `POST /sim` controls the next paint via
@@ -81,7 +84,7 @@ pub(super) async fn run(listener: TcpListener) -> Result<()> {
     loop {
         tokio::select! {
             _ = connections.join_next(), if !connections.is_empty() => {},
-            accepted = listener.accept(), if connections.len() < 32 => {
+            accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                 let (tcp, _) = accepted?;
                 let service = TowerToHyperService::new(app.clone());
                 let _connection = connections.spawn(async move {

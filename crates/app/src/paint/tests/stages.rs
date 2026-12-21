@@ -373,21 +373,26 @@ async fn reservations_propagate_the_blocking_stage_and_preserve_commits() -> Res
     Ok(())
 }
 
-async fn stall_posts(app: &mut Runtime) -> Result<()> {
+const STALLED_POINTS: usize = WRITE_WINDOW + 2;
+
+async fn stall_posts() -> Result<Runtime> {
+    let count = u16::try_from(STALLED_POINTS)?;
+    let mut app = row(count)?;
     let (_sender, receiver) = mpsc::channel(1);
-    let (job, pipe) = active(app)?;
-    let _priced = job.fetch(10);
+    let (job, pipe) = active(&mut app)?;
+    let _priced = job.fetch(STALLED_POINTS);
     pipe.feed = Feed::new(receiver);
-    pipe.feed.install(blank(10));
-    for index in 0..9 {
-        verified(app, index)?;
+    pipe.feed.install(blank(count));
+    for index in 0..=WRITE_WINDOW {
+        verified(&mut app, index)?;
     }
     app.advance()?;
     app.flush()?;
-    let (_, waiting) = active(app)?;
+    let (_, waiting) = active(&mut app)?;
     ensure!(waiting.writes.is_empty(), "no POST before commit");
-    verified(app, 9)?;
-    acknowledge(app).await
+    verified(&mut app, WRITE_WINDOW + 1)?;
+    acknowledge(&mut app).await?;
+    Ok(app)
 }
 
 fn last_slice(app: &mut Runtime) -> Result<()> {
@@ -480,35 +485,39 @@ async fn resync_cannot_reactivate_the_old_task_and_submits_a_fresh_one() -> Resu
 
 #[tokio::test]
 async fn only_immediate_posts_are_ambiguous_after_crash() -> Result<()> {
-    let mut app = row(10)?;
-    stall_posts(&mut app).await?;
+    let mut app = stall_posts().await?;
     ensure!(!app.store.busy(), "no speculative Pending");
     let (saved, marks) = app.store.idle()?.load()?.context("checkpoint")?;
-    let mut recovered = Job::restore(saved, marks, &blank(10))?;
-    ensure!(recovered.unresolved() == 8, "only active HTTP");
-    ensure!(recovered.fetch(10) == [8, 9], "restore queued proofs");
+    let board = blank(u16::try_from(STALLED_POINTS)?);
+    let mut recovered = Job::restore(saved, marks, &board)?;
+    ensure!(recovered.unresolved() == WRITE_WINDOW, "only active HTTP");
+    let reserve = [WRITE_WINDOW, WRITE_WINDOW + 1];
+    ensure!(
+        recovered.fetch(STALLED_POINTS) == reserve,
+        "restore queued proofs"
+    );
     app.pause(Phase::Stopped)?;
     app.shutdown_writes().await
 }
 
 #[tokio::test]
 async fn stalled_posts_keep_the_reserve_recoverable_and_stop_reopens_intents() -> Result<()> {
-    let mut app = row(10)?;
-    stall_posts(&mut app).await?;
+    let mut app = stall_posts().await?;
     let (_, blocked) = active(&mut app)?;
-    ensure!(blocked.writes.len() == 8, "respect the HTTP limit");
+    ensure!(blocked.writes.len() == WRITE_WINDOW, "full HTTP window");
     ensure!(blocked.approved.is_empty(), "no speculative commit");
     ensure!(blocked.logging.is_empty(), "all HTTP slots in use");
     let queues = app.queue_snapshot();
-    ensure!(queues.publish.used == 10, "including reserve");
+    ensure!(queues.publish.used == STALLED_POINTS, "including reserve");
     ensure!(queues.journal.used == 0, "no duplicate counts");
     ensure!(queues.reason == WaitReason::Tail, "all points are draining");
     app.pause(Phase::Stopped)?;
     app.shutdown_writes().await?;
     let (saved, marks) = app.store.idle()?.load()?.context("checkpoint")?;
-    ensure!(marks == [Mark::Open; 10], "cancel all unsent intents");
-    let mut recovered = Job::restore(saved, marks, &blank(10))?;
-    let expected = (0..10).collect::<Vec<_>>();
-    ensure!(recovered.fetch(10) == expected, "recover once");
+    ensure!(marks == [Mark::Open; STALLED_POINTS], "reopen unsent");
+    let board = blank(u16::try_from(STALLED_POINTS)?);
+    let mut recovered = Job::restore(saved, marks, &board)?;
+    let restored = recovered.fetch(STALLED_POINTS);
+    ensure!(restored.into_iter().eq(0..STALLED_POINTS), "recover once");
     Ok(())
 }

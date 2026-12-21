@@ -380,7 +380,8 @@ async fn ensure_bad_work_rejected(client: &Client, price: Challenge) -> Result<(
 async fn idle_quotes_leave_room_for_the_simulator_control_channel() -> Result<()> {
     use futures_util::future::join_all;
     let server = Server::start(None).await?;
-    let quotes = (0..32).map(|column| server.client.challenge(Pixel { x: column, ..PIXEL }));
+    let columns = 0..u16::try_from(simulator::MAX_CONNECTIONS)?;
+    let quotes = columns.map(|column| server.client.challenge(Pixel { x: column, ..PIXEL }));
     for quote in timeout(DEADLINE, join_all(quotes)).await? {
         let _price = quote?;
     }

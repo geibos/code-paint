@@ -113,8 +113,7 @@ impl Remote {
             addr.ip().is_loopback() && addr.port() != 0,
             "Simulator must be on loopback"
         );
-        // The loopback server admits 32 connections, including idle keep-alives.
-        // Keep room for new requests and a separate /sim control connection.
+        // Idle keep-alives also consume the loopback server's connection budget.
         Self::new(
             format!("http://{addr}/api"),
             format!("ws://{addr}/api/ws"),

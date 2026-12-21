@@ -23,7 +23,7 @@ mod supply;
 mod tests;
 
 const PRICE_WINDOW: usize = 16;
-const WRITE_WINDOW: usize = 8;
+const WRITE_WINDOW: usize = 64;
 const VERIFY_WINDOW: usize = 2;
 // A lease reserves verification, a running check reserves a verified slot.
 // Keep one HTTP window of journal slots separate for committing intents.
