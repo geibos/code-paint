@@ -8,7 +8,10 @@ use anyhow::{Context as _, Result, ensure};
 use model::{BatchKey, Node, WINDOW, Work};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{sync::mpsc, time::Instant};
@@ -23,6 +26,31 @@ const REPORT_TTL: Duration = Duration::from_secs(5);
 type Input = StreamNotifyClose<Streaming<protocol::Frame>>;
 type Message = Option<Result<protocol::Frame, Status>>;
 
+// Keep the newest request at its original position in the reliable FIFO.
+// Updating an older queued event in place could overtake a batch result.
+pub(super) struct Demand {
+    node: String,
+    slots: u32,
+    epoch: u64,
+    latest: Weak<AtomicU64>,
+    revision: u64,
+}
+
+impl Demand {
+    pub(super) fn current(self, shared: &Shared) -> Option<Event> {
+        if shared.blocked.load(Ordering::Acquire)
+            || shared.epoch.load(Ordering::Acquire) != self.epoch
+            || self.latest.upgrade()?.load(Ordering::Acquire) != self.revision
+        {
+            return None;
+        }
+        Some(Event::Pull {
+            node: self.node,
+            slots: self.slots,
+        })
+    }
+}
+
 struct Worker {
     session: Arc<str>,
     output: ResponseTx,
@@ -30,6 +58,8 @@ struct Worker {
     number: u64,
     active: Vec<Lease>,
     cancel_pending: bool,
+    cancelled_through: u64,
+    latest_pull: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -41,6 +71,8 @@ impl Worker {
             number: 0,
             active: Vec::with_capacity(WINDOW),
             cancel_pending: false,
+            cancelled_through: 0,
+            latest_pull: Arc::default(),
         }
     }
 
@@ -52,15 +84,23 @@ impl Worker {
 
     fn cancel(&mut self) {
         self.active.clear();
-        // A full queue is retried on the next heartbeat. A closed output is
-        // retired by the heartbeat or the input stream, just like a lost peer.
-        self.cancel_pending = !matches!(self.send(Payload::Cancel(self.number)), Ok(true));
+        // A fresh fence is needed even if no lease has been issued since the
+        // last cancel. Never reuse its sequence number for an assignment.
+        self.number = self.number.saturating_add(1);
+        self.cancelled_through = self.number;
+        let _ = self.latest_pull.fetch_add(1, Ordering::Release);
+        self.send_cancel();
+    }
+
+    fn send_cancel(&mut self) {
+        self.cancel_pending =
+            !matches!(self.send(Payload::Cancel(self.cancelled_through)), Ok(true));
     }
 
     /// Cancel-safe: the pending flag survives until this output is ready or closed.
     async fn retry_cancel(&mut self) {
         if let Ok(slot) = self.output.reserve().await {
-            let frame = wire::frame(&self.session, Payload::Cancel(self.number));
+            let frame = wire::frame(&self.session, Payload::Cancel(self.cancelled_through));
             slot.send(Ok((frame, None)));
         }
         self.cancel_pending = false;
@@ -68,7 +108,7 @@ impl Worker {
 
     fn tick(&mut self) -> Result<()> {
         if self.cancel_pending {
-            self.cancel();
+            self.send_cancel();
         }
         self.heartbeat.tick(&self.output, |payload| {
             Ok((wire::frame(&self.session, payload), None))
@@ -157,16 +197,52 @@ impl Worker {
         Some(declined(identity.into(), key))
     }
 
-    fn receive(&mut self, identity: &str, message: protocol::Frame) -> Result<Option<Event>> {
+    fn pull(
+        &self,
+        identity: &str,
+        request: protocol::Pull,
+        epoch: u64,
+    ) -> Result<Option<Delivery>> {
+        ensure!(wire::valid_slots(request.slots), "invalid pull depth");
+        ensure!(
+            request.after_cancel <= self.cancelled_through,
+            "unknown cancel fence"
+        );
+        if self.cancel_pending || request.after_cancel != self.cancelled_through {
+            return Ok(None);
+        }
+        let previous = self.latest_pull.fetch_add(1, Ordering::Release);
+        Ok(Some(Delivery::Pull(Demand {
+            node: identity.into(),
+            slots: request.slots,
+            epoch,
+            latest: Arc::downgrade(&self.latest_pull),
+            revision: previous.wrapping_add(1),
+        })))
+    }
+
+    fn measurements(&self, identity: &str, peer: protocol::Peer) -> Result<Delivery> {
+        let mut node = wire::node(peer)?;
+        ensure!(node.id == identity, "worker ID changed");
+        node.rtt_ms = self.heartbeat.rtt_ms();
+        Ok(Event::Stats(node).into())
+    }
+
+    fn receive(
+        &mut self,
+        identity: &str,
+        message: protocol::Frame,
+        epoch: u64,
+    ) -> Result<Option<Delivery>> {
         match wire::payload(message, &self.session)? {
-            Payload::Results(batch) => return Ok(self.complete(identity, batch)),
-            Payload::Decline(number) => return Ok(self.decline(identity, number)),
-            Payload::Stats(peer) => {
-                let mut node = wire::node(peer)?;
-                ensure!(node.id == identity, "worker ID changed");
-                node.rtt_ms = self.heartbeat.rtt_ms();
-                return Ok(Some(Event::Stats(node)));
+            Payload::Pull(request) => return self.pull(identity, request, epoch),
+            Payload::Results(batch) => {
+                return Ok(self.complete(identity, batch).map(Delivery::from));
             }
+            Payload::Decline(number) => {
+                return Ok(self.decline(identity, number).map(Delivery::from));
+            }
+            Payload::Stats(peer) => return self.measurements(identity, peer).map(Some),
             Payload::Ping(token) => self.heartbeat.respond(&self.output, token, |payload| {
                 Ok((wire::frame(&self.session, payload), None))
             })?,
@@ -276,7 +352,7 @@ impl Pool {
     }
 
     fn cancel(&mut self, local: &mut Node) {
-        local.job_active = false;
+        Engine::pause(local);
         for worker in self.workers.values_mut() {
             worker.cancel();
         }
@@ -313,7 +389,13 @@ impl Pool {
         {
             return;
         }
-        self.emit(engine, declined(offer.node, key)).await;
+        // No lease reached the stream. Unlike a worker refusal, this must
+        // not cost the scheduler a compute attempt.
+        let rejection = Event::Undelivered {
+            node: offer.node,
+            batch: key,
+        };
+        self.emit(engine, rejection).await;
     }
 
     async fn message(&mut self, engine: &mut Engine, identity: String, frame: Message) {
@@ -322,14 +404,12 @@ impl Pool {
             return;
         };
         let received = match frame {
-            Some(Ok(input)) => worker.receive(&identity, input),
+            Some(Ok(input)) => worker.receive(&identity, input, self.epoch),
             Some(Err(status)) => Err(status.into()),
             None => Err(Disconnect::Closed.into()),
         };
         match received {
-            Ok(Some(event @ Event::Stats(_))) => {
-                engine.measurements(event);
-            }
+            Ok(Some(Delivery::Event(event @ Event::Stats(_)))) => engine.measurements(event),
             Ok(Some(event)) => self.emit(engine, event).await,
             Ok(None) => (),
             Err(error) => self.remove(engine, identity, error.into()).await,
@@ -364,7 +444,7 @@ impl Pool {
         if matches!(tick, Tick::Stats) {
             engine.refresh();
             if self.blocked {
-                engine.local.job_active = false;
+                Engine::pause(&mut engine.local);
             }
         }
         self.broadcast(engine, tick).await;

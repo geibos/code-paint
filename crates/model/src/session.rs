@@ -79,6 +79,8 @@ pub struct Snapshot {
     pub unresolved: usize,
     /// Work waiting in the queue.
     pub queued: usize,
+    /// Coordinator pipeline occupancy, independent of unpriced image coordinates.
+    pub queues: crate::Queues,
     /// Elapsed job time in seconds.
     pub elapsed: f64,
     /// Observed confirmed writes per second.

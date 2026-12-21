@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
 use crossterm::event::{Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers};
-use model::{Action, Candidate, Node, Phase, Preview, Request, Snapshot};
+use model::{
+    Action, Candidate, Node, Phase, Preview, Queues, Request, Snapshot, Stage, WaitReason,
+};
 use ratatui::{Terminal, backend::TestBackend, buffer::Cell, style::Color};
 use tokio::sync::{mpsc, watch};
 
@@ -462,19 +464,26 @@ fn computing() -> Node {
         gpu_hps: 37.5,
         utilization: 0.75,
         inflight: 2,
+        reserve_ms: 1250,
         active_rate: 98_765.0,
         ..Node::default()
     }
 }
 
-fn cluster() -> Snapshot {
+fn next_node() -> Node {
     let mut waiting = Node {
         name: "next".into(),
         busy: false,
         inflight: 1,
+        reserve_ms: 12_000,
+        wait_reason: WaitReason::Scheduler,
         ..computing()
     };
     waiting.profile.cpu_hps = 900.0;
+    waiting
+}
+
+fn cluster() -> Snapshot {
     let idle = Node {
         name: "free".into(),
         connected: true,
@@ -486,7 +495,7 @@ fn cluster() -> Snapshot {
         ..computing()
     };
     let mut snapshot = running();
-    snapshot.nodes = vec![computing(), waiting, idle, offline];
+    snapshot.nodes = vec![computing(), next_node(), idle, offline];
     snapshot
 }
 
@@ -496,7 +505,7 @@ fn telemetry_worker_keeps_running_between_batches_and_shows_local_averages() -> 
         nodes: vec![computing(), computing()],
         ..Snapshot::default()
     });
-    for (busy, inflight, state, slots) in [(true, 2, "busy", "2/2"), (false, 0, "waiting", "0/2")] {
+    for (busy, inflight, state, slots) in [(true, 4, "busy", "4/4"), (false, 0, "waiting", "0/4")] {
         let local = user.snapshot.nodes.first_mut().context("local node")?;
         local.busy = busy;
         local.inflight = inflight;
@@ -547,16 +556,219 @@ fn telemetry_node_rows_keep_state_rates_active_time_and_slots_after_resize() -> 
         let row = |name: &str| text.lines().find(|line| line.contains(name));
         ensure!(text.contains("Active") && text.contains("Slots"), "{text}");
         let local = row("local").context("busy node")?;
-        ensure!(local.contains("busy") && local.contains("2/2"), "{text}");
+        ensure!(local.contains("busy") && local.contains("2/4"), "{text}");
         let next = row("next").context("waiting node")?;
-        for field in ["waiting", "1/2", "75%", "12.5", "37.5"] {
+        for field in ["waiting", "1/4", "75%", "12.5", "37.5"] {
             ensure!(next.contains(field), "{text}");
         }
         let idle = row("free").context("idle node")?;
-        ensure!(idle.contains("idle") && idle.contains("0/2"), "{text}");
+        ensure!(idle.contains("idle") && idle.contains("0/4"), "{text}");
         let lost = row("lost").context("offline node")?;
-        ensure!(lost.contains("offline") && !lost.contains("2/2"), "{text}");
+        ensure!(lost.contains("offline") && !lost.contains("2/4"), "{text}");
         ensure!(!lost.contains("75%") && !lost.contains("12.5"), "{text}");
+        ensure!(!lost.contains("~1250ms") && !idle.contains('~'), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn telemetry_selected_node_keeps_reserve_and_wait_cause_when_columns_collapse() -> Result<()> {
+    let mut user = Operator::new(cluster());
+    ensure!(user.key('3').is_none());
+    ensure!(user.screen(50, 15)?.text.contains("~1250ms"));
+    ensure!(user.press(Key::Down).is_none());
+    for (width, height) in [(50, 15), (78, 24), (140, 46)] {
+        let text = user.screen(width, height)?.text;
+        let waiting = text.lines().find(|line| line.contains("~12000ms"));
+        ensure!(
+            waiting.is_some_and(|line| line.contains("scheduler")),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn telemetry_worker_identifies_each_waiting_stage() -> Result<()> {
+    for (reason, label) in [
+        (WaitReason::Pricing, "pricing"),
+        (WaitReason::Scheduler, "scheduler"),
+        (WaitReason::Compute, "compute"),
+        (WaitReason::Verify, "verify"),
+        (WaitReason::Journal, "journal"),
+        (WaitReason::Publish, "publish"),
+        (WaitReason::Sync, "sync"),
+        (WaitReason::Tail, "tail"),
+    ] {
+        let user = waiting_worker(reason);
+        for (width, height) in [(50, 15), (78, 24)] {
+            let text = user.screen(width, height)?.text;
+            ensure!(text.contains(&format!("Wait: {label}")), "{text}");
+            ensure!(text.contains("Reserve ~0ms"), "{text}");
+            ensure!(text.contains("0/4") && !text.contains("Pricing "), "{text}");
+        }
+    }
+    Ok(())
+}
+
+fn waiting_worker(wait_reason: WaitReason) -> Operator {
+    worker(Node {
+        wait_reason,
+        inflight: 0,
+        reserve_ms: 0,
+        ..next_node()
+    })
+}
+
+fn worker(local: Node) -> Operator {
+    Operator::new(Snapshot {
+        nodes: vec![local],
+        ..Snapshot::default()
+    })
+}
+
+#[test]
+fn telemetry_worker_distinguishes_busy_and_lost_contact_from_waiting() -> Result<()> {
+    let mut user = worker(Node {
+        busy: true,
+        inflight: 4,
+        ..next_node()
+    });
+    let active = user.screen(78, 24)?.text;
+    ensure!(
+        active.contains("Reserve ~12000ms") && !active.contains("Wait:"),
+        "{active}"
+    );
+    let local = user.snapshot.nodes.first_mut().context("local node")?;
+    local.connected = false;
+    let offline = user.screen(50, 15)?.text;
+    ensure!(
+        offline.contains("offline") && !offline.contains("~12000ms"),
+        "{offline}"
+    );
+    Ok(())
+}
+
+fn loaded_cluster() -> Operator {
+    let mut snapshot = cluster();
+    let stage = |used, limit| Stage { used, limit };
+    snapshot.queues = Queues {
+        pricing: stage(13, 16),
+        ready: stage(3210, 4096),
+        computing: stage(2020, 2048),
+        verify: stage(1010, 1024),
+        journal: stage(200, 256),
+        publish: stage(512, 512),
+        reason: WaitReason::Publish,
+    };
+    Operator::new(snapshot)
+}
+
+#[test]
+fn telemetry_coordinator_fits_stage_limits_and_local_reserve_on_the_main_screen() -> Result<()> {
+    let user = loaded_cluster();
+    for (width, height) in [(50, 15), (120, 24), (140, 46)] {
+        let text = user.screen(width, height)?.text;
+        for field in [
+            "Pricing 13/16",
+            "Ready 3210/4096",
+            "Compute 2020/2048",
+            "Verify 1010/1024",
+            "Journal 200/256",
+            "Publish 512/512",
+            "Limit: publish",
+            "~1250ms",
+            "2/4",
+        ] {
+            ensure!(text.contains(field), "missing {field}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn telemetry_expanding_job_restores_limits_without_clipping_the_last_stage() -> Result<()> {
+    let mut user = loaded_cluster();
+    ensure!(user.key('z').is_none());
+    for (width, height) in [(50, 15), (78, 24)] {
+        let text = user.screen(width, height)?.text;
+        ensure!(text.contains("z Expand"), "{text}");
+        let last = text.lines().find(|line| line.contains("Publish 512/512"));
+        ensure!(
+            last.is_some_and(|line| line.ends_with('│') && line.contains("Journal 200/256")),
+            "{text}"
+        );
+        ensure!(text.contains("Ready 3210/4096"), "{text}");
+    }
+    Ok(())
+}
+
+fn stalled_cluster(reason: WaitReason) -> Result<Operator> {
+    let mut user = loaded_cluster();
+    user.snapshot.queues.reason = reason;
+    user.snapshot.queues.publish.used = 0;
+    let local = user.snapshot.nodes.first_mut().context("local node")?;
+    local.busy = false;
+    local.inflight = 0;
+    local.reserve_ms = 0;
+    local.wait_reason = reason;
+    Ok(user)
+}
+
+#[test]
+fn telemetry_busy_executors_do_not_blame_the_empty_verify_queue() -> Result<()> {
+    let mut user = stalled_cluster(WaitReason::Compute)?;
+    let queues = &mut user.snapshot.queues;
+    queues.computing.used = queues.computing.limit;
+    queues.verify.used = 0;
+    let text = user.screen(120, 24)?.text;
+    for field in ["Limit: compute", "Compute 2048/2048", "Verify 0/1024"] {
+        ensure!(text.contains(field), "missing {field}: {text}");
+    }
+    let local = text
+        .lines()
+        .find(|line| line.contains("local"))
+        .context("local row")?;
+    ensure!(
+        local.contains("waiting") && local.contains("compute"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn telemetry_full_verification_queue_leaves_zero_compute_capacity_not_unknown() -> Result<()> {
+    let mut user = stalled_cluster(WaitReason::Verify)?;
+    let queues = &mut user.snapshot.queues;
+    queues.computing = Stage::default();
+    queues.verify.used = queues.verify.limit;
+    for (width, height) in [(50, 15), (120, 24)] {
+        let text = user.screen(width, height)?.text;
+        for field in [
+            "Limit: verify",
+            "waiting",
+            "0/4",
+            "Compute 0/0",
+            "Verify 1024/1024",
+        ] {
+            ensure!(text.contains(field), "missing {field}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn telemetry_short_dashboard_keeps_all_six_counts() -> Result<()> {
+    let medium = loaded_cluster().screen(78, 24)?.text;
+    for field in [
+        "Pricing 13",
+        "Ready 3210",
+        "Compute 2020",
+        "Verify 1010",
+        "Journal 200",
+        "Publish 512",
+    ] {
+        ensure!(medium.contains(field), "missing {field}: {medium}");
     }
     Ok(())
 }

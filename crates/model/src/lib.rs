@@ -2,6 +2,7 @@
 
 mod canvas;
 mod compute;
+mod flow;
 mod placement;
 mod session;
 
@@ -10,5 +11,6 @@ mod tests;
 
 pub use canvas::{Board, Pixel};
 pub use compute::{BatchKey, Challenge, Node, Outcome, Profile, WINDOW, Work};
+pub use flow::{Queues, Stage, WaitReason};
 pub use placement::{Candidate, Order, Preview, Request};
 pub use session::{Action, Phase, Snapshot};

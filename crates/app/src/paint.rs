@@ -6,24 +6,34 @@ use cluster::Link;
 use core::time::Duration;
 use engine::{Job, Solution};
 use feed::{Action, Feed};
-use gate::{BlockFlag, Gate};
+use gate::{BlockFlag, Denied};
 use journal::Done;
 pub(crate) use journal::{Journal, Saved};
-use model::{Board, Challenge, Phase};
-use std::{collections::VecDeque, future::pending, mem, time::Instant};
+use model::{Board, Challenge, Phase, Queues, Snapshot as View, Stage, WaitReason};
+use std::{collections::VecDeque, future::pending, time::Instant};
 use storage::Mark;
+use supply::{MAX_READY, Supply};
 use tokio::{task::JoinSet, time::timeout};
 
 mod feed;
 mod gate;
 mod journal;
+mod supply;
 #[cfg(test)]
 mod tests;
 
 const PRICE_WINDOW: usize = 16;
 const WRITE_WINDOW: usize = 8;
 const VERIFY_WINDOW: usize = 2;
-const BUFFER: usize = 128;
+// A lease reserves verification, a running check reserves a verified slot.
+// Keep one HTTP window of journal slots separate for committing intents.
+const RETURN_LIMIT: usize = 1024;
+const JOURNAL_LIMIT: usize = 512;
+const VERIFIED_LIMIT: usize = JOURNAL_LIMIT - WRITE_WINDOW;
+const OUTBOX_LIMIT: usize = 256;
+// Stop admitting new marks during a stalled transaction. Already admitted
+// points can still retire, bounded by their respective queues.
+const PROGRESS_WATERMARK: usize = 2048;
 const MAX_RETRIES: u32 = 4;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -36,13 +46,14 @@ type Snapshot = (Config, Board);
 pub(crate) struct Pipeline {
     feed: Feed,
     pub client: Client,
-    gate: Gate,
     requests: JoinSet<Report>,
     writes: JoinSet<Receipt>,
     candidates: VecDeque<Solution>,
     verified: VecDeque<Solution>,
+    outbox: VecDeque<Solution>,
     logging: Vec<Solution>,
-    approved: Vec<Solution>,
+    approved: VecDeque<Solution>,
+    supply: Supply,
     pricing: usize,
     verifying: usize,
 }
@@ -54,7 +65,7 @@ enum Report {
 }
 
 enum Receipt {
-    Unsent(usize),
+    Unsent(Solution, Denied),
     Sent {
         solution: Solution,
         duration: Duration,
@@ -74,13 +85,14 @@ impl Pipeline {
         Self {
             feed: Feed::new(client.listen()),
             client,
-            gate: Gate::default(),
             requests: JoinSet::new(),
             writes: JoinSet::new(),
             candidates: VecDeque::new(),
             verified: VecDeque::new(),
+            outbox: VecDeque::new(),
             logging: Vec::new(),
-            approved: Vec::new(),
+            approved: VecDeque::new(),
+            supply: Supply::default(),
             pricing: 0,
             verifying: 0,
         }
@@ -107,9 +119,37 @@ impl Pipeline {
         self.candidates.push_back(candidate);
     }
 
+    fn verify_used(&self) -> usize {
+        self.candidates.len().saturating_add(self.verifying)
+    }
+
+    fn journal_used(&self) -> usize {
+        self.verified.len().saturating_add(self.logging.len())
+    }
+
+    fn committed_slots(&self) -> usize {
+        self.approved.len().saturating_add(self.writes.len())
+    }
+
+    fn publish_used(&self) -> usize {
+        self.outbox.len().saturating_add(self.committed_slots())
+    }
+
+    fn computing_limit(&self) -> usize {
+        RETURN_LIMIT.saturating_sub(self.verify_used())
+    }
+
+    pub(crate) fn dispatch_room(&self, job: &Job) -> usize {
+        self.computing_limit()
+            .saturating_sub(job.leased())
+            .min(PROGRESS_WATERMARK.saturating_sub(job.dirty()))
+            .min(job.available())
+    }
+
     fn check_proofs(&mut self) {
-        // A proof can cost up to 64 MiB. Do not submit an entire LAN batch to the blocking pool.
-        for _ in self.verifying..VERIFY_WINDOW {
+        // A proof can cost up to 64 MiB. Also reserve journal room before starting it.
+        let slots = VERIFY_WINDOW.min(VERIFIED_LIMIT.saturating_sub(self.verified.len()));
+        for _ in self.verifying..slots {
             let Some(candidate) = self.candidates.pop_front() else {
                 break;
             };
@@ -120,38 +160,87 @@ impl Pipeline {
         }
     }
 
-    fn capacity(&self, job: &Job) -> usize {
-        BUFFER
-            .saturating_sub(job.available())
-            .saturating_sub(job.leased())
-            .saturating_sub(self.requests.len())
-            .saturating_sub(self.writes.len())
-            .saturating_sub(self.candidates.len())
-            .saturating_sub(self.verified.len())
-            .saturating_sub(self.logging.len())
-            .saturating_sub(self.approved.len())
+    fn ready_limit(&self, job: &Job, view: &View, leased: usize) -> usize {
+        let admitted = job.available().saturating_add(self.pricing);
+        // Never discard quotes when demand falls. Every lease can return to
+        // ready on expiry or an empty slice, even after another round of GETs.
+        self.supply
+            .target(view)
+            .min(admitted.saturating_add(job.unpriced()))
+            .min(MAX_READY.saturating_sub(leased))
     }
 
-    fn prefetch(&mut self, job: &mut Job) {
-        // A stalled disk may delay the next drain. Service work already admitted
-        // but do not keep pulling new points from the entire frozen image.
-        if job.dirty() >= BUFFER {
+    fn prefetch(&mut self, job: &mut Job, view: &View) {
+        self.supply.observe(&view.accepted_history);
+        if self.pricing == PRICE_WINDOW || job.unpriced() == 0 {
             return;
         }
-        let count = PRICE_WINDOW
-            .saturating_sub(self.pricing)
-            .min(self.capacity(job));
-        for index in job.fetch(count) {
-            let Some(pixel) = job.pixel(index) else {
-                continue;
-            };
-            let client = self.client.clone();
-            self.pricing = self.pricing.saturating_add(1);
-            let _task = self.requests.spawn(async move {
-                let started = Instant::now();
-                let quote = client.challenge(pixel).await;
-                Report::Quote(index, started.elapsed(), quote)
-            });
+        let target = self.ready_limit(job, view, job.leased());
+        let slots = PRICE_WINDOW.min(target.saturating_sub(job.available()));
+        while self.pricing < slots && job.unpriced() != 0 && job.dirty() < PROGRESS_WATERMARK {
+            let count = slots
+                .saturating_sub(self.pricing)
+                .min(PROGRESS_WATERMARK.saturating_sub(job.dirty()));
+            for index in job.fetch(count) {
+                self.schedule_quote(job, index);
+            }
+        }
+    }
+
+    fn schedule_quote(&mut self, job: &Job, index: usize) {
+        let Some(pixel) = job.pixel(index) else {
+            return;
+        };
+        let client = self.client.clone();
+        self.pricing = self.pricing.saturating_add(1);
+        let _task = self.requests.spawn(async move {
+            let started = Instant::now();
+            let quote = client.challenge(pixel).await;
+            Report::Quote(index, started.elapsed(), quote)
+        });
+    }
+
+    fn downstream(&self) -> WaitReason {
+        if self.candidates.is_empty() {
+            WaitReason::Compute
+        } else if self.verified.len().saturating_add(self.verifying) < VERIFIED_LIMIT {
+            WaitReason::Verify
+        } else if self.publish_used() == OUTBOX_LIMIT {
+            WaitReason::Publish
+        } else {
+            WaitReason::Journal
+        }
+    }
+
+    fn wait_reason(&self, job: &Job, view: &View, leased: usize) -> WaitReason {
+        if !view.synced {
+            WaitReason::Sync
+        } else if job.dirty() >= PROGRESS_WATERMARK {
+            WaitReason::Journal
+        } else if leased >= self.computing_limit()
+            && (job.available() > 0 || !self.candidates.is_empty())
+        {
+            self.downstream()
+        } else if job.available() > 0 {
+            WaitReason::Scheduler
+        } else if self.pricing > 0 || job.unpriced() > 0 {
+            WaitReason::Pricing
+        } else {
+            WaitReason::Tail
+        }
+    }
+
+    fn queues(&self, job: &Job, view: &View) -> Queues {
+        let leased = job.leased();
+        let stage = |used, limit| Stage { used, limit };
+        Queues {
+            pricing: stage(self.pricing, PRICE_WINDOW),
+            ready: stage(job.available(), self.ready_limit(job, view, leased)),
+            computing: stage(leased, self.computing_limit()),
+            verify: stage(self.verify_used(), RETURN_LIMIT),
+            journal: stage(self.journal_used(), JOURNAL_LIMIT),
+            publish: stage(self.publish_used(), OUTBOX_LIMIT),
+            reason: self.wait_reason(job, view, leased),
         }
     }
 
@@ -164,14 +253,15 @@ impl Pipeline {
 
     fn submit(&mut self, solution: Solution, author: String, blocked: Option<BlockFlag>) {
         let client = self.client.clone();
-        let gate = self.gate.clone();
+        let gate = self.feed.gate().clone();
         let work = solution.work;
         self.feed.submitted(work.pixel);
         let _task = self.writes.spawn(async move {
             let started = Instant::now();
             let request = client.paint(work.pixel, work.challenge, solution.nonce, &author);
-            let Some(response) = gate.start(blocked, request).await else {
-                return Receipt::Unsent(solution.index);
+            let response = match gate.start(blocked, request).await {
+                Ok(reply) => reply,
+                Err(reason) => return Receipt::Unsent(solution, reason),
             };
             Receipt::Sent {
                 solution,
@@ -181,28 +271,39 @@ impl Pipeline {
         });
     }
 
-    fn batch(&mut self, job: &mut Job) -> Vec<Solution> {
-        let mut selected = Vec::new();
-        for _ in self.writes.len()..WRITE_WINDOW {
-            let Some(solution) = self.verified.pop_front() else {
+    // These proofs are still recoverable as ordinary work after a crash.
+    // A committing intent already has a reserved spot in the outbox.
+    fn fill_outbox(&mut self) {
+        let room = OUTBOX_LIMIT
+            .saturating_sub(self.publish_used())
+            .saturating_sub(self.logging.len());
+        let count = room.min(self.verified.len());
+        self.outbox.extend(self.verified.drain(..count));
+    }
+
+    fn batch(&mut self, job: &mut Job) {
+        // Pending is ambiguous after a crash: only log targets with a POST slot.
+        let slots = WRITE_WINDOW.saturating_sub(self.committed_slots());
+        while self.logging.len() < slots {
+            let Some(solution) = self.outbox.pop_front() else {
                 break;
             };
             if solution.work.generation == job.generation() && !job.skip_matching(solution.index) {
-                selected.push(solution);
+                self.logging.push(solution);
             }
         }
-        selected
     }
 
     fn approve(&mut self) {
-        if !self.logging.is_empty() {
-            self.approved = mem::take(&mut self.logging);
-        }
+        self.approved.extend(self.logging.drain(..));
     }
 
     fn publish(&mut self, job: &mut Job, link: Option<&Link>) {
         // A refresh or a WS edit could have arrived during the commit.
-        for solution in mem::take(&mut self.approved) {
+        while self.writes.len() < WRITE_WINDOW {
+            let Some(solution) = self.approved.pop_front() else {
+                break;
+            };
             if solution.work.generation == job.generation() && !job.skip_matching(solution.index) {
                 job.intent_logged(solution.index);
                 self.submit(
@@ -229,6 +330,16 @@ impl Pipeline {
     reason = "Runtime's coordinator pipeline is separate from UI and LAN lifecycle methods"
 )]
 impl Runtime {
+    pub(crate) fn queue_snapshot(&self) -> Queues {
+        if self.view.coordinator
+            && self.view.phase == Phase::Running
+            && let (Some(job), Some(pipe)) = (&self.job, &self.pipeline)
+        {
+            return pipe.queues(job, &self.view);
+        }
+        Queues::default()
+    }
+
     pub(crate) fn committed(&mut self, done: Result<Done>) -> Result<()> {
         let saved = match self.store.accept(done?) {
             Ok(saved) => saved,
@@ -351,11 +462,12 @@ impl Runtime {
             .as_mut()
             .context("Missing Canvas connection")?;
         pipe.publish(job, self.link.as_ref());
+        pipe.fill_outbox();
         if !self.store.busy() {
-            pipe.logging = pipe.batch(job);
+            pipe.batch(job);
         }
         pipe.check_proofs();
-        pipe.prefetch(job);
+        pipe.prefetch(job, &self.view);
         self.distribute();
         Ok(())
     }
@@ -394,6 +506,7 @@ impl Runtime {
             Ok(_) if self.view.phase != Phase::Running => Ok(()),
             Ok(price) => {
                 self.view.kib = price.kib;
+                pipe.supply.quoted(price);
                 self.job
                     .as_mut()
                     .context("Missing job")?
@@ -477,7 +590,7 @@ impl Runtime {
 
     pub(crate) fn cancel_publications(&mut self) {
         if let Some(pipe) = &mut self.pipeline {
-            pipe.gate.stop();
+            pipe.feed.gate().stop();
             if let Some(job) = &mut self.job {
                 pipe.withdraw(job);
             }
@@ -563,7 +676,7 @@ impl Runtime {
 
     fn record_receipt(&mut self, receipt: Receipt) -> Result<()> {
         match receipt {
-            Receipt::Unsent(index) => self.unsent(index),
+            Receipt::Unsent(solution, reason) => self.unsent(solution, reason),
             Receipt::Sent {
                 solution,
                 duration,
@@ -579,9 +692,17 @@ impl Runtime {
         }
     }
 
-    fn unsent(&mut self, index: usize) -> Result<()> {
-        if let Some(job) = &mut self.job {
-            job.transition(index, Mark::Open);
+    fn unsent(&mut self, solution: Solution, reason: Denied) -> Result<()> {
+        if let (Some(job), Some(pipe)) = (&mut self.job, &mut self.pipeline) {
+            let _unseen = pipe.feed.take_unobserved(solution.work.pixel);
+            if reason == Denied::Resync && self.view.phase == Phase::Running {
+                // Keep the durable permit, but let the refresh proceed: this POST
+                // never started and cannot race the next snapshot.
+                job.defer_intent(solution.index);
+                pipe.approved.push_back(solution);
+                return Ok(());
+            }
+            job.transition(solution.index, Mark::Open);
         }
         if self.view.phase == Phase::Running {
             self.pause(Phase::Paused)?;

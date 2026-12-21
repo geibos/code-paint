@@ -11,6 +11,7 @@ use tonic::{Code, Streaming};
 use uuid::Uuid;
 
 mod prefetch;
+mod pull;
 
 const LOCAL: Lan = Lan {
     address: Ipv4Addr::LOCALHOST,
@@ -28,7 +29,7 @@ fn node(identity: &str) -> Node {
     }
 }
 
-fn work(number: u64) -> Work {
+pub(super) fn work(number: u64) -> Work {
     Work {
         generation: 9,
         id: number,
@@ -318,10 +319,17 @@ fn results_must_be_a_full_ordered_batch() -> Result<()> {
 #[tokio::test]
 async fn incompatible_hello_is_rejected_before_online() -> Result<()> {
     let (mut coordinator, address) = leader("coordinator").await?;
+    for version in [1, 2] {
+        incompatible(&mut coordinator, &address, version).await?;
+    }
+    Ok(())
+}
+
+async fn incompatible(coordinator: &mut Link, address: &Leader, version: u32) -> Result<()> {
     let mut client = transport::client(LOCAL, address.addr).await?;
     let (sender, receiver) = mpsc::channel(2);
     let mut first = wire::hello(&node("worker"));
-    first.version = 1;
+    first.version = version;
     sender.send(first).await?;
     let call = client.join(ReceiverStream::new(receiver));
     let status = timeout(LIMIT, call)
@@ -586,7 +594,7 @@ async fn queued_lease_is_not_retargeted_to_new_stream() -> Result<()> {
     let mut second = join(&mut coordinator, address).await?;
     let sender = coordinator.offers.as_ref().context("not coordinator")?;
     sender.send(pending).await?;
-    declined(&mut coordinator, 39).await?;
+    undelivered(&mut coordinator, 39).await?;
     assign(&coordinator, &mut second, 40).await
 }
 
@@ -599,8 +607,17 @@ async fn declined(link: &mut Link, number: u64) -> Result<()> {
     Ok(())
 }
 
+async fn undelivered(link: &mut Link, number: u64) -> Result<()> {
+    let event = next(link).await?;
+    ensure!(
+        matches!(event, Event::Undelivered { node, batch } if node == "worker" && batch == BatchKey::from(&work(number))),
+        "expected a pre-delivery rejection for {number}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
-async fn expired_and_busy_offers_are_explicitly_declined() -> Result<()> {
+async fn expired_and_busy_offers_are_reported_as_undelivered() -> Result<()> {
     let (mut coordinator, address) = leader("coordinator").await?;
     let mut worker = join(&mut coordinator, address).await?;
     ensure!(
@@ -614,11 +631,12 @@ async fn expired_and_busy_offers_are_explicitly_declined() -> Result<()> {
     pending.until = Clock::now();
     let sender = coordinator.offers.as_ref().context("not coordinator")?;
     sender.send(pending).await?;
-    declined(&mut coordinator, 2).await?;
-    assign(&coordinator, &mut worker, 3).await?;
-    assign(&coordinator, &mut worker, 4).await?;
-    ensure!(queue(&coordinator, 5, LIMIT)?, "offer not queued");
-    declined(&mut coordinator, 5).await
+    undelivered(&mut coordinator, 2).await?;
+    for number in 3..=6 {
+        assign(&coordinator, &mut worker, number).await?;
+    }
+    ensure!(queue(&coordinator, 7, LIMIT)?, "offer not queued");
+    undelivered(&mut coordinator, 7).await
 }
 
 async fn queued(link: &Link, count: usize) -> Result<()> {

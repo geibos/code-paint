@@ -1,4 +1,5 @@
 mod dialogs;
+mod flow;
 
 use core::time::Duration;
 use std::borrow::Cow;
@@ -25,6 +26,7 @@ const SKY: Color = PALETTE.mocha.colors.sky;
 const IRIS: Color = PALETTE.mocha.colors.mauve;
 const GOLD: Color = PALETTE.mocha.colors.yellow;
 const CORAL: Color = PALETTE.mocha.colors.red;
+const GRID_WIDTH: u16 = 78;
 
 pub(crate) const fn too_small(area: Rect) -> bool {
     area.width < 50 || area.height < 15
@@ -193,15 +195,16 @@ fn status(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
     line(
         frame,
         row(area, area.height.saturating_sub(1)),
-        footer(snapshot),
+        footer(snapshot, area.width),
         MINT,
     );
 }
 
-const fn footer(snapshot: &Snapshot) -> &'static str {
+const fn footer(snapshot: &Snapshot, width: u16) -> &'static str {
     match (snapshot.coordinator, snapshot.phase) {
         (false, _) => " ? Help  q Quit  Tab Focus  z Expand  c Calibrate",
         (true, Phase::Conflict) => " j Join as worker   q Quit",
+        (true, Phase::Running) if width < 70 => " ? Help q Quit p Pause x Stop Tab Focus z Expand",
         (true, Phase::Running) => {
             " ? Help  q Quit  p Pause  x Stop  Tab Focus  z Expand  n Next nickname"
         }
@@ -217,7 +220,7 @@ const fn footer(snapshot: &Snapshot) -> &'static str {
 }
 
 fn dashboard(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
-    if state.expanded || area.width < 78 || area.height < 21 {
+    if state.expanded || area.width < GRID_WIDTH || area.height < 21 {
         paint(frame, (area, state.focus), snapshot, state);
         return;
     }
@@ -279,14 +282,16 @@ fn timeline(block: Block<'static>) -> Block<'static> {
         .title_bottom(Line::from(" now ").right_aligned().fg(MUTED))
 }
 
-fn paint(frame: &mut Frame, slot: (Rect, usize), snapshot: &Snapshot, state: &State) {
-    let (area, number) = slot;
+fn paint(frame: &mut Frame, (area, number): (Rect, usize), snapshot: &Snapshot, state: &State) {
     let (name, color) = heading(snapshot, number);
     let border = if number == state.focus { color } else { RULE };
-    let mut block = panel(name, color, border);
-    if matches!(number, 2 | 5) {
-        block = timeline(block);
-    }
+    let base = panel(name, color, border);
+    let block = match number {
+        1 if snapshot.coordinator => flow::limit(base, snapshot.queues.reason),
+        2 | 5 => timeline(base),
+        3 if snapshot.coordinator => flow::strip(base, area, &snapshot.queues),
+        _ => base,
+    };
     let inner = block.inner(area);
     frame.render_widget(block, area);
     match number {
@@ -307,9 +312,8 @@ fn worker(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     let latency = format!("LAN p50/p95/p99  {} ms", latency(snapshot.lan_ms));
     let elapsed = clock(Some(snapshot.elapsed));
     let timer = format!("Elapsed {elapsed}   Reconnects {}", snapshot.reconnects);
-    line(frame, row(area, 2), latency, SKY);
-    line(frame, row(area, 3), timer, MUTED);
-    line(frame, row(area, 4), clean(&snapshot.status), TEXT);
+    line(frame, row(area, 3), latency, SKY);
+    line(frame, row(area, 4), timer, MUTED);
 }
 
 fn worker_activity(frame: &mut Frame, area: Rect, node: &Node) {
@@ -320,6 +324,7 @@ fn worker_activity(frame: &mut Frame, area: Rect, node: &Node) {
         let (cpu, gpu) = (rate(node.cpu_hps), rate(node.gpu_hps));
         let sources = format!("Avg CPU {cpu}   GPU {gpu} H/s");
         line(frame, row(area, 1), sources, TEXT);
+        flow::forecast(frame, row(area, 2), node);
     }
     line(frame, row(area, 0), summary, TEXT);
 }
@@ -355,7 +360,9 @@ fn job(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     line(frame, row(area, 2), pass, TEXT);
     line(frame, row(area, 3), receipts, TEXT);
     line(frame, row(area, 4), title, MINT);
-    line(frame, row(area, 5), clean(&snapshot.status), MUTED);
+    if area.width == frame.area().width.saturating_sub(2) && area.height >= 10 {
+        flow::queues(frame, middle(area, 5, 0), snapshot);
+    }
 }
 
 fn board_status(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
@@ -483,13 +490,15 @@ fn canvas(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
 }
 
 type Column = (&'static str, Constraint);
-const COLUMNS: [Column; 9] = [
+const COLUMNS: [Column; 11] = [
     ("Node / ID", Constraint::Fill(1)),
     ("State", Constraint::Length(7)),
     ("CPU H/s", Constraint::Length(7)),
     ("GPU H/s", Constraint::Length(7)),
     ("Active", Constraint::Length(6)),
     ("Slots", Constraint::Length(5)),
+    ("Reserve", Constraint::Length(8)),
+    ("Wait for", Constraint::Length(9)),
     ("Σ H/s", Constraint::Length(7)),
     ("RTT ms", Constraint::Length(6)),
     ("Max", Constraint::Length(3)),
@@ -500,11 +509,38 @@ fn nodes(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
         line(frame, row(area, 0), "Waiting for node reports", MUTED);
         return;
     }
-    let detailed = area.height >= 5;
-    let visible = usize::from(area.height.saturating_sub(if detailed { 3 } else { 1 }));
+    let (columns, footer) = node_layout(area);
+    let table = middle(area, 0, footer);
+    frame.render_widget(node_table(table, columns, snapshot, state), table);
+    if footer > 0
+        && let Some(node) = snapshot.nodes.get(state.node)
+    {
+        if columns == 6 {
+            flow::forecast(frame, row(area, table.height), node);
+        }
+        details(frame, area, node);
+    }
+}
+
+const fn node_layout(area: Rect) -> (usize, u16) {
+    // Keep nine cells for the node name and one gap between adjacent columns.
+    let columns = match area.width {
+        0..65 => 6,
+        65..84 => 8,
+        _ => COLUMNS.len(),
+    };
+    let footer = match (area.height, columns) {
+        (0..5, _) => 0,
+        (_, 6) => 3,
+        _ => 2,
+    };
+    (columns, footer)
+}
+
+fn node_table(table: Rect, columns: usize, snapshot: &Snapshot, state: &State) -> Table<'static> {
+    let visible = usize::from(table.height.saturating_sub(1));
     let skip = state.node.saturating_add(1).saturating_sub(visible);
     let reports = snapshot.nodes.iter().enumerate().skip(skip).take(visible);
-    let columns = if area.width < 70 { 6 } else { COLUMNS.len() };
     let layout = COLUMNS.into_iter().take(columns);
     let rows =
         reports.map(|(index, node)| node_row(node, columns).style(node_style(node, index, state)));
@@ -512,10 +548,7 @@ fn nodes(frame: &mut Frame, area: Rect, snapshot: &Snapshot, state: &State) {
         .fg(IRIS)
         .bold();
     let widths = layout.map(|(_, width)| width);
-    frame.render_widget(Table::new(rows, widths).header(heading), area);
-    if detailed && let Some(node) = snapshot.nodes.get(state.node) {
-        details(frame, area, node);
-    }
+    Table::new(rows, widths).header(heading)
 }
 
 fn node_status(node: &Node) -> Span<'static> {
@@ -568,9 +601,14 @@ fn node_row(node: &Node, columns: usize) -> Row<'static> {
         active_time(node),
         slots(node),
     ];
+    let forecast = (columns >= 8).then(|| flow::metrics(node));
     let extra = (columns == COLUMNS.len()).then(|| extra_metrics(node));
-    let metrics = rates.into_iter().chain(extra.into_iter().flatten());
-    Row::new(identity.into_iter().chain(metrics.map(Span::raw)))
+    let cells = identity
+        .into_iter()
+        .chain(rates.map(Span::raw))
+        .chain(forecast.into_iter().flatten())
+        .chain(extra.into_iter().flatten().map(Span::raw));
+    Row::new(cells)
 }
 
 fn extra_metrics(node: &Node) -> [String; 3] {

@@ -5,7 +5,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use hex::FromHex;
 use model::{Board, Challenge, Pixel};
 use reqwest::{
-    Client, Response, StatusCode,
+    Client, ClientBuilder, Response, StatusCode,
     header::{HeaderMap, RETRY_AFTER},
     redirect, retry,
 };
@@ -92,6 +92,7 @@ impl Remote {
         Self::new(
             "https://canvas.bandwidthyt.com/api".into(),
             "wss://canvas.bandwidthyt.com/api/ws".into(),
+            Client::builder(),
         )
     }
 
@@ -112,11 +113,17 @@ impl Remote {
             addr.ip().is_loopback() && addr.port() != 0,
             "Simulator must be on loopback"
         );
-        Self::new(format!("http://{addr}/api"), format!("ws://{addr}/api/ws"))
+        // The loopback server admits 32 connections, including idle keep-alives.
+        // Keep room for new requests and a separate /sim control connection.
+        Self::new(
+            format!("http://{addr}/api"),
+            format!("ws://{addr}/api/ws"),
+            Client::builder().pool_max_idle_per_host(8),
+        )
     }
 
-    fn new(api: String, websocket: String) -> Result<Self> {
-        let http = Client::builder()
+    fn new(api: String, websocket: String, builder: ClientBuilder) -> Result<Self> {
+        let http = builder
             .no_proxy()
             .redirect(redirect::Policy::none())
             .retry(retry::never())

@@ -377,6 +377,23 @@ async fn ensure_bad_work_rejected(client: &Client, price: Challenge) -> Result<(
 }
 
 #[tokio::test]
+async fn idle_quotes_leave_room_for_the_simulator_control_channel() -> Result<()> {
+    use futures_util::future::join_all;
+    let server = Server::start(None).await?;
+    let quotes = (0..32).map(|column| server.client.challenge(Pixel { x: column, ..PIXEL }));
+    for quote in timeout(DEADLINE, join_all(quotes)).await? {
+        let _price = quote?;
+    }
+    timeout(DEADLINE, server.control(json!({"read_only": true})))
+        .await
+        .context("idle quote sockets starved the control request")??;
+    let price = server.client.challenge(PIXEL).await?;
+    let reply = server.client.paint(PIXEL, price, VALID, "abc").await?;
+    ensure!(matches!(reply, Reply::Closed(_)), "control was not applied");
+    Ok(())
+}
+
+#[tokio::test]
 async fn simulator_reports_non_success_without_writes() -> Result<()> {
     let server = Server::start(None).await?;
     let client = &server.client;

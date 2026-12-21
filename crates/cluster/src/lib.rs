@@ -10,7 +10,7 @@ mod protocol;
 
 use anyhow::Result;
 use discovery::{Browser, Lan, Leader};
-use model::{BatchKey, Node, Outcome, WINDOW, Work};
+use model::{BatchKey, Node, Outcome, WINDOW, WaitReason, Work};
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
@@ -29,7 +29,7 @@ use tokio::{
 pub use discovery::interfaces;
 
 /// LAN protocol version advertised by discovery and required on every gRPC frame.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const MAX_PEERS: usize = 64;
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const MEASUREMENTS: Duration = Duration::from_millis(250);
@@ -46,6 +46,13 @@ pub enum Event {
     Offline(String),
     /// Latest remote measurements, including measured network latency.
     Stats(Node),
+    /// A live worker requests one refill, replacing any earlier demand.
+    Pull {
+        /// Stable worker ID.
+        node: String,
+        /// Desired total window depth, including active leases. Zero withdraws.
+        slots: u32,
+    },
     /// Revoke only this batch on the worker, leaving its siblings intact.
     Expired(BatchKey),
     /// An empty batch invalidates all leases in this session.
@@ -55,7 +62,14 @@ pub enum Event {
         /// Absolute worker-local deadline, including time in the event queue.
         until: Clock,
     },
-    /// The expected worker session could not receive or execute this batch.
+    /// The coordinator never queued this assignment on the worker stream.
+    Undelivered {
+        /// Stable worker ID.
+        node: String,
+        /// Identity of the unsent batch in this session.
+        batch: BatchKey,
+    },
+    /// The worker refused a delivered lease or returned invalid results.
     Declined {
         /// Stable worker ID.
         node: String,
@@ -95,6 +109,8 @@ struct Offer {
 // Online event nor queued offers may keep an already closed stream eligible.
 enum Delivery {
     Online(Node, Weak<str>),
+    Worker(Event, Weak<worker::Replies>),
+    Pull(coordinator::Demand),
     Event(Event),
 }
 
@@ -122,7 +138,6 @@ enum Signal {
 
 #[derive(Default)]
 struct Shared {
-    replies: worker::Replies,
     latest: Mutex<Option<Node>>,
     epoch: AtomicU64,
     cancelled: Notify,
@@ -157,6 +172,7 @@ impl Shared {
 pub struct Link {
     events: mpsc::Receiver<Delivery>,
     sessions: Sessions,
+    replies: Weak<worker::Replies>,
     offers: Offers,
     tasks: JoinSet<()>,
     shared: Arc<Shared>,
@@ -175,6 +191,14 @@ struct Engine {
 }
 
 impl Engine {
+    const fn pause(local: &mut Node) {
+        local.job_active = false;
+        local.busy = false;
+        local.inflight = 0;
+        local.reserve_ms = 0;
+        local.wait_reason = WaitReason::Unknown;
+    }
+
     fn refresh(&mut self) {
         let latest = self
             .shared
@@ -237,6 +261,7 @@ fn launch(
         Link {
             events,
             sessions: BTreeMap::new(),
+            replies: Weak::new(),
             offers,
             tasks,
             shared,
@@ -315,11 +340,25 @@ impl Link {
     /// A worker becomes assignable only on receipt of its own [`Event::Online`].
     /// Cancel-safe: session changes are synchronous after the channel receive.
     pub async fn recv(&mut self) -> Option<Event> {
-        match self.events.recv().await? {
+        loop {
+            let delivery = self.events.recv().await?;
+            if let Some(event) = self.deliver(delivery) {
+                return Some(event);
+            }
+        }
+    }
+
+    fn deliver(&mut self, delivery: Delivery) -> Option<Event> {
+        match delivery {
             Delivery::Online(node, session) => {
                 let _ = self.sessions.insert(node.id.clone(), session);
                 Some(Event::Online(node))
             }
+            Delivery::Worker(event, replies) => {
+                self.replies = replies;
+                Some(event)
+            }
+            Delivery::Pull(request) => request.current(&self.shared),
             Delivery::Event(event) => {
                 if let Event::Offline(identity) = &event {
                     let _ = self.sessions.remove(identity);
@@ -382,7 +421,8 @@ impl Link {
     }
 
     /// Enqueue a lease for the currently connected session, never its replacement.
-    /// False means rejection before enqueue. Later rejection produces [`Event::Declined`].
+    /// False means rejection before enqueue. A failed dispatch produces
+    /// [`Event::Undelivered`]; refusal by the worker produces [`Event::Declined`].
     #[must_use]
     pub fn assign(&self, node: String, batch: Vec<Work>, until: Clock) -> bool {
         let Some(sender) = &self.offers else {
@@ -406,18 +446,35 @@ impl Link {
         true
     }
 
+    fn responses(&self) -> Option<Arc<worker::Replies>> {
+        if self.blocked() {
+            return None;
+        }
+        self.replies.upgrade()
+    }
+
+    /// Request a single refill to `slots` total outstanding leases, or withdraw
+    /// with zero. Replaces any unsent request without waiting for queue space.
+    /// False for invalid depths, coordinators, disconnected or fenced workers.
+    #[must_use]
+    pub fn pull(&self, slots: u32) -> bool {
+        wire::valid_slots(slots) && self.responses().is_some_and(|replies| replies.pull(slots))
+    }
+
     /// Queue a full, ordered reply in the worker lease's own slot without waiting.
     /// False means the batch is invalid, stale, already answered or disconnected.
     #[must_use]
     pub fn return_batch(&self, answers: Vec<Outcome>) -> bool {
-        !self.blocked() && self.shared.replies.complete(answers)
+        self.responses()
+            .is_some_and(|replies| replies.complete(answers))
     }
 
     /// Refuse one live worker lease, without cancelling its sibling.
     /// False means no matching unanswered lease is available.
     #[must_use]
     pub fn decline(&self, key: BatchKey) -> bool {
-        !self.blocked() && self.shared.replies.submit(key, None)
+        self.responses()
+            .is_some_and(|replies| replies.submit(key, None))
     }
 
     /// Fence all earlier offers and wake the coordinator even if its queue is full.
@@ -430,7 +487,7 @@ impl Link {
         if let Ok(mut latest) = self.shared.latest.lock()
             && let Some(node) = latest.as_mut()
         {
-            node.job_active = false;
+            Engine::pause(node);
         }
         let _ = self.shared.epoch.fetch_add(1, Ordering::AcqRel);
         self.shared.cancelled.notify_one();

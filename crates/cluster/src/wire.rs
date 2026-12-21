@@ -3,7 +3,7 @@ use crate::{
     protocol::{self, frame::Payload},
 };
 use anyhow::{Context as _, Result, ensure};
-use model::{BatchKey, Challenge, Node, Outcome, Pixel, Profile, WINDOW, Work};
+use model::{BatchKey, Challenge, Node, Outcome, Pixel, Profile, WINDOW, WaitReason, Work};
 use std::{mem, time::Duration};
 use tokio::time::Instant;
 
@@ -36,13 +36,18 @@ pub(crate) fn validate(node: &Node) -> Result<()> {
         "invalid compute capacity"
     );
     ensure!(metadata(profile), "invalid profile text");
+    ensure!(node.reserve_ms <= 12_000, "invalid reserve");
     validate_measurements(node)
+}
+
+pub(crate) fn valid_slots(slots: u32) -> bool {
+    usize::try_from(slots).is_ok_and(|count| count <= WINDOW)
 }
 
 fn validate_measurements(node: &Node) -> Result<()> {
     let profile = &node.profile;
     ensure!(
-        usize::try_from(node.inflight)? <= WINDOW && (0.0..=1.0).contains(&node.utilization),
+        valid_slots(node.inflight) && (0.0..=1.0).contains(&node.utilization),
         "invalid compute window"
     );
     let speeds = [
@@ -61,11 +66,37 @@ fn validate_measurements(node: &Node) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn peer(node: &Node) -> protocol::Peer {
-    let profile = &node.profile;
+const fn encode_wait(reason: WaitReason) -> u32 {
+    match reason {
+        WaitReason::Unknown => 0,
+        WaitReason::Pricing => 1,
+        WaitReason::Scheduler => 2,
+        WaitReason::Verify => 3,
+        WaitReason::Journal => 4,
+        WaitReason::Publish => 5,
+        WaitReason::Sync => 6,
+        WaitReason::Tail => 7,
+        WaitReason::Compute => 8,
+    }
+}
+
+fn decode_wait(tag: u32) -> Result<WaitReason> {
+    Ok(match tag {
+        0 => WaitReason::Unknown,
+        1 => WaitReason::Pricing,
+        2 => WaitReason::Scheduler,
+        3 => WaitReason::Verify,
+        4 => WaitReason::Journal,
+        5 => WaitReason::Publish,
+        6 => WaitReason::Sync,
+        7 => WaitReason::Tail,
+        8 => WaitReason::Compute,
+        _ => anyhow::bail!("invalid wait reason"),
+    })
+}
+
+fn encode_profile(profile: &Profile) -> protocol::Peer {
     protocol::Peer {
-        id: node.id.clone(),
-        name: node.name.clone(),
         threads: u32::try_from(profile.threads).unwrap_or(u32::MAX),
         gpu: profile.gpu,
         calibrated_cpu: profile.cpu_hps,
@@ -73,6 +104,14 @@ pub(crate) fn peer(node: &Node) -> protocol::Peer {
         device: profile.device.clone(),
         fingerprint: profile.fingerprint.clone(),
         warning: profile.warning.clone(),
+        ..protocol::Peer::default()
+    }
+}
+
+pub(crate) fn peer(node: &Node) -> protocol::Peer {
+    protocol::Peer {
+        id: node.id.clone(),
+        name: node.name.clone(),
         cpu_hps: node.cpu_hps,
         gpu_hps: node.gpu_hps,
         busy: node.busy,
@@ -81,6 +120,9 @@ pub(crate) fn peer(node: &Node) -> protocol::Peer {
         active_rate: node.active_rate,
         inflight: node.inflight,
         job_active: node.job_active,
+        reserve_ms: node.reserve_ms,
+        wait_reason: encode_wait(node.wait_reason),
+        ..encode_profile(&node.profile)
     }
 }
 
@@ -108,6 +150,8 @@ fn decode_peer(mut remote: protocol::Peer) -> Result<Node> {
         active_rate: remote.active_rate,
         inflight: remote.inflight,
         job_active: remote.job_active,
+        reserve_ms: remote.reserve_ms,
+        wait_reason: decode_wait(remote.wait_reason)?,
         cpu_hps: remote.cpu_hps,
         gpu_hps: remote.gpu_hps,
         rtt_ms: 0.0,

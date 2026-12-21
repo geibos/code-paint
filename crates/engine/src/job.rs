@@ -228,10 +228,16 @@ impl Job {
     pub const fn pending(&self) -> usize {
         self.pending
     }
-    /// Number of points in active batches, counted against the prefetch limit.
+    /// Points in active batches that may return a solution or need another slice.
     #[must_use]
     pub fn leased(&self) -> usize {
         self.leased.values().map(|lease| lease.portions.len()).sum()
+    }
+
+    /// Remaining targets not yet checked for a match or sent for pricing.
+    #[must_use]
+    pub fn unpriced(&self) -> usize {
+        self.fetch_queue.len()
     }
 
     /// Prepared work not yet assigned.
@@ -306,10 +312,11 @@ impl Job {
         }
         matched
     }
-    /// Return at most `limit` indices awaiting a price from Canvas.
+    /// Examine at most `limit` targets. A concurrent match needs a journal slot
+    /// instead of a price, so it consumes the same admission budget.
     pub fn fetch(&mut self, limit: usize) -> Vec<usize> {
         let mut batch = Vec::new();
-        while batch.len() < limit {
+        for _ in 0..limit {
             let Some(index) = self.fetch_queue.pop_front() else {
                 break;
             };
@@ -374,7 +381,7 @@ impl Job {
                 break;
             }
             if self.charge_slice(portion.index) {
-                // At most SLICES IDs per target during this generation, even on reissue.
+                // Never recycle IDs, even for unsent offers: delivery failures can arrive late.
                 self.next_id = self.next_id.saturating_add(1);
                 portion.work.id = self.next_id;
                 *budget = budget.saturating_sub(cost);
@@ -412,16 +419,41 @@ impl Job {
         self.leased = leased;
     }
 
+    fn take_batch(&mut self, node: &str, key: BatchKey) -> Option<Lease> {
+        if key.generation != self.generation || self.leased.get(&key)?.node != node {
+            return None;
+        }
+        self.leased.remove(&key)
+    }
+
     /// Reclaim just the failed batch, leaving this node's other work untouched.
     pub fn revoke_batch(&mut self, node: &str, key: BatchKey) {
-        if self
-            .leased
-            .get(&key)
-            .is_some_and(|lease| lease.node == node)
-            && let Some(lease) = self.leased.remove(&key)
-        {
+        if let Some(lease) = self.take_batch(node, key) {
             for portion in lease.portions {
                 self.reclaim(portion);
+            }
+        }
+    }
+
+    /// Refund only an offer the local dispatcher knows was never delivered.
+    /// A negative reply from the worker instead spends the revocation budget.
+    pub fn undelivered(&mut self, node: &str, key: BatchKey) {
+        let Some(lease) = self.take_batch(node, key) else {
+            return;
+        };
+        for portion in lease.portions {
+            let index = portion.index;
+            if self.skip_matching(index) {
+                continue;
+            }
+            let Some(point) = self.points.get_mut(index) else {
+                continue;
+            };
+            if point.mark == Mark::Open {
+                point.slices = point.slices.saturating_sub(1);
+                // The charge may already have reached the journal, even on a first attempt.
+                self.changes.push((index, point.budget()));
+                self.ready.push_back(portion);
             }
         }
     }
@@ -563,6 +595,18 @@ impl Job {
     /// Mark an intent pending after its transaction committed, without journaling it again.
     pub fn intent_logged(&mut self, index: usize) {
         let _ = self.update_mark(index, Mark::Pending);
+    }
+
+    /// The POST did not start. Release the pending receipt counter for resync
+    /// while the outbox retains the approved solution and its durable intent.
+    pub fn defer_intent(&mut self, index: usize) {
+        if self
+            .points
+            .get(index)
+            .is_some_and(|point| point.mark == Mark::Pending)
+        {
+            let _ = self.update_mark(index, Mark::Open);
+        }
     }
 
     /// Number of transitions awaiting handoff to the journal.

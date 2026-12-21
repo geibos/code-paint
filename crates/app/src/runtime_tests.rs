@@ -1,5 +1,5 @@
 use super::Runtime;
-use model::{Challenge, Phase, Pixel, Request, Work};
+use model::{Challenge, Node, Phase, Pixel, Request, WaitReason, Work};
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -45,10 +45,10 @@ fn connected_worker() -> Runtime {
     app.view.phase = Phase::Idle;
     app.local_node.profile.threads = 1;
     app.local_node.capacity = 4;
-    app.network(cluster::Event::Online(model::Node {
+    app.network(cluster::Event::Online(Node {
         id: "coordinator".into(),
         connected: true,
-        ..model::Node::default()
+        ..Node::default()
     }))
     .expect("connect coordinator");
     app
@@ -96,6 +96,29 @@ async fn waiting_worker_stays_in_the_job_without_polling() {
     peer.job_active = false;
     app.network(cluster::Event::Stats(peer)).expect("paused");
     assert_eq!(app.view.phase, Phase::Idle, "no active job after pause");
+}
+
+#[test]
+fn worker_shows_the_coordinators_constraint_only_during_an_active_pass() {
+    let mut app = connected_worker();
+    app.network(cluster::Event::Stats(Node {
+        id: "coordinator".into(),
+        job_active: true,
+        wait_reason: WaitReason::Publish,
+        ..Node::default()
+    }))
+    .expect("active");
+    app.refresh_queues();
+    assert_eq!(
+        app.local_node.wait_reason,
+        WaitReason::Publish,
+        "real cause"
+    );
+    assert_eq!(app.view.queues.publish.limit, 0, "no invented occupancy");
+    app.network(cluster::Event::Offline("coordinator".into()))
+        .expect("disconnect");
+    app.refresh_queues();
+    assert_eq!(app.local_node.wait_reason, WaitReason::Unknown, "not stale");
 }
 
 #[tokio::test]

@@ -21,12 +21,21 @@ message Frame {
     Peer stats = 6;
     uint64 ping = 7;
     uint64 pong = 8;
-    // Revoke all assignments through this session's last issued lease.
+    // Reserve a fresh lease number and revoke everything through it, including
+    // requests that crossed this cancellation in the opposite direction.
     uint64 cancel = 9;
     // Worker refusal and coordinator expiry affect exactly one lease.
     uint64 decline = 10;
     uint64 expire = 11;
+    Pull pull = 12;
   }
+}
+
+message Pull {
+  // Desired total depth, including outstanding leases. Zero withdraws demand.
+  uint32 slots = 1;
+  // Most recent cancel observed by the worker in this session (initially zero).
+  uint64 after_cancel = 2;
 }
 
 message Peer {
@@ -47,6 +56,10 @@ message Peer {
   double active_rate = 15;
   uint32 inflight = 16;
   bool job_active = 17;
+  uint32 reserve_ms = 18;
+  // 0 unknown, 1 pricing, 2 scheduler, 3 verify, 4 journal, 5 publish, 6 sync,
+  // 7 tail, 8 compute (all execution slots reserved, no proof waiting to verify).
+  uint32 wait_reason = 19;
 }
 
 message Assignment {

@@ -1,4 +1,4 @@
-use super::{Feed, Gate, Pipeline, Receipt, Report, Saved};
+use super::{Feed, Pipeline, Receipt, Report, Saved, gate::Gate};
 use crate::Runtime;
 use anyhow::{Context as _, Result, ensure};
 use canvas::{Client, Reply, Update};
@@ -452,49 +452,15 @@ async fn requested_resume_never_uses_an_expired_auto_retry() -> Result<()> {
     Ok(())
 }
 
-fn outstanding_job() -> Result<Job> {
-    let board = Board {
-        width: 129,
-        height: 1,
-        rgb: vec![[0; 3]; 129],
-        heat: None,
-    };
-    let pixels = (0..129)
-        .map(|column| Pixel {
-            x: column,
-            y: 0,
-            rgb: [1; 3],
-        })
-        .collect();
-    let saved = Checkpoint {
-        board_size: (129, 1),
-        pixels,
-        ..Checkpoint::default()
-    };
-    Job::restore(saved, vec![Mark::Open; 129], &board)
-}
-
-#[tokio::test]
-async fn lan_leases_and_ready_work_share_the_prefetch_limit() -> Result<()> {
-    let mut job = outstanding_job()?;
-    let challenge = Challenge {
-        epoch: [0; 16],
-        bits: 3,
-        kib: 64,
-    };
-    for index in job.fetch(128) {
-        job.offer(index, challenge);
-    }
-    let assigned = job.assign("worker", 64);
-    ensure!(assigned.len() == 64, "half the window is in the LAN");
-    let mut pipe = Pipeline::new(Client::dry());
-    pipe.prefetch(&mut job);
-    ensure!(job.fetch(1) == [128], "do not price the 129th target yet");
-    Ok(())
-}
+mod stages;
 
 #[test]
-fn pause_after_handoff_still_observes_the_receipt() {
+fn pause_or_sync_loss_after_handoff_still_observes_the_receipt() {
+    preserve_receipt(Gate::suspend);
+    preserve_receipt(Gate::stop);
+}
+
+fn preserve_receipt(close: impl FnOnce(&Gate)) {
     let mut response = Some(Poll::Pending);
     let request = poll_fn(|_| response.take().unwrap_or(Poll::Ready(Reply::Accepted)));
     let gate = Gate::default();
@@ -504,11 +470,10 @@ fn pause_after_handoff_still_observes_the_receipt() {
         send.as_mut().poll(&mut context).is_pending(),
         "POST handed off"
     );
-    gate.stop();
+    close(&gate);
     let receipt = send.as_mut().poll(&mut context);
-    assert_eq!(
-        receipt,
-        Poll::Ready(Some(Reply::Accepted)),
+    assert!(
+        matches!(receipt, Poll::Ready(Ok(Reply::Accepted))),
         "keep the receipt"
     );
 }
@@ -537,10 +502,9 @@ async fn obsolete_solution_does_not_log_or_send_a_write() -> Result<()> {
     let job = app.job.as_mut().context("job")?;
     job.transition(0, Mark::Open);
     pipe.verified.push_back(stale);
-    ensure!(
-        pipe.batch(job).is_empty(),
-        "stale proof rejected before POST"
-    );
+    pipe.fill_outbox();
+    pipe.batch(job);
+    ensure!(pipe.logging.is_empty(), "stale proof rejected before POST");
     ensure!(job.pending() == 1, "no second pending intent");
     Ok(())
 }

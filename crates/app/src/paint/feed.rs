@@ -1,4 +1,5 @@
 //! The bounded WS receiver is also the ordered replay buffer during an HTTP read.
+use super::gate::Gate;
 use canvas::Update;
 use core::time::Duration;
 use engine::Job;
@@ -34,6 +35,7 @@ enum State {
 }
 
 pub(super) struct Feed {
+    gate: Gate,
     stream: Receiver<Update>,
     state: State,
     consecutive_reads: u8,
@@ -42,7 +44,10 @@ pub(super) struct Feed {
 
 impl Feed {
     pub(super) fn new(stream: Receiver<Update>) -> Self {
+        let gate = Gate::default();
+        gate.suspend();
         Self {
+            gate,
             stream,
             state: State::Connecting(Instant::now()),
             consecutive_reads: 0,
@@ -50,11 +55,17 @@ impl Feed {
         }
     }
 
+    pub(super) const fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
     pub(super) fn invalidate(&mut self) {
+        self.gate.suspend();
         self.state = State::Invalid;
     }
 
     pub(super) fn install(&mut self, board: Board) {
+        self.gate.suspend();
         self.state = State::Applying(board, 0);
     }
 
@@ -76,6 +87,16 @@ impl Feed {
     }
 
     pub(super) fn poll(&mut self, job: &mut Job) -> Action {
+        let action = self.update(job);
+        if action == Action::Ready {
+            self.gate.resume();
+        } else {
+            self.gate.suspend();
+        }
+        action
+    }
+
+    fn update(&mut self, job: &mut Job) -> Action {
         // Refused handshakes enqueue one terminal event before dropping the sender.
         if matches!(self.state, State::Connecting(_)) {
             return self.replay(job);

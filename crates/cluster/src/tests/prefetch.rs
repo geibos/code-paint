@@ -31,6 +31,8 @@ pub(super) async fn result(link: &mut Link, number: u64) -> Result<()> {
 fn saturate(link: &Link, identity: &str) -> Result<()> {
     let measurement = Node {
         job_active: true,
+        reserve_ms: 1850,
+        wait_reason: WaitReason::Scheduler,
         ..node(identity)
     };
     for _ in 0..256 {
@@ -43,20 +45,26 @@ fn saturate(link: &Link, identity: &str) -> Result<()> {
 }
 
 #[tokio::test]
-async fn both_results_survive_stats_pressure_and_refill_in_reverse_order() -> Result<()> {
+async fn full_window_returns_before_refill_demand_under_stats_pressure() -> Result<()> {
     let (mut coordinator, address) = leader("coordinator").await?;
     let mut worker = join(&mut coordinator, address).await?;
-    assign(&coordinator, &mut worker, 1).await?;
-    assign(&coordinator, &mut worker, 2).await?;
+    for number in 1..=4 {
+        assign(&coordinator, &mut worker, number).await?;
+    }
     saturate(&worker, "worker")?;
-    ensure!(worker.return_batch(vec![outcome(2)]), "second reply lost");
+    for number in (1..=4).rev() {
+        ensure!(worker.return_batch(vec![outcome(number)]), "reply lost");
+    }
     ensure!(!worker.return_batch(vec![outcome(2)]), "duplicate admitted");
-    ensure!(worker.return_batch(vec![outcome(1)]), "first reply lost");
-    result(&mut coordinator, 2).await?;
-    assign(&coordinator, &mut worker, 3).await?;
-    result(&mut coordinator, 1).await?;
-    ensure!(worker.return_batch(vec![outcome(3)]), "refill failed");
-    result(&mut coordinator, 3).await
+    ensure!(worker.pull(3), "lost refill request");
+    result(&mut coordinator, 4).await?;
+    assign(&coordinator, &mut worker, 5).await?;
+    for number in (1..=3).rev() {
+        result(&mut coordinator, number).await?;
+    }
+    pull::requested(&mut coordinator, 3).await?;
+    ensure!(worker.return_batch(vec![outcome(5)]), "refill failed");
+    result(&mut coordinator, 5).await
 }
 
 #[tokio::test]
@@ -95,7 +103,7 @@ async fn cancel_fences_queued_work_and_old_job_stats_even_under_pressure() -> Re
     }
     let sender = coordinator.offers.as_ref().context("worker")?;
     sender.send(stale).await?;
-    declined(&mut coordinator, 3).await?;
+    undelivered(&mut coordinator, 3).await?;
     ensure!(!active(&mut worker).await?, "old stats revived the job");
     assign(&coordinator, &mut worker, 4).await?;
     ensure!(active(&mut worker).await?, "stats hid an assignment");
@@ -109,6 +117,12 @@ async fn active(worker: &mut Link) -> Result<bool> {
     let Event::Stats(peer) = stats else {
         anyhow::bail!("expected measurements")
     };
+    if !peer.job_active {
+        ensure!(
+            peer.reserve_ms == 0 && peer.wait_reason == WaitReason::Unknown,
+            "cancel left stale scheduling telemetry"
+        );
+    }
     Ok(peer.job_active)
 }
 
@@ -192,7 +206,9 @@ async fn latest_measurements_arrive_while_pong_is_outstanding() -> Result<()> {
         cpu_hps: 42.0,
         active_rate: 88_000.0,
         utilization: 0.75,
-        inflight: 2,
+        inflight: 4,
+        reserve_ms: 1580,
+        wait_reason: WaitReason::Verify,
         job_active: true,
         ..node("coordinator")
     };
@@ -214,7 +230,9 @@ async fn active_stats(peer: &mut Raw) -> Result<Node> {
 
 fn verify_stats(reading: &Node) -> Result<()> {
     ensure!(
-        reading.inflight == 2
+        reading.inflight == 4
+            && reading.reserve_ms == 1580
+            && reading.wait_reason == WaitReason::Verify
             && reading.active_rate.to_bits() == 88_000.0_f64.to_bits()
             && reading.utilization.to_bits() == 0.75_f64.to_bits()
             && reading.cpu_hps.to_bits() == 42.0_f64.to_bits(),
@@ -224,7 +242,7 @@ fn verify_stats(reading: &Node) -> Result<()> {
 }
 
 #[tokio::test]
-async fn cancel_reaches_both_leases_while_coordinator_event_delivery_is_blocked() -> Result<()> {
+async fn cancel_reaches_full_window_while_coordinator_event_delivery_is_blocked() -> Result<()> {
     let socket = TcpListener::bind((LOCAL.address, 0)).await?;
     let address = Leader {
         identity: "coordinator".into(),
@@ -234,10 +252,11 @@ async fn cancel_reaches_both_leases_while_coordinator_event_delivery_is_blocked(
     let (mut coordinator, events) =
         launch(node("coordinator"), LOCAL, Some(socket), mpsc::channel(1).1);
     let mut worker = join(&mut coordinator, address).await?;
-    assign(&coordinator, &mut worker, 1).await?;
-    assign(&coordinator, &mut worker, 2).await?;
+    for number in 1..=4 {
+        assign(&coordinator, &mut worker, number).await?;
+    }
     let _held = events.try_reserve_many(events.capacity())?;
-    ensure!(queue(&coordinator, 3, LIMIT)?, "offer not queued");
+    ensure!(queue(&coordinator, 5, LIMIT)?, "offer not queued");
     let offers = coordinator.offers.as_ref().context("worker")?;
     drop(timeout(LIMIT, offers.reserve_many(offers.max_capacity())).await??);
     ensure!(coordinator.cancel(), "priority cancel rejected");
@@ -247,16 +266,19 @@ async fn cancel_reaches_both_leases_while_coordinator_event_delivery_is_blocked(
 #[tokio::test]
 async fn old_coordinator_is_diagnosed_before_dialing() -> Result<()> {
     let (mut worker, discover) = harness("worker", None);
-    let legacy = Leader {
-        identity: "old".into(),
-        addr: (LOCAL.address, 0).into(),
-        version: 1,
-    };
-    discover.send(vec![legacy]).await?;
-    reason(&mut worker, "LAN v1").await
+    for version in [1, 2] {
+        let legacy = Leader {
+            identity: "old".into(),
+            addr: (LOCAL.address, 0).into(),
+            version,
+        };
+        discover.send(vec![legacy]).await?;
+        reason(&mut worker, &format!("LAN v{version}")).await?;
+    }
+    Ok(())
 }
 
-async fn retired(coordinator: &Link) -> Result<()> {
+pub(super) async fn retired(coordinator: &Link) -> Result<()> {
     let until = Clock::now().checked_add(LIMIT).context("deadline")?;
     timeout(LIMIT, async {
         while coordinator
@@ -287,6 +309,16 @@ async fn only_consuming_replacement_online_enables_its_assignments() -> Result<(
     result(&mut coordinator, 3).await
 }
 
+async fn offline_outbox(worker: &mut Link) -> Result<()> {
+    queued(worker, 2).await?;
+    ensure!(!worker.pull(2), "offline request queued");
+    ensure!(
+        !worker.return_batch(vec![outcome(1)]),
+        "offline result queued"
+    );
+    disconnected(worker, "coordinator").await
+}
+
 #[tokio::test]
 async fn reconnect_cannot_reuse_a_key_before_offline_is_consumed() -> Result<()> {
     let (mut original, address) = leader("coordinator").await?;
@@ -298,14 +330,12 @@ async fn reconnect_cannot_reuse_a_key_before_offline_is_consumed() -> Result<()>
     assign(&original, &mut worker, 1).await?;
     observed(&discover, vec![other]).await?;
     drop(original);
-    queued(&worker, 2).await?;
-    ensure!(
-        !worker.return_batch(vec![outcome(1)]),
-        "offline result queued"
-    );
-    disconnected(&mut worker, "coordinator").await?;
+    offline_outbox(&mut worker).await?;
     online(&mut replacement, "worker").await?;
+    ensure!(!worker.pull(1), "requested before observing Online");
     online(&mut worker, "coordinator").await?;
+    ensure!(worker.pull(3), "new request rejected");
+    pull::requested(&mut replacement, 3).await?;
     assign(&replacement, &mut worker, 1).await?;
     ensure!(worker.return_batch(vec![outcome(1)]), "new reply rejected");
     result(&mut replacement, 1).await
@@ -394,7 +424,7 @@ async fn cancellation_and_expiry_from_an_older_lease_do_not_evict_a_refill() -> 
 fn invalid_telemetry_is_rejected() -> Result<()> {
     let valid = wire::peer(&node("worker"));
     for (inflight, active_rate, utilization) in [
-        (3, 0.0, 0.0),
+        (5, 0.0, 0.0),
         (0, f64::INFINITY, 0.0),
         (0, -0.01, 0.0),
         (0, 0.0, f64::NAN),

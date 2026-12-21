@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use cluster::{Event, Link};
 use engine::{Job, Metrics};
-use model::{Action, Node, Phase, Profile, Snapshot};
+use model::{Action, Node, Phase, Profile, Queues, Snapshot, WaitReason};
 use std::future::pending;
 use std::{
     net::Ipv4Addr,
@@ -223,6 +223,7 @@ impl Runtime {
         );
         self.view.phase = Phase::Calibrating;
         self.local_node.capacity = 0;
+        self.refresh_demand();
         self.advertise();
         self.status("Checking compute devices and local profile");
         self.executor
@@ -245,6 +246,7 @@ impl Runtime {
             self.log(warning);
         }
         self.ready();
+        self.refresh_demand();
         self.advertise();
     }
     fn ready(&mut self) {
@@ -293,6 +295,39 @@ impl Runtime {
         }
     }
 
+    fn refresh_queues(&mut self) {
+        self.view.queues = if self.view.coordinator {
+            self.queue_snapshot()
+        } else {
+            let leader =
+                self.view.nodes.iter().find(|node| {
+                    node.connected && node.id != self.local_node.id && node.job_active
+                });
+            Queues {
+                reason: leader.map_or(WaitReason::Unknown, |node| node.wait_reason),
+                ..Queues::default()
+            }
+        };
+        self.local_node.wait_reason = self.view.queues.reason;
+        if self.view.coordinator {
+            self.refresh_peers();
+        }
+    }
+
+    fn refresh_peers(&mut self) {
+        let active = self.view.phase == Phase::Running;
+        for node in &mut self.view.nodes {
+            if !node.connected || node.id == self.local_node.id {
+                continue;
+            }
+            node.job_active = active;
+            node.wait_reason = self.view.queues.reason;
+            if node.inflight == 0 {
+                node.reserve_ms = 0;
+            }
+        }
+    }
+
     fn publish(&mut self, sender: &watch::Sender<Snapshot>) {
         if let Some(job) = &self.job {
             job.report(&mut self.view);
@@ -305,6 +340,8 @@ impl Runtime {
             self.executor.counters(),
             Instant::now(),
         );
+        self.refresh_demand();
+        self.refresh_queues();
         self.advertise();
         self.refresh_metrics();
         let _previous = sender.send_replace(self.view.clone());
@@ -439,7 +476,12 @@ impl Runtime {
     fn after_network(&mut self, event: Event) -> Result<()> {
         let changed = matches!(
             event,
-            Event::Results { .. } | Event::Declined { .. } | Event::Offline(_) | Event::Online(_)
+            Event::Results { .. }
+                | Event::Pull { .. }
+                | Event::Undelivered { .. }
+                | Event::Declined { .. }
+                | Event::Offline(_)
+                | Event::Online(_)
         );
         self.network(event)?;
         if changed && self.view.coordinator && self.view.phase == Phase::Running {

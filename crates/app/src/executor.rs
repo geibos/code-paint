@@ -258,6 +258,15 @@ impl Executor {
         snapshot
     }
 
+    // Only subtract work from the forecast for leases still on this executor.
+    // Cumulative H/s also includes withdrawn and retired work.
+    pub(crate) fn processed_units(&self, batch: BatchKey) -> u64 {
+        self.submitted
+            .iter()
+            .find(|flight| flight.batch == batch && !flight.key.load(Ordering::Acquire))
+            .map_or(0, |flight| flight.progress.counts().2)
+    }
+
     pub(crate) const fn calibrating(&self) -> bool {
         self.calibrating
     }
@@ -548,42 +557,55 @@ mod tests {
         assert_eq!(executor.counters().active, Duration::ZERO, "no active work");
     }
 
+    fn fill_window(executor: &mut Executor) {
+        for first in 1..=4 {
+            let mut task = work(first);
+            if first == 2 {
+                task.challenge.kib = 128;
+            }
+            assert!(dispatch(executor, task, lease()), "available credit");
+        }
+    }
+
     #[tokio::test]
-    async fn prefetched_work_finishes_before_either_completion_is_read() {
+    async fn a_full_window_runs_without_waiting_for_the_first_reply() {
         let mut executor = Executor::new().expect("start compute thread");
-        let mut second = work(2);
-        second.challenge.kib = 128;
-        assert!(dispatch(&mut executor, work(1), lease()), "first");
-        assert!(dispatch(&mut executor, second, lease()), "second");
-        assert!(!dispatch(&mut executor, work(3), lease()), "window full");
-        wait_for_events(&executor, 2).await;
+        fill_window(&mut executor);
+        assert!(!dispatch(&mut executor, work(5), lease()), "window full");
+        wait_for_events(&executor, 4).await;
         let before = executor.counters();
-        assert_eq!((before.cpu, before.gpu, before.units), (2, 0, 192), "costs");
+        assert_eq!((before.cpu, before.gpu, before.units), (4, 0, 320), "costs");
+        let second = BatchKey::from(&work(2));
+        assert_eq!(executor.processed_units(second), 128, "only this lease");
         assert!(!before.active.is_zero(), "actual device time");
-        assert_eq!(completed(&mut executor).await, Some(1), "first result");
-        assert!(executor.busy(), "second result outstanding");
-        assert_eq!(completed(&mut executor).await, Some(2), "second result");
-        assert!(!executor.busy(), "window drained");
-        assert_eq!(
-            executor.counters(),
-            before,
-            "finishing must not count twice"
-        );
+        for first in 1..=4 {
+            assert_eq!(completed(&mut executor).await, Some(first), "ordered reply");
+        }
+        assert_eq!(executor.processed_units(second), 0, "retired lease");
+        assert_eq!(executor.counters(), before, "no double counting");
     }
 
     #[tokio::test]
     async fn stale_completion_cannot_free_a_reissued_slot_or_its_sibling() {
         let mut executor = Executor::new().expect("start compute thread");
-        assert!(dispatch(&mut executor, work(1), lease()), "first");
-        assert!(dispatch(&mut executor, work(2), lease()), "sibling");
-        wait_for_events(&executor, 2).await;
-        executor.cancel_batch(BatchKey::from(&work(1)));
+        for first in 1..=4 {
+            assert!(dispatch(&mut executor, work(first), lease()), "submitted");
+        }
+        wait_for_events(&executor, 4).await;
+        let first_key = BatchKey::from(&work(1));
+        executor.cancel_batch(first_key);
+        assert_eq!(
+            executor.processed_units(first_key),
+            0,
+            "exclude revoked work"
+        );
         assert!(dispatch(&mut executor, work(1), lease()), "reissued key");
         assert_eq!(completed(&mut executor).await, None, "stale completion");
-        assert!(!dispatch(&mut executor, work(3), lease()), "still full");
-        assert_eq!(completed(&mut executor).await, Some(2), "sibling survives");
-        assert_eq!(completed(&mut executor).await, Some(1), "reissue survives");
-        assert_eq!(executor.counters().cpu, 3, "include revoked actual work");
+        assert!(!dispatch(&mut executor, work(5), lease()), "still full");
+        for first in [2, 3, 4, 1] {
+            assert_eq!(completed(&mut executor).await, Some(first), "live replies");
+        }
+        assert_eq!(executor.counters().cpu, 5, "include revoked actual work");
     }
 
     #[tokio::test]
@@ -635,18 +657,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_releases_both_slots_before_old_completions_arrive() {
+    async fn cancellation_releases_the_window_before_old_completions_arrive() {
         let mut executor = Executor::new().expect("start compute thread");
-        assert!(dispatch(&mut executor, work(1), lease()), "first");
-        assert!(dispatch(&mut executor, work(2), lease()), "second");
+        for first in 1..=4 {
+            assert!(dispatch(&mut executor, work(first), lease()), "submitted");
+        }
         executor.cancel();
         assert!(!executor.busy(), "cancelled window is available");
-        assert!(dispatch(&mut executor, work(3), lease()), "replacement");
-        assert!(dispatch(&mut executor, work(4), lease()), "prefetch");
-        wait_for_events(&executor, 4).await;
-        assert_eq!(completed(&mut executor).await, None, "revoked first");
-        assert_eq!(completed(&mut executor).await, None, "revoked second");
-        assert_eq!(completed(&mut executor).await, Some(3), "new active work");
-        assert_eq!(completed(&mut executor).await, Some(4), "new prefetch");
+        for first in 5..=8 {
+            assert!(dispatch(&mut executor, work(first), lease()), "replacement");
+        }
+        wait_for_events(&executor, 8).await;
+        for _ in 1..=4 {
+            assert_eq!(completed(&mut executor).await, None, "stale reply");
+        }
+        for first in 5..=8 {
+            assert_eq!(completed(&mut executor).await, Some(first), "new reply");
+        }
     }
 }

@@ -1,4 +1,5 @@
 use crate::{Job, Solution};
+use anyhow::{Result, ensure};
 use model::{BatchKey, Board, Challenge, Outcome, Pixel, Work};
 use storage::{Checkpoint, Mark};
 
@@ -55,6 +56,26 @@ fn ambiguous_write_does_not_repeat() {
     );
     job.retry();
     assert_eq!(job.fetch(2), vec![0], "retry excludes matching target");
+}
+
+#[test]
+fn pricing_budget_also_limits_matches_waiting_for_the_journal() -> Result<()> {
+    let mut canvas = board();
+    canvas.rgb.fill([0; 3]);
+    let mut job = Job::restore(checkpoint(), vec![Mark::Open; 2], &canvas)?;
+    for pixel in checkpoint().pixels {
+        job.observe(pixel);
+    }
+    ensure!(job.fetch(1).is_empty(), "matched point needs no GET");
+    ensure!(job.changes() == [(0, Mark::Matched)], "only one free slot");
+    ensure!(
+        !job.complete(),
+        "deferred match must survive a full journal"
+    );
+    ensure!(job.fetch(1).is_empty(), "second match needs no GET");
+    ensure!(job.changes() == [(1, Mark::Matched)], "next flush");
+    ensure!(job.complete(), "no stranded points");
+    Ok(())
 }
 
 #[test]
@@ -178,6 +199,73 @@ fn only_a_current_decline_spends_the_revocation_budget() {
 }
 
 #[test]
+fn undelivered_offers_refund_even_an_already_flushed_charge() {
+    let (mut job, first, second) = sibling_leases();
+    let mut key = BatchKey::from(&first);
+    for _ in 0..6 {
+        job.undelivered("one", key);
+        assert_eq!(job.changes(), [(0, Mark::Open)], "compensate the journal");
+        assert_eq!(job.unresolved(), 0, "no attempt reached the worker");
+        let retry = job.assign("one", 1)[0];
+        assert_eq!(retry.start, first.start, "preserve the search range");
+        assert_ne!(retry.id, key.first, "new offer, new identity");
+        key = BatchKey::from(&retry);
+        let _charge = job.changes();
+    }
+    let proof = candidate(&mut job, "one", answer_for(second));
+    assert!(proof.is_some(), "sibling still succeeds");
+}
+
+#[test]
+fn only_a_current_undelivered_offer_is_refunded_once() {
+    let (mut job, first, _) = sibling_leases();
+    let key = BatchKey::from(&first);
+    let stale = BatchKey {
+        generation: !key.generation,
+        ..key
+    };
+    job.undelivered("two", key);
+    job.undelivered("one", stale);
+    assert_eq!(job.leased(), 2, "no cross-session or cross-owner effects");
+    job.undelivered("one", key);
+    job.undelivered("one", key);
+    assert_eq!(job.leased(), 1, "sibling stays leased");
+    assert_eq!(job.available(), 1, "no duplicate return");
+    assert_eq!(job.changes(), [(0, Mark::Open)], "one refund");
+}
+
+#[test]
+fn undelivered_offers_do_not_reset_real_declines() {
+    let (mut job, first, _) = sibling_leases();
+    job.revoke_batch("one", (&first).into());
+    for _ in 0..2 {
+        let failed = job.assign("one", 1)[0];
+        job.undelivered("one", (&failed).into());
+        assert_eq!(job.available(), 1, "undelivered, not exhausted");
+        let declined = job.assign("one", 1)[0];
+        job.revoke_batch("one", (&declined).into());
+    }
+    assert_eq!(job.unresolved(), 1, "third actual decline is terminal");
+    assert_eq!(job.leased(), 1, "other batch unaffected");
+}
+
+#[test]
+fn an_undelivered_batch_respects_new_matches_and_durable_marks() {
+    let (mut job, first, second) = sibling_leases();
+    job.observe(first.pixel);
+    job.transition(1, Mark::Accepted);
+    job.undelivered("one", (&first).into());
+    job.undelivered("one", (&second).into());
+    assert_eq!(job.accepted(), 1, "receipt cannot be reopened");
+    assert_eq!(job.available(), 0, "no need to recompute either pixel");
+    assert_eq!(
+        job.changes(),
+        [(1, Mark::Accepted), (0, Mark::Matched)],
+        "terminal marks kept"
+    );
+}
+
+#[test]
 fn rejecting_one_batch_preserves_sibling_and_replacement() {
     let (mut job, first, second) = sibling_leases();
     let key = BatchKey::from(&first);
@@ -209,6 +297,25 @@ fn logged_intent_skips_duplicate_journal_and_tracks_pending_receipt() {
         job.changes(),
         vec![(0, Mark::Accepted)],
         "no duplicate intent"
+    );
+}
+
+#[test]
+fn deferring_an_unsent_intent_preserves_its_durable_state() {
+    let (mut job, answer) = active_lease();
+    let proof = candidate(&mut job, "one", answer).expect("solution");
+    let _charge = job.changes();
+    job.intent_logged(proof.index);
+    job.defer_intent(proof.index);
+    assert_eq!(job.pending(), 0, "no requests blocking resynchronization");
+    assert_eq!(job.dirty(), 0, "durable pending stays intact");
+    job.intent_logged(proof.index);
+    job.transition(proof.index, Mark::Accepted);
+    job.defer_intent(proof.index);
+    assert_eq!(
+        job.accepted(),
+        1,
+        "a stale withdrawal cannot reopen a receipt"
     );
 }
 

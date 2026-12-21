@@ -1,12 +1,16 @@
 use crate::{
-    CONNECT, DEAD, Engine, Event, HEARTBEAT, Lan, Leader, MAX_PEERS, Signal, Updates, VERSION,
+    CONNECT, DEAD, Delivery, Engine, Event, HEARTBEAT, Lan, Leader, MAX_PEERS, Signal, Updates,
+    VERSION,
     protocol::{self, frame::Payload},
     transport::{self, Disconnect, Heartbeat, Tick, Timers},
     wire::{self, Lease},
 };
 use anyhow::{Context as _, Result, ensure};
 use model::Node;
-use std::{net::SocketAddr, sync::atomic::Ordering};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, atomic::Ordering},
+};
 use tokio::{
     sync::mpsc,
     task::JoinSet,
@@ -17,6 +21,8 @@ use tonic::Streaming;
 use uuid::Uuid;
 
 mod replies;
+#[cfg(test)]
+mod tests;
 pub(crate) use replies::Replies;
 
 struct Session {
@@ -25,6 +31,8 @@ struct Session {
     output: mpsc::Sender<protocol::Frame>,
     heartbeat: Heartbeat,
     last: u64,
+    cancelled_through: u64,
+    replies: Arc<Replies>,
 }
 
 type Greeting = (String, Node);
@@ -69,10 +77,12 @@ impl Session {
             output,
             heartbeat: Heartbeat::default(),
             last: 0,
+            cancelled_through: 0,
+            replies: Arc::default(),
         }
     }
 
-    fn assign(&mut self, batch: protocol::Assignment, replies: &Replies) -> Result<Event> {
+    fn assign(&mut self, batch: protocol::Assignment) -> Result<Event> {
         let number = batch.lease;
         ensure!(number > self.last, "stale lease");
         let (work, ttl) = wire::decode_assignment(batch)?;
@@ -80,7 +90,7 @@ impl Session {
             .checked_add(ttl)
             .context("invalid deadline")?;
         self.last = number;
-        replies.register(Lease {
+        self.replies.register(Lease {
             number,
             deadline,
             work: work.clone(),
@@ -91,42 +101,37 @@ impl Session {
         })
     }
 
-    fn cancel(&mut self, through: u64, replies: &Replies) -> Result<Option<Event>> {
-        if through < self.last {
-            return Ok(None);
+    fn cancel(&mut self, through: u64) -> Option<Event> {
+        if through < self.last || through <= self.cancelled_through {
+            return None;
         }
         self.last = through;
-        replies.clear()?;
-        Ok(Some(Event::Assigned {
+        self.cancelled_through = through;
+        Some(Event::Assigned {
             items: Vec::new(),
             until: Instant::now().into_std(),
-        }))
+        })
     }
 
-    fn stats(&self, leader: &str, peer: protocol::Peer, replies: &Replies) -> Result<Event> {
+    fn stats(&self, leader: &str, peer: protocol::Peer) -> Result<Event> {
         let mut node = wire::node(peer)?;
         ensure!(node.id == leader, "coordinator ID changed");
-        node.job_active |= replies.earliest()?.is_some();
+        node.job_active |= self.replies.earliest()?.is_some();
         node.rtt_ms = self.heartbeat.rtt_ms();
         Ok(Event::Stats(node))
     }
 
-    fn receive(
-        &mut self,
-        leader: &str,
-        frame: protocol::Frame,
-        replies: &Replies,
-    ) -> Result<Option<Event>> {
+    fn receive(&mut self, leader: &str, frame: protocol::Frame) -> Result<Option<Event>> {
         match wire::payload(frame, &self.token)? {
-            Payload::Assign(batch) => return self.assign(batch, replies).map(Some),
-            Payload::Expire(number) => return replies.expire(number),
-            Payload::Cancel(through) => return self.cancel(through, replies),
-            Payload::Stats(peer) => return self.stats(leader, peer, replies).map(Some),
+            Payload::Assign(batch) => return self.assign(batch).map(Some),
+            Payload::Expire(number) => return self.replies.expire(number),
+            Payload::Cancel(through) => return Ok(self.cancel(through)),
+            Payload::Stats(peer) => return self.stats(leader, peer).map(Some),
             Payload::Ping(token) => self.heartbeat.respond(&self.output, token, |payload| {
                 wire::frame(&self.token, payload)
             })?,
             Payload::Pong(token) => self.heartbeat.pong(token)?,
-            Payload::Results(_) | Payload::Hello(_) | Payload::Decline(_) => {
+            Payload::Results(_) | Payload::Hello(_) | Payload::Decline(_) | Payload::Pull(_) => {
                 anyhow::bail!("unexpected coordinator message")
             }
         }
@@ -147,26 +152,30 @@ impl Session {
         }
     }
 
+    // The engine can only submit replies and pulls to a session it has observed.
+    // Dropping or replacing this outbox invalidates even queued event handles.
+    fn ready(&self, event: Event) -> Delivery {
+        Delivery::Worker(event, Arc::downgrade(&self.replies))
+    }
+
     async fn deliver(
         &mut self,
         engine: &Engine,
         leader: &str,
         frame: protocol::Frame,
     ) -> Result<()> {
-        let replies = &engine.shared.replies;
-        match self.receive(leader, frame, replies)? {
+        match self.receive(leader, frame)? {
             Some(stats @ Event::Stats(_)) => engine.measurements(stats),
-            Some(_) if engine.shared.blocked.load(Ordering::Acquire) => replies.clear()?,
-            Some(event) => {
-                let reset =
-                    matches!(&event, Event::Assigned { items: batch, .. } if batch.is_empty());
-                engine.events.send(event.into()).await?;
-                if reset {
-                    timeout(DEAD, fence(engine))
-                        .await
-                        .context(Disconnect::Timeout)??;
-                }
+            Some(_) if engine.shared.blocked.load(Ordering::Acquire) => self.replies.clear()?,
+            Some(event) if matches!(&event, Event::Assigned { items: batch, .. } if batch.is_empty()) =>
+            {
+                self.replies = Arc::default();
+                engine.events.send(self.ready(event)).await?;
+                timeout(DEAD, fence(engine))
+                    .await
+                    .context(Disconnect::Timeout)??;
             }
+            Some(event) => engine.events.send(event.into()).await?,
             None => (),
         }
         Ok(())
@@ -180,11 +189,16 @@ impl Session {
     ) -> Result<()> {
         let mut timers = Timers::new();
         loop {
-            let replies = &engine.shared.replies;
+            let replies = &self.replies;
             tokio::select! {
-                Some(next)=search.updates.recv()=>search.update(engine,leader,next).await?,
+                Some(next)=search.updates.recv()=>{
+                    search.update(engine, leader, next).await;
+                    if search.split {
+                        replies.clear()?;
+                    }
+                }
                 frame=self.input.next()=>self.deliver(engine,&leader.identity,frame.context(Disconnect::Closed)??).await?,
-                sent=replies.send_ready(&self.output,&self.token)=>sent?,
+                sent=replies.send_ready(&self.output,&self.token,self.cancelled_through)=>sent?,
                 expired=replies.expired()=>engine.events.send(expired?.into()).await?,
                 tick=timers.next()=>self.tick(tick,engine,|active|search.warn(active,Some(leader)))?,
             }
@@ -285,14 +299,10 @@ impl Search {
         self.warn(engine, connected);
     }
 
-    async fn update(&mut self, engine: &Engine, leader: &Leader, next: Vec<Leader>) -> Result<()> {
+    async fn update(&mut self, engine: &Engine, leader: &Leader, next: Vec<Leader>) {
         engine.versions(&next);
         self.leaders = next;
         self.refresh(engine, Some(leader)).await;
-        if self.split {
-            engine.shared.replies.clear()?;
-        }
-        Ok(())
     }
 
     fn failed(&mut self, engine: &Engine, reason: &'static str) {
@@ -328,11 +338,13 @@ impl Search {
             return;
         };
         self.join_failure = None;
-        let _ = engine.events.send(Event::Online(remote).into()).await;
+        let _ = engine
+            .events
+            .send(session.ready(Event::Online(remote)))
+            .await;
         let stopped = session.pump(engine, &leader, self).await;
-        let cleared = engine.shared.replies.clear();
         drop(session);
-        if let Err(error) = stopped.and(cleared) {
+        if let Err(error) = stopped {
             for event in Engine::offline(leader.identity, error.into()) {
                 let _ = engine.events.send(event.into()).await;
             }

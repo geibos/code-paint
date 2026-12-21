@@ -65,7 +65,7 @@ pub struct Profile {
 }
 
 /// Limit on independent batches outstanding for one session, including the active one.
-pub const WINDOW: usize = 2;
+pub const WINDOW: usize = 4;
 
 /// Unique identity within a coordinator session. The first work ID follows the batch
 /// through the executor and the ordered outcome list.
@@ -125,4 +125,8 @@ pub struct Node {
     pub inflight: u32,
     /// Whether the coordinator has a running job.
     pub job_active: bool,
+    /// Estimated computation time in the executor's local queue, including active work.
+    pub reserve_ms: u32,
+    /// Last known limiting stage reported by the coordinator.
+    pub wait_reason: crate::WaitReason,
 }
