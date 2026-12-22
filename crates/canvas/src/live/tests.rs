@@ -2,6 +2,8 @@ use super::{Conflict, Notify, conflict};
 use core::{future::pending, pin::pin, task::Poll};
 use futures_util::poll;
 
+mod transport;
+
 #[tokio::test]
 async fn stop_releases_a_conflict_already_waiting_for_its_body() {
     let stop = Notify::new();

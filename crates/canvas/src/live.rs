@@ -70,6 +70,10 @@ pub fn transport_failure(error: &anyhow::Error) -> Option<&'static str> {
     if http_status(error).is_some() {
         return None;
     }
+    classify_transport(error)
+}
+
+fn classify_transport(error: &anyhow::Error) -> Option<&'static str> {
     let mut category = None;
     for cause in error.chain() {
         if cause.is::<serde_json::Error>() {
@@ -80,6 +84,9 @@ pub fn transport_failure(error: &anyhow::Error) -> Option<&'static str> {
         }
         if let Some(protocol) = cause.downcast_ref::<hyper::Error>() {
             category = protocol_failure(protocol).or(category);
+        }
+        if let Some(stream) = cause.downcast_ref::<h2::Error>() {
+            return stream_failure(stream);
         }
         if let Some(socket) = cause.downcast_ref::<io::Error>() {
             return socket_failure(socket);
@@ -103,10 +110,28 @@ fn request_failure(request: &reqwest::Error) -> Option<&'static str> {
 fn protocol_failure(protocol: &hyper::Error) -> Option<&'static str> {
     if protocol.is_timeout() {
         Some("timeout")
-    } else if protocol.is_incomplete_message() || protocol.is_closed() {
+    } else if protocol.is_incomplete_message() || protocol.is_closed() || protocol.is_canceled() {
         Some("read")
     } else {
         None
+    }
+}
+
+fn stream_failure(stream: &h2::Error) -> Option<&'static str> {
+    if let Some(socket) = stream.get_io() {
+        return socket_failure(socket).or(Some("read"));
+    }
+    // Keep protocol errors and peer overload on the normal backoff path.
+    match stream.reason()? {
+        h2::Reason::REFUSED_STREAM => Some("h2 refused"),
+        h2::Reason::CANCEL | h2::Reason::NO_ERROR | h2::Reason::INTERNAL_ERROR => {
+            if stream.is_go_away() {
+                Some("h2 goaway")
+            } else {
+                Some("h2 reset")
+            }
+        }
+        _ => None,
     }
 }
 
