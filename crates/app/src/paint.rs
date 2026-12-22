@@ -1179,7 +1179,7 @@ impl Runtime {
         };
         if matches!(operation, Operation::Config | Operation::Board) {
             self.end_sync(&message);
-            if self.retry_disputed_read(error) {
+            if self.retry_background_read(error) {
                 return Ok(());
             }
         }
@@ -1196,14 +1196,18 @@ impl Runtime {
         self.backoff(message, retry_after(error))
     }
 
-    fn retry_disputed_read(&mut self, error: &Error) -> bool {
-        if self.view.phase != Phase::Running || canvas::transport_failure(error).is_none() {
-            return false;
-        }
-        if let Some(pipe) = &mut self.pipeline
-            && pipe.feed.retry_check()
+    fn retry_background_read(&mut self, error: &Error) -> bool {
+        if self.view.phase == Phase::Running
+            && let Some(reason) = canvas::transport_failure(error)
+            && reason != "protocol negotiation"
+            && let Some(pipe) = &mut self.pipeline
+            && let Some(delay) = pipe.feed.retry_background()
         {
             self.view.errors = self.view.errors.saturating_add(1);
+            self.event(format!(
+                "Background sync · retry in {}s · WS live",
+                delay.as_secs()
+            ));
             return true;
         }
         false
@@ -1248,7 +1252,7 @@ impl Runtime {
             || self
                 .pipeline
                 .as_ref()
-                .is_some_and(|pipe| pipe.feed.background_active())
+                .is_some_and(|pipe| pipe.feed.background_pending())
         {
             return Ok(());
         }

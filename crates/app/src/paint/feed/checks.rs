@@ -21,7 +21,6 @@ pub(super) struct Checks {
     covered: usize,
     first: Option<Instant>,
     unknown: usize,
-    retry: Option<Instant>,
 }
 
 impl Checks {
@@ -39,22 +38,10 @@ impl Checks {
     }
 
     pub(super) fn due(&self, job: &Job) -> bool {
-        if let Some(failure) = self.retry {
-            return failure.elapsed() >= COALESCE;
-        }
         !self.points.is_empty()
             && (self.points.len() >= BATCH
                 || job.only_deferred()
                 || self.first.is_some_and(|start| start.elapsed() >= COALESCE))
-    }
-
-    pub(super) fn retry(&mut self) -> bool {
-        if self.retry.is_some() {
-            return false;
-        }
-        self.covered = 0;
-        self.retry = Some(Instant::now());
-        true
     }
 
     pub(super) fn start(&mut self) {
@@ -82,7 +69,6 @@ impl Checks {
     }
 
     pub(super) fn finish(&mut self, job: &mut Job) {
-        self.retry = None;
         let retired = self.covered.min(BATCH);
         for point in self.points.drain(..retired) {
             match point {

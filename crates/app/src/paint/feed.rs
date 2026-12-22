@@ -61,6 +61,7 @@ enum State {
     Connecting(Instant),
     Sync(Trigger, Stage),
     Live(Instant),
+    Retry(Instant),
     Background(Touched, Option<Merge>),
     Terminal,
 }
@@ -125,6 +126,7 @@ pub(super) struct Feed {
     serial: u64,
     connection: &'static str,
     consecutive_reads: u8,
+    retry_delay: Duration,
     unobserved: Vec<Pixel>,
 }
 
@@ -173,6 +175,7 @@ impl Feed {
             serial: 0,
             connection: "barrier · connect",
             consecutive_reads: 0,
+            retry_delay: Duration::ZERO,
             unobserved: Vec::new(),
         }
     }
@@ -189,9 +192,13 @@ impl Feed {
         matches!(self.state, State::Background(..))
     }
 
+    pub(super) const fn background_pending(&self) -> bool {
+        self.background_active() || matches!(self.state, State::Retry(_))
+    }
+
     // A notification not inspected yet could be a reload, even behind a burst of pixels.
     pub(super) fn can_compute(&self) -> bool {
-        self.background_active() && self.stream.is_empty() && !self.stream.is_closed()
+        self.background_pending() && self.stream.is_empty() && !self.stream.is_closed()
     }
 
     #[cfg(test)]
@@ -215,17 +222,18 @@ impl Feed {
         true
     }
 
-    // Retry a failed selective read once without discarding the live WS
-    // stream. Validation, access, throttling and hard reloads use the usual gates.
-    pub(super) fn retry_check(&mut self) -> bool {
-        let Scope::Points(last_full) = self.scope else {
-            return false;
-        };
-        if !self.background_active() || self.stream.is_closed() || !self.checks.retry() {
-            return false;
+    // Keep the covered prefix quarantined: only a successful merge may return
+    // to Live and release it. The retry starts a fresh snapshot and WS edit set.
+    pub(super) fn retry_background(&mut self) -> Option<Duration> {
+        if !matches!(self.state, State::Background(_, None)) || self.stream.is_closed() {
+            return None;
         }
-        self.state = State::Live(last_full);
-        true
+        self.retry_delay = self
+            .retry_delay
+            .saturating_mul(2)
+            .clamp(Duration::from_secs(1), REFRESH_INTERVAL);
+        self.state = State::Retry(Instant::now());
+        Some(self.retry_delay)
     }
 
     pub(super) fn conflict(&mut self, index: usize) {
@@ -283,7 +291,8 @@ impl Feed {
             State::Sync(trigger, stage) => trigger.detail(stage),
             State::Background(_, None) => self.scope.labels(self.counts).0,
             State::Background(_, Some(_)) => self.scope.labels(self.counts).1,
-            State::Live(_) if !self.stream.is_empty() => "replay",
+            State::Live(_) | State::Retry(_) if !self.stream.is_empty() => "replay",
+            State::Retry(_) => "background: retry",
             State::Live(_) => "",
             State::Terminal => "stopped",
         }
@@ -295,8 +304,8 @@ impl Feed {
             State::Sync(Trigger::Reload, _) => "barrier · WS reload",
             State::Sync(Trigger::Reconnect, _) => "barrier · WS reconnect",
             State::Sync(Trigger::Overflow, _) => "barrier · replay overflow",
-            State::Live(_) if action == Action::Wait => "barrier · WS backlog",
-            State::Live(_) | State::Terminal => return None,
+            State::Live(_) | State::Retry(_) if action == Action::Wait => "barrier · WS backlog",
+            State::Live(_) | State::Retry(_) | State::Terminal => return None,
             State::Background(..) => match self.scope {
                 Scope::Timer => "background · periodic",
                 Scope::Review => "background · repair review",
@@ -339,7 +348,9 @@ impl Feed {
 
     pub(super) fn invalidate(&mut self) {
         match self.state {
-            State::Sync(..) | State::Live(_) | State::Background(..) => self.begin(Trigger::Reload),
+            State::Sync(..) | State::Live(_) | State::Retry(_) | State::Background(..) => {
+                self.begin(Trigger::Reload);
+            }
             State::Connecting(_) | State::Terminal => {}
         }
     }
@@ -357,7 +368,7 @@ impl Feed {
             }
             State::Terminal => return,
             State::Connecting(_) => Trigger::Connect,
-            State::Live(_) => Trigger::Reload,
+            State::Live(_) | State::Retry(_) => Trigger::Reload,
             State::Sync(trigger, _) => *trigger,
         };
         self.gate.suspend();
@@ -453,7 +464,10 @@ impl Feed {
                     self.buffered.push_back(pixel);
                 }
             }
-            State::Live(_) | State::Background(..) | State::Sync(_, Stage::Drain) => {
+            State::Live(_)
+            | State::Retry(_)
+            | State::Background(..)
+            | State::Sync(_, Stage::Drain) => {
                 job.observe(pixel);
             }
             State::Connecting(_) | State::Sync(_, Stage::Discard) | State::Terminal => {}
@@ -506,7 +520,8 @@ impl Feed {
             State::Sync(_, Stage::Replay) => self.finish_refresh(),
             State::Live(_) if self.checks.len() != 0 => Action::Ready,
             State::Live(started) => self.background_due(job, started),
-            State::Background(..) => Action::Ready,
+            State::Retry(since) if since.elapsed() >= self.retry_delay => self.start_background(),
+            State::Retry(_) | State::Background(..) => Action::Ready,
             State::Sync(trigger, Stage::Drain) => self.start_read(trigger, job),
             State::Connecting(_) | State::Sync(..) => Action::Wait,
             State::Terminal => Action::Disconnected,
@@ -514,16 +529,25 @@ impl Feed {
     }
 
     fn background_due(&mut self, job: &Job, last_full: Instant) -> Action {
-        self.scope = if self.review == Review::Requested {
+        if self.review == Review::Requested {
+            return self.start_background();
+        }
+        self.scope =
+            if (!job.complete() || job.watching()) && last_full.elapsed() >= REFRESH_INTERVAL {
+                Scope::Timer
+            } else if self.checks.due(job) {
+                Scope::Points(last_full)
+            } else {
+                return Action::Ready;
+            };
+        self.start_background()
+    }
+
+    fn start_background(&mut self) -> Action {
+        if self.review == Review::Requested {
             self.review = Review::Reading;
-            Scope::Review
-        } else if (!job.complete() || job.watching()) && last_full.elapsed() >= REFRESH_INTERVAL {
-            Scope::Timer
-        } else if self.checks.due(job) {
-            Scope::Points(last_full)
-        } else {
-            return Action::Ready;
-        };
+            self.scope = Scope::Review;
+        }
         self.serial = self.serial.wrapping_add(1);
         self.checks.start();
         self.counts = self.checks.counts();
@@ -541,6 +565,7 @@ impl Feed {
             self.review = Review::Complete;
         }
         self.consecutive_reads = 0;
+        self.retry_delay = Duration::ZERO;
         self.state = State::Live(if let Scope::Points(last_full) = self.scope {
             last_full
         } else {
@@ -563,6 +588,7 @@ impl Feed {
 
     fn finish_refresh(&mut self) -> Action {
         self.consecutive_reads = 0;
+        self.retry_delay = Duration::ZERO;
         self.refreshed = true;
         self.review = Review::Idle;
         self.state = State::Live(Instant::now());

@@ -221,6 +221,61 @@ fn timed_read(job: &mut Job) -> (Sender, Feed) {
     (sender, feed)
 }
 
+fn retry_due(feed: &mut Feed, delay: Duration) {
+    let super::State::Retry(since) = &mut feed.state else {
+        panic!("expected a pending background retry");
+    };
+    *since = since.checked_sub(delay).expect("age retry");
+}
+
+#[test]
+fn repeated_review_failures_preserve_conflicts_until_a_fresh_read() {
+    let mut job = job();
+    let (_sender, mut feed) = live(&mut job);
+    let _ = job.fetch(1);
+    conflict(&mut feed, &mut job, 0);
+    feed.review();
+    assert_eq!(feed.poll(&mut job), Action::Background);
+    for seconds in [1, 2, 4, 8, 16, 30, 30] {
+        let delay = Duration::from_secs(seconds);
+        assert_eq!(feed.retry_background(), Some(delay));
+        assert_eq!(feed.poll(&mut job), Action::Ready);
+        assert_eq!(feed.confirm_ready(&mut job), Action::Ready);
+        assert!(!feed.take_review() && job.fetch(1).is_empty());
+        retry_due(&mut feed, delay);
+        assert_eq!(feed.poll(&mut job), Action::Background);
+    }
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready);
+    assert_eq!(feed.confirm_ready(&mut job), Action::Ready);
+    assert!(feed.take_review());
+    assert_eq!(job.fetch(1), [0]);
+}
+
+#[test]
+fn retry_keeps_ws_live_and_tracks_edits_against_the_new_read_only() {
+    let mut job = job();
+    let (sender, mut feed) = timed_read(&mut job);
+    let delay = feed.retry_background().expect("retry");
+    sender.try_send(Update::Pixel(TARGET)).expect("edit");
+    assert_eq!(feed.poll(&mut job), Action::Ready);
+    assert_eq!(job.on_board(), 1);
+    retry_due(&mut feed, delay);
+    assert_eq!(feed.poll(&mut job), Action::Background);
+    feed.install(blank());
+    assert_eq!(feed.poll(&mut job), Action::Ready);
+    assert_eq!(
+        job.on_board(),
+        0,
+        "pre-retry edit cannot mask a newer snapshot"
+    );
+    feed.review();
+    assert_eq!(feed.poll(&mut job), Action::Background);
+    assert_eq!(feed.retry_background(), Some(Duration::from_secs(1)));
+    drop(sender);
+    assert_eq!(feed.poll(&mut job), Action::Disconnected);
+}
+
 #[tokio::test]
 async fn a_review_cannot_reuse_a_timer_started_before_it_was_requested() {
     let mut job = job();
