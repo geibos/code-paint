@@ -1,5 +1,5 @@
 use super::super::{Remote, classify, transport_failure};
-use crate::Attempt;
+use crate::{Attempt, Reply};
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{body::Body, http::Response};
 use core::{convert::Infallible, future::pending, iter::repeat_with, time::Duration};
@@ -38,7 +38,7 @@ async fn pair(protocol: &[u8]) -> Result<(Remote, Peer)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (tls, root) = identity(addr.ip().to_string(), protocol)?;
-    let builder = Client::builder().add_root_certificate(root);
+    let builder = || Client::builder().add_root_certificate(root.clone());
     let remote = Remote::new(
         format!("https://{addr}/api"),
         format!("wss://{addr}/api/ws"),
@@ -67,7 +67,7 @@ fn identity(host: String, protocol: &[u8]) -> Result<Identity> {
 }
 
 impl Peer {
-    async fn accept(self) -> Result<TlsStream<TcpStream>> {
+    async fn accept(&self) -> Result<TlsStream<TcpStream>> {
         let (stream, _) = self.listener.accept().await?;
         stream.set_nodelay(true)?;
         Ok(self.tls.accept(stream).await?)
@@ -165,15 +165,21 @@ async fn sibling_get(client: &Remote, received: &Notify) -> Result<model::Challe
     price
 }
 
-async fn mixed_requests(client: Remote, received: &Notify) -> Result<()> {
-    let challenge = client.challenge(POINT).await?;
-    let attempt = Attempt {
+const fn submission(challenge: model::Challenge) -> Attempt<'static> {
+    Attempt {
         pixel: POINT,
         challenge,
         nonce: 1,
         name: "test",
-    };
-    let (write, sibling) = tokio::join!(client.paint(attempt), sibling_get(&client, received));
+    }
+}
+
+async fn mixed_requests(client: Remote, received: &Notify) -> Result<()> {
+    let challenge = client.challenge(POINT).await?;
+    let (write, sibling) = tokio::join!(
+        client.paint(submission(challenge)),
+        sibling_get(&client, received)
+    );
     let error = write.err().context("reset POST counted as accepted")?;
     ensure!(
         transport_failure(&error) == Some("h2 reset"),
@@ -200,6 +206,56 @@ async fn negotiated_stream_limit_preserves_gets_across_a_post_reset() -> Result<
         .await??;
     }
     Ok(())
+}
+
+async fn stall_board(peer: Peer, stalled: &Notify) -> Result<()> {
+    let mut board = server::handshake(peer.accept().await?).await?;
+    let (request, mut reply) = board.accept().await.context("no board request")??;
+    ensure!(request.uri().path() == "/api/board", "expected RGB first");
+    let _unfinished = reply.send_response(Response::new(()), false)?;
+    // Do not drive the entire board connection, not merely its RGB stream.
+    stalled.notify_one();
+    let mut work = server::handshake(peer.accept().await?).await?;
+    let (_, price) = work.accept().await.context("blocked price")??;
+    quote(price)?;
+    let (post, mut receipt) = work.accept().await.context("blocked publication")??;
+    ensure!(post.method() == "POST", "expected publication");
+    let _end = receipt.send_response(Response::new(()), true)?;
+    let _extra = work
+        .accept()
+        .await
+        .context("work connection closed before receipt")??;
+    bail!("unexpected request after POST")
+}
+
+async fn paint_during_stall(client: &Remote, stalled: &Notify) -> Result<()> {
+    let mut colors = [[0; 3]];
+    let foreground = async {
+        stalled.notified().await;
+        let challenge = client.challenge(POINT).await?;
+        ensure!(
+            matches!(client.paint(submission(challenge)).await?, Reply::Accepted),
+            "lost POST"
+        );
+        Ok(())
+    };
+    tokio::select! {
+        _ = client.read_colors(&mut colors) => bail!("RGB ended before publication"),
+        outcome = foreground => outcome,
+    }
+}
+
+#[tokio::test]
+async fn stalled_rgb_connection_does_not_block_pricing_or_publication() -> Result<()> {
+    let (client, peer) = pair(b"h2").await?;
+    let stalled = Notify::new();
+    timeout(DEADLINE, async {
+        tokio::select! {
+            outcome = paint_during_stall(&client, &stalled) => outcome,
+            failure = stall_board(peer, &stalled) => failure,
+        }
+    })
+    .await?
 }
 
 async fn incomplete(peer: Peer) -> Result<reqwest::Response> {

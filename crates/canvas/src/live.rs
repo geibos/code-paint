@@ -193,6 +193,7 @@ pub fn retry_after(error: &anyhow::Error) -> Option<Duration> {
 
 pub(super) struct Remote {
     http: Client,
+    layers: Client,
     api: String,
     websocket: String,
     stop_diagnostics: Notify,
@@ -232,7 +233,7 @@ impl Remote {
         Self::new(
             "https://canvas.bandwidthyt.com/api".into(),
             "wss://canvas.bandwidthyt.com/api/ws".into(),
-            Client::builder(),
+            Client::builder,
         )
     }
 
@@ -256,7 +257,7 @@ impl Remote {
         Self::new(
             format!("http://{addr}/api"),
             format!("ws://{addr}/api/ws"),
-            Self::simulator_pool(),
+            Self::simulator_pool,
         )
     }
 
@@ -268,26 +269,31 @@ impl Remote {
             .pool_idle_timeout(Duration::from_secs(1))
     }
 
-    fn new(api: String, websocket: String, builder: ClientBuilder) -> Result<Self> {
-        let http = builder
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .retry(retry::never())
-            .connect_timeout(CONNECT)
-            .timeout(Duration::from_secs(20))
-            .gzip(true)
-            .build()?;
+    fn new(api: String, websocket: String, builder: impl Fn() -> ClientBuilder) -> Result<Self> {
         Ok(Self {
-            http,
+            http: Self::pool(builder())?,
+            // A missing TCP segment stalls every HTTP/2 stream on that socket.
+            // Keep bulk downloads off the connection warmed by GET config.
+            layers: Self::pool(builder())?,
             api,
             websocket,
             stop_diagnostics: Notify::new(),
         })
     }
 
-    async fn get(&self, path: &str) -> Result<Response> {
-        let response = self
-            .http
+    fn pool(builder: ClientBuilder) -> reqwest::Result<Client> {
+        builder
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .retry(retry::never())
+            .connect_timeout(CONNECT)
+            .timeout(Duration::from_secs(20))
+            .gzip(true)
+            .build()
+    }
+
+    async fn get(&self, pool: &Client, path: &str) -> Result<Response> {
+        let response = pool
             .get(format!("{}/{path}", self.api))
             .send()
             .await
@@ -306,8 +312,9 @@ impl Remote {
     }
 
     async fn settings(&self) -> Result<(Settings, usize)> {
-        let settings: Settings = serde_json::from_slice(&body(self.get("config").await?).await?)
-            .context("Invalid Canvas configuration")?;
+        let settings: Settings =
+            serde_json::from_slice(&body(self.get(&self.http, "config").await?).await?)
+                .context("Invalid Canvas configuration")?;
         settings.validate()?;
         let count = settings.pixel_count()?;
         Ok((settings, count))
@@ -323,7 +330,11 @@ impl Remote {
     }
 
     pub(super) async fn read_colors(&self, rgb: &mut [[u8; 3]]) -> Result<()> {
-        read_exact(self.get("board").await?, rgb.as_flattened_mut()).await
+        read_exact(
+            self.get(&self.layers, "board").await?,
+            rgb.as_flattened_mut(),
+        )
+        .await
     }
 
     pub(super) async fn snapshot(&self) -> Result<(Config, Board)> {
@@ -343,7 +354,7 @@ impl Remote {
     }
 
     async fn heat(&self, count: usize, base: u8) -> Result<Vec<u8>> {
-        let response = self.get("heat").await?;
+        let response = self.get(&self.layers, "heat").await?;
         let mut map = vec![0; count];
         read_exact(response, &mut map).await?;
         ensure!(
@@ -355,7 +366,10 @@ impl Remote {
 
     pub(super) async fn challenge(&self, pixel: Pixel) -> Result<Challenge> {
         let response = self
-            .get(&format!("challenge?x={}&y={}", pixel.x, pixel.y))
+            .get(
+                &self.http,
+                &format!("challenge?x={}&y={}", pixel.x, pixel.y),
+            )
             .await?;
         let Price { bits, kib, epoch } =
             serde_json::from_slice(&body(response).await?).context("Invalid Canvas challenge")?;
