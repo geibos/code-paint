@@ -5,11 +5,16 @@ use axum::{body::Body, http::Response};
 use core::{convert::Infallible, future::pending, iter::repeat_with, time::Duration};
 use futures_util::future::try_join_all;
 use h2::{Reason, RecvStream, server};
-use hyper::{body::Bytes, server::conn::http1, service::service_fn};
+use hyper::{
+    Request,
+    body::{Bytes, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
 use hyper_util::rt::TokioIo;
 use model::Pixel;
 use reqwest::{Certificate, Client};
-use std::sync::Arc;
+use std::{io::ErrorKind, sync::Arc};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Notify,
@@ -28,6 +33,10 @@ const POINT: Pixel = Pixel {
     rgb: [0; 3],
 };
 const DEADLINE: Duration = Duration::from_secs(5);
+const CONFIG: &str = concat!(
+    r#"{"width":32,"height":32,"base_bits":8,"pow_kib":1024,"#,
+    r#""ends_at":"2027-01-01T00:00:00Z","read_only":false}"#
+);
 
 struct Peer {
     listener: TcpListener,
@@ -76,19 +85,39 @@ impl Peer {
 
 async fn fallback(peer: Peer) -> Result<()> {
     let stream = peer.accept().await?;
-    let reply = service_fn(async |_| Ok::<_, Infallible>(Response::new(Body::from(PRICE))));
+    let reply = service_fn(async |request: Request<Incoming>| {
+        let payload = if request.uri().path() == "/api/config" {
+            CONFIG
+        } else {
+            PRICE
+        };
+        Ok::<_, Infallible>(Response::new(Body::from(payload)))
+    });
     http1::Builder::new()
         .serve_connection(TokioIo::new(stream), reply)
         .await?;
     Ok(())
 }
 
+async fn paint_http11(client: Remote) -> Result<()> {
+    let price = client.challenge(POINT).await?;
+    ensure!(price.bits == 8 && price.kib == 1024, "bad HTTP/1.1 price");
+    let receipt = client.paint(submission(price)).await?;
+    ensure!(
+        matches!(receipt, Reply::Accepted),
+        "missing HTTP/1.1 receipt"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn tls_with_only_http11_still_returns_a_price() -> Result<()> {
     let (client, peer) = pair(b"http/1.1").await?;
-    let read = async move { client.challenge(POINT).await };
-    let (price, ()) = timeout(DEADLINE, async { tokio::try_join!(read, fallback(peer)) }).await??;
-    ensure!(price.bits == 8 && price.kib == 1024, "bad HTTP/1.1 price");
+    let run = async move {
+        let _settings = client.settings().await?;
+        paint_http11(client).await
+    };
+    timeout(DEADLINE, async { tokio::try_join!(run, fallback(peer)) }).await??;
     Ok(())
 }
 
@@ -256,6 +285,127 @@ async fn stalled_rgb_connection_does_not_block_pricing_or_publication() -> Resul
         }
     })
     .await?
+}
+
+// Drain a real HTTP/2 connection before releasing the next wave of callers.
+async fn serve_once(peer: &Peer, payload: &'static str) -> Result<()> {
+    let mut session = server::handshake(peer.accept().await?).await?;
+    let (_, mut reply) = session.accept().await.context("missing request")??;
+    let mut stream = reply.send_response(Response::new(()), false)?;
+    stream.send_data(Bytes::from_static(payload.as_bytes()), true)?;
+    session.graceful_shutdown();
+    // The peer may close after the first GOAWAY, before our final frame.
+    match session.accept().await {
+        None => Ok(()),
+        Some(Ok(_)) => bail!("unexpected stream during drain"),
+        Some(Err(error))
+            if error
+                .get_io()
+                .is_some_and(|socket| socket.kind() == ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        Some(Err(error)) => Err(error.into()),
+    }
+}
+
+fn switch_to_http11(peer: &mut Peer) {
+    let mut config = peer.tls.config().as_ref().clone();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    peer.tls = TlsAcceptor::from(Arc::new(config));
+}
+
+#[tokio::test]
+async fn rejected_config_cannot_select_http2() -> Result<()> {
+    let (client, mut peer) = pair(b"h2").await?;
+    timeout(DEADLINE, async {
+        let (settings, served) = tokio::join!(client.settings(), serve_once(&peer, "{}"));
+        served?;
+        ensure!(settings.is_err(), "accepted invalid config");
+        switch_to_http11(&mut peer);
+        tokio::try_join!(paint_http11(client), fallback(peer))
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn alpn_refusal_reopens_negotiation_without_replaying_the_post() -> Result<()> {
+    let (client, mut peer) = pair(b"h2").await?;
+    timeout(DEADLINE, async {
+        let _config = tokio::try_join!(client.settings(), serve_once(&peer, CONFIG))?;
+        let (price, ()) = tokio::try_join!(client.challenge(POINT), serve_once(&peer, PRICE))?;
+        switch_to_http11(&mut peer);
+        let (post, tls) = tokio::join!(client.paint(submission(price)), peer.accept());
+        let error = post.err().context("refused POST succeeded")?;
+        ensure!(
+            tls.is_err() && transport_failure(&error) == Some("protocol negotiation"),
+            "expected ALPN refusal: {error:#}"
+        );
+        tokio::try_join!(paint_http11(client), fallback(peer))
+    })
+    .await??;
+    Ok(())
+}
+
+const PAIRS: usize = 32;
+
+async fn serve_burst(peer: &Peer) -> Result<()> {
+    let mut session = server::handshake(peer.accept().await?).await?;
+    for _ in 0..(2 * PAIRS) {
+        let (request, mut reply) = session.accept().await.context("missing stream")??;
+        if request.method() == "POST" {
+            let _done = reply.send_response(Response::new(()), true)?;
+        } else {
+            quote(reply)?;
+        }
+    }
+    let _extra = session
+        .accept()
+        .await
+        .context("disconnected during burst")??;
+    bail!("unexpected extra stream")
+}
+
+async fn burst(client: &Remote, price: model::Challenge) -> Result<()> {
+    let calls = repeat_with(async || {
+        let (quote, write) =
+            tokio::try_join!(client.challenge(POINT), client.paint(submission(price)),)?;
+        ensure!(
+            quote == price && matches!(write, Reply::Accepted),
+            "lost response"
+        );
+        Ok::<_, anyhow::Error>(())
+    });
+    let _completed = try_join_all(calls.take(PAIRS)).await?;
+    Ok(())
+}
+
+async fn reconnect(client: &Remote, peer: &Peer) -> Result<()> {
+    let _settings = tokio::try_join!(client.settings(), serve_once(peer, CONFIG))?;
+    let (price, ()) = tokio::try_join!(client.challenge(POINT), serve_once(peer, PRICE))?;
+    tokio::select! {
+        outcome = burst(client, price) => outcome,
+        failure = serve_burst(peer) => failure,
+    }
+}
+
+#[tokio::test]
+async fn one_handshake_for_concurrent_requests_after_goaway() -> Result<()> {
+    let (client, peer) = pair(b"h2").await?;
+    timeout(DEADLINE, reconnect(&client, &peer)).await??;
+    // Only one socket was accepted for the burst. Excess dials are queued here.
+    let listener = peer.listener.into_std()?;
+    let mut extra = 0_usize;
+    loop {
+        match listener.accept() {
+            Ok(_) => extra = extra.saturating_add(1),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    ensure!(extra == 0, "{extra} redundant connections");
+    Ok(())
 }
 
 async fn incomplete(peer: Peer) -> Result<reqwest::Response> {

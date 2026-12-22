@@ -5,10 +5,11 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use hex::FromHex;
 use model::{Board, Challenge, Pixel};
 use reqwest::{
-    Client, ClientBuilder, Response, StatusCode,
+    Client, ClientBuilder, Response, StatusCode, Version,
     header::{HeaderMap, RETRY_AFTER},
     redirect, retry,
 };
+use rustls::{AlertDescription, Error as TlsError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::ErrorKind::{
@@ -16,7 +17,14 @@ use std::io::ErrorKind::{
     HostUnreachable, NetworkDown, NetworkUnreachable, NotConnected, OutOfMemory, TimedOut,
     UnexpectedEof,
 };
-use std::{io, sync::Arc, time::SystemTime};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
+};
 use tokio::{
     sync::{Notify, mpsc},
     time::timeout,
@@ -70,7 +78,30 @@ pub fn transport_failure(error: &anyhow::Error) -> Option<&'static str> {
     if http_status(error).is_some() {
         return None;
     }
+    if protocol_refused(error) {
+        return Some("protocol negotiation");
+    }
     classify_transport(error)
+}
+
+fn protocol_refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|mut cause| {
+        // io::Error::source skips the wrapped error itself, including TLS alerts.
+        while let Some(inner) = cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+        {
+            cause = inner;
+        }
+        matches!(
+            cause.downcast_ref::<TlsError>(),
+            Some(TlsError::AlertReceived(
+                AlertDescription::NoApplicationProtocol
+            ))
+        ) || cause
+            .downcast_ref::<h2::Error>()
+            .is_some_and(|stream| stream.reason() == Some(h2::Reason::HTTP_1_1_REQUIRED))
+    })
 }
 
 fn classify_transport(error: &anyhow::Error) -> Option<&'static str> {
@@ -194,6 +225,8 @@ pub fn retry_after(error: &anyhow::Error) -> Option<Duration> {
 pub(super) struct Remote {
     http: Client,
     layers: Client,
+    multiplexed: Option<Client>,
+    negotiated_h2: AtomicBool,
     api: String,
     websocket: String,
     stop_diagnostics: Notify,
@@ -226,6 +259,19 @@ struct Submission<'request> {
     nonce: u64,
     #[serde(skip_serializing_if = "str::is_empty")]
     name: &'request str,
+}
+
+impl<'author> From<Attempt<'author>> for Submission<'author> {
+    fn from(attempt: Attempt<'author>) -> Self {
+        Self {
+            column: attempt.pixel.x,
+            row: attempt.pixel.y,
+            color: hex::encode(attempt.pixel.rgb),
+            epoch: hex::encode(attempt.challenge.epoch),
+            nonce: attempt.nonce,
+            name: attempt.name,
+        }
+    }
 }
 
 impl Remote {
@@ -273,8 +319,12 @@ impl Remote {
         Ok(Self {
             http: Self::pool(builder())?,
             // A missing TCP segment stalls every HTTP/2 stream on that socket.
-            // Keep bulk downloads off the connection warmed by GET config.
             layers: Self::pool(builder())?,
+            multiplexed: api
+                .starts_with("https://")
+                .then(|| Self::pool(builder().http2_prior_knowledge()))
+                .transpose()?,
+            negotiated_h2: AtomicBool::new(false),
             api,
             websocket,
             stop_diagnostics: Notify::new(),
@@ -290,6 +340,24 @@ impl Remote {
             .timeout(Duration::from_secs(20))
             .gzip(true)
             .build()
+    }
+
+    fn work_pool(&self) -> &Client {
+        // Hyper coalesces concurrent dials before TLS only in HTTP/2-only mode.
+        // The flag selects between immutable pools; it publishes no other state.
+        if self.negotiated_h2.load(Ordering::Relaxed)
+            && let Some(pool) = &self.multiplexed
+        {
+            return pool;
+        }
+        &self.http
+    }
+
+    fn work_error(&self, error: &anyhow::Error) {
+        if protocol_refused(error) {
+            // Re-negotiate on the next call, never replay the current POST.
+            self.negotiated_h2.store(false, Ordering::Relaxed);
+        }
     }
 
     async fn get(&self, pool: &Client, path: &str) -> Result<Response> {
@@ -312,11 +380,13 @@ impl Remote {
     }
 
     async fn settings(&self) -> Result<(Settings, usize)> {
-        let settings: Settings =
-            serde_json::from_slice(&body(self.get(&self.http, "config").await?).await?)
-                .context("Invalid Canvas configuration")?;
+        let response = self.get(&self.http, "config").await?;
+        let negotiated = response.version() == Version::HTTP_2;
+        let settings: Settings = serde_json::from_slice(&body(response).await?)
+            .context("Invalid Canvas configuration")?;
         settings.validate()?;
         let count = settings.pixel_count()?;
+        self.negotiated_h2.store(negotiated, Ordering::Relaxed);
         Ok((settings, count))
     }
 
@@ -367,10 +437,11 @@ impl Remote {
     pub(super) async fn challenge(&self, pixel: Pixel) -> Result<Challenge> {
         let response = self
             .get(
-                &self.http,
+                self.work_pool(),
                 &format!("challenge?x={}&y={}", pixel.x, pixel.y),
             )
-            .await?;
+            .await
+            .inspect_err(|error| self.work_error(error))?;
         let Price { bits, kib, epoch } =
             serde_json::from_slice(&body(response).await?).context("Invalid Canvas challenge")?;
         validate_work(bits, kib)?;
@@ -387,22 +458,17 @@ impl Remote {
 
     pub(super) async fn paint(&self, attempt: Attempt<'_>) -> Result<Reply> {
         validate_work(attempt.challenge.bits, attempt.challenge.kib)?;
-        let payload = Submission {
-            column: attempt.pixel.x,
-            row: attempt.pixel.y,
-            color: hex::encode(attempt.pixel.rgb),
-            epoch: hex::encode(attempt.challenge.epoch),
-            nonce: attempt.nonce,
-            name: attempt.name,
-        };
+        let payload = Submission::from(attempt);
         // Register before handoff: notify_waiters also reaches unpolled Notified futures.
         let stopped = self.stop_diagnostics.notified();
         let response = self
-            .http
+            .work_pool()
             .post(format!("{}/paint", self.api))
             .json(&payload)
             .send()
-            .await?;
+            .await
+            .map_err(anyhow::Error::from)
+            .inspect_err(|error| self.work_error(error))?;
         classify(response, stopped).await
     }
 
