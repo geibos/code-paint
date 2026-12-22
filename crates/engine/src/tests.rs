@@ -285,6 +285,27 @@ fn rejecting_one_batch_preserves_sibling_and_replacement() {
 }
 
 #[test]
+fn pass_paints_exclude_failed_attempts_and_restart_on_manual_retry() {
+    let mut canvas = board();
+    canvas.rgb.fill([0; 3]);
+    let mut job = Job::restore(checkpoint(), vec![Mark::Open; 2], &canvas).expect("job");
+    let mut view = Snapshot::default();
+    assert_eq!(job.fetch(2), [0, 1], "legacy first pass");
+    job.intent_logged(0);
+    job.transition(0, Mark::Accepted);
+    job.intent_logged(1);
+    job.transition(1, Mark::Unresolved);
+    job.report(&mut view);
+    let paints = view.pass_paints.expect("active pass");
+    assert_eq!((paints.initial, paints.rework), (1, 0), "one receipt");
+    job.retry();
+    job.report(&mut view);
+    let fresh = view.pass_paints.expect("retry pass");
+    assert_eq!((fresh.initial, fresh.rework), (0, 0), "reset");
+    assert_eq!(view.accepted, 1, "original receipt retained");
+}
+
+#[test]
 fn logged_intent_skips_duplicate_journal_and_tracks_pending_receipt() {
     let (mut job, reply) = active_lease();
     let proof = candidate(&mut job, "one", reply).expect("candidate");

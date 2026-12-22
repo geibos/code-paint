@@ -329,7 +329,7 @@ fn panel_block(area: Rect, number: usize, snapshot: &Snapshot, focus: usize) -> 
     let border = if number == focus { color } else { RULE };
     let base = panel(name, color, border);
     match number {
-        1 if snapshot.coordinator => flow::limit(base, snapshot.queues.reason),
+        1 if snapshot.coordinator => flow::job(base, area, snapshot),
         2 | 5 => timeline(base),
         3 if snapshot.coordinator => flow::strip(base, area, &snapshot.queues),
         _ => base,

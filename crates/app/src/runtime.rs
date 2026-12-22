@@ -6,7 +6,7 @@ use crate::{
     control::{describe, destination},
     executor::{Completion, Executor},
     network::{Flights, MAX_BATCH},
-    paint::{Journal, Pipeline},
+    paint::{Journal, Pipeline, WindowLimits},
     power::{self, Inhibitor},
     prepare::{Edit, Prepared},
 };
@@ -69,6 +69,7 @@ pub(crate) struct Runtime {
     pub recovering: bool,
     pub recovered_generation: Option<u64>,
     pub next_sync: Option<&'static str>,
+    pub rotation_limits: Option<WindowLimits>,
     pub pending_resume: Option<Phase>,
     pub edit: Option<Edit>,
     pub next_node: usize,
@@ -142,6 +143,7 @@ impl Runtime {
             recovering: false,
             recovered_generation: None,
             next_sync: None,
+            rotation_limits: None,
             pending_resume: None,
             edit: None,
             next_node: 0,
@@ -362,12 +364,19 @@ impl Runtime {
         }
     }
 
-    fn publish(&mut self, sender: &watch::Sender<Snapshot>) {
+    fn report_job(&mut self) {
         if self.view.phase != Phase::Ready
             && let Some(job) = &self.job
         {
             job.report(&mut self.view);
+            if let Some(pipe) = &self.pipeline {
+                pipe.report_retries(&mut self.view);
+            }
         }
+    }
+
+    fn publish(&mut self, sender: &watch::Sender<Snapshot>) {
+        self.report_job();
         if let Some(since) = self.active_since {
             self.view.elapsed = since.elapsed().as_secs_f64();
         }

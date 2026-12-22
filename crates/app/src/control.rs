@@ -208,6 +208,8 @@ impl Runtime {
         self.view.images.clear();
         self.view.locked_author.clear();
         self.view.job.clear();
+        self.view.pass_paints = None;
+        self.view.unpriced = model::PaintLanes::default();
         self.view.generation = 0;
         self.job = None;
         self.pipeline = None;
@@ -282,12 +284,6 @@ impl Runtime {
         if !self.recovering {
             self.recovered_generation = None;
             self.reset_counters()?;
-            if !self.view.dry_run {
-                self.pipeline
-                    .as_mut()
-                    .context("Missing Canvas connection")?
-                    .start_live_http();
-            }
         }
         self.flush()?;
         let saved = self.job.as_ref().context("No job prepared")?.saved();
@@ -295,6 +291,7 @@ impl Runtime {
         self.view.saved_destination = destination(saved);
         self.view.locked_author.clone_from(&saved.author);
         self.mark_running();
+        self.start_live_http()?;
         self.begin_sync();
         Ok(())
     }

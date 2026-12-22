@@ -54,6 +54,8 @@ pub struct Solution {
     pub work: Work,
     /// Candidate returned by the assigned node.
     pub nonce: u64,
+    /// Coordinator-assigned route, retained even if the journal fails mid-flight.
+    pub lane: model::PaintLane,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -63,6 +65,15 @@ enum Route {
     First,
     Rework,
     Restored,
+}
+
+impl Route {
+    const fn lane(self) -> model::PaintLane {
+        match self {
+            Self::Rework | Self::Restored => model::PaintLane::Rework,
+            Self::First | Self::Dormant => model::PaintLane::Initial,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -157,9 +168,9 @@ impl Point {
 
 /// One coordinator's state, independent of HTTP and the worker transport.
 pub struct Job {
+    points: Vec<Point>,
     saved: Checkpoint,
     campaign: Campaign,
-    points: Vec<Point>,
     positions: Placement,
     generation: u64,
     fetch_queue: VecDeque<usize>,
@@ -169,6 +180,7 @@ pub struct Job {
     leased: BTreeMap<BatchKey, Lease>,
     next_id: u64,
     changes: Vec<Change>,
+    paints: model::PaintLanes,
     accepted: usize,
     matched: usize,
     on_board: usize,
@@ -226,11 +238,10 @@ impl Job {
     }
 
     fn empty(saved: Checkpoint, positions: Placement) -> Self {
-        let capacity = saved.pixels.len();
         Self {
+            points: Vec::with_capacity(saved.pixels.len()),
             saved,
             campaign: Campaign::default(),
-            points: Vec::with_capacity(capacity),
             positions,
             generation: rand::random(),
             fetch_queue: VecDeque::new(),
@@ -240,6 +251,7 @@ impl Job {
             leased: BTreeMap::new(),
             next_id: 0,
             changes: Vec::new(),
+            paints: model::PaintLanes::default(),
             accepted: 0,
             matched: 0,
             on_board: 0,
@@ -294,6 +306,11 @@ impl Job {
     #[must_use]
     pub fn pixel(&self, index: usize) -> Option<Pixel> {
         self.saved.pixels.get(index).copied()
+    }
+    /// Current route of a target awaiting pricing or publication.
+    #[must_use]
+    pub fn paint_lane(&self, index: usize) -> Option<model::PaintLane> {
+        self.points.get(index).map(|point| point.route.lane())
     }
     /// Confirmed responses, including subsequent corrections during this run.
     #[must_use]
@@ -369,12 +386,23 @@ impl Job {
     const fn passed(&self) -> usize {
         self.matched.saturating_add(self.accepted)
     }
+    /// Carry forward observed receipts when reconnecting within an active pass.
+    /// They cannot be reconstructed from the last mark of each pixel.
+    pub const fn continue_pass(&mut self, paints: model::PaintLanes) {
+        self.paints = paints;
+    }
+
     /// Copy only counters needed by the terminal.
     pub fn report(&self, view: &mut Snapshot) {
         view.total = self.points.len();
         view.passed = self.passed();
         view.matched = self.matched;
         view.accepted = self.accepted();
+        view.pass_paints = Some(self.paints);
+        view.unpriced = model::PaintLanes {
+            initial: self.fetch_queue.len(),
+            rework: self.campaign.unpriced(),
+        };
         view.generation = self.generation;
         self.campaign.report(&mut view.images);
         view.on_board = self.on_board;
@@ -643,7 +671,12 @@ impl Job {
         if let Some(nonce) = reply.nonce
             && (work.start..work.start.saturating_add(u64::from(work.attempts))).contains(&nonce)
         {
-            return Some(Solution { index, work, nonce });
+            return Some(Solution {
+                index,
+                work,
+                nonce,
+                lane: self.paint_lane(index)?,
+            });
         }
         self.finish_slice(portion, reply);
         None
@@ -723,15 +756,19 @@ impl Job {
         let Some(point) = self.points.get_mut(index) else {
             return;
         };
+        // A terminal mark retires the route. Checkpoint replay bypasses transition.
+        let route = point.route;
         let current = point.load(next);
         let record = if current == Mark::Open {
             point.budget()
         } else {
             current
         };
-        if self.update_mark(index, current)
-            || matches!(record, Mark::Budget { .. } | Mark::Rework { .. })
-        {
+        let changed = self.update_mark(index, current);
+        if changed && current == Mark::Accepted {
+            self.paints.record(route.lane());
+        }
+        if changed || matches!(record, Mark::Budget { .. } | Mark::Rework { .. }) {
             self.changes.push((index, record));
         }
     }
@@ -811,6 +848,7 @@ impl Job {
     pub fn retry(&mut self) {
         self.exhausted_slices.clear();
         self.generation = rand::random();
+        self.paints = model::PaintLanes::default();
         self.next_id = 0;
         for index in 0..self.points.len() {
             let Some(point) = self

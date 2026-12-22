@@ -595,7 +595,12 @@ impl Runtime {
             .inspect_err(|_| self.abort_preview())
     }
 
-    fn install_job(&mut self, (job, client): Launch) -> Result<()> {
+    fn install_job(&mut self, (mut job, client): Launch) -> Result<()> {
+        if self.recovering
+            && let Some(counts) = self.view.pass_paints
+        {
+            job.continue_pass(counts);
+        }
         self.recovered_generation = self.recovering.then(|| job.generation());
         self.preview_origin = None;
         self.view.preview = None;
@@ -627,6 +632,11 @@ mod tests {
         app.preparation_done(joined.context("missing preparation")??)
     }
 
+    const BEFORE_RECONNECT: model::PaintLanes = model::PaintLanes {
+        initial: 1,
+        rework: 4,
+    };
+
     async fn recovered_pass() -> Result<Runtime> {
         let mut app = Runtime::isolated(Store::open(Path::new(":memory:"))?)?;
         let (config, board) = Client::dry().snapshot().await?;
@@ -638,6 +648,7 @@ mod tests {
         saved.board_size = (board.width, board.height);
         app.store.idle()?.replace(&saved, false)?;
         app.store.idle()?.record(&[(0, Mark::Accepted)])?;
+        app.view.pass_paints = Some(BEFORE_RECONNECT);
         app.view.phase = Phase::Paused;
         app.view.resumable = true;
         app.recovering = true;
@@ -701,6 +712,19 @@ mod tests {
         ensure!(
             app.store.idle()?.unfinished()?,
             "cancel dropped the checkpoint"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_pass_receipts_without_recounting_saved_marks() -> Result<()> {
+        let mut app = recovered_pass().await?;
+        let job = app.job.as_ref().context("recovered job")?;
+        job.report(&mut app.view);
+        let counts = app.view.pass_paints.context("paint counters")?;
+        ensure!(
+            counts.initial == 1 && counts.rework == 4,
+            "recovery changed pass totals"
         );
         Ok(())
     }

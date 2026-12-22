@@ -1,6 +1,7 @@
 //! Both windows require unmet demand and HTTP service time, not just delayed
 //! processing of completed requests. A POST only counts when Canvas accepts it.
 use super::{PROGRESS_WATERMARK, Pipeline, Runtime, VERIFIED_LIMIT};
+use decision::{Decision, Reason};
 use engine::{HttpOutcome, Job};
 use num_traits::ToPrimitive as _;
 use std::{
@@ -8,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod decision;
 #[cfg(test)]
 mod tests;
 
@@ -28,7 +30,7 @@ struct Interval {
     occupied: Duration,
     service: Duration,
     count: u32,
-    failed: bool,
+    refusal: Option<Reason>,
 }
 
 #[derive(Clone, Copy)]
@@ -76,7 +78,11 @@ impl HttpWindow {
     }
 
     pub(super) fn start_live(&mut self) {
-        self.limit = LIVE_START.clamp(self.floor, self.ceiling);
+        self.restore(LIVE_START);
+    }
+
+    pub(super) fn restore(&mut self, limit: usize) {
+        self.limit = limit.clamp(self.floor, self.ceiling);
     }
 
     pub(super) const fn limit(&self) -> usize {
@@ -88,9 +94,15 @@ impl HttpWindow {
     }
 
     pub(super) fn completed(&mut self, end: Instant, duration: Duration, outcome: HttpOutcome) {
-        if outcome != HttpOutcome::Success {
-            self.rejected();
-            return;
+        match outcome {
+            HttpOutcome::Success => {}
+            // Recovery handles transport faults once it knows whether this
+            // was an orderly shutdown. Neither case is an HTTP refusal.
+            HttpOutcome::Failed | HttpOutcome::Status(409) => return,
+            HttpOutcome::Status(code) => {
+                self.interval.refusal = Some(Reason::Status(code));
+                return;
+            }
         }
         if end <= self.since {
             return;
@@ -103,26 +115,30 @@ impl HttpWindow {
         self.interval.count = self.interval.count.saturating_add(1);
     }
 
-    pub(super) const fn rejected(&mut self) {
-        self.interval.failed = true;
+    pub(super) const fn downstream_refused(&mut self, code: u16) {
+        self.interval.refusal = Some(Reason::Downstream(code));
     }
 
-    pub(super) fn transport_fault(&mut self, now: Instant) {
-        // Consume the rejection recorded by completed() before the next
-        // adjustment or sync can charge it a second time.
+    pub(super) fn rotate(&mut self, now: Instant) {
+        // A partial sample spanning a reconnect is not a capacity probe.
+        // Preserve a real refusal that arrived in the same batch.
+        self.interval.refusal = self.restart(now).refusal;
+        self.quiet = 0;
+    }
+
+    pub(super) fn transport_fault(&mut self, now: Instant, cause: &'static str) -> Decision {
         let _ = self.restart(now);
-        self.back_off(now);
+        self.back_off(now, Reason::Transport(cause))
     }
 
-    pub(super) fn suspend(&mut self) {
+    pub(super) fn suspend(&mut self) -> Decision {
         let now = Instant::now();
-        if self.restart(now).failed {
-            self.back_off(now);
-        }
+        let refusal = self.restart(now).refusal;
         // Discard partial demand, not the reference for an unfinished probe.
         self.pressure = 0.0;
         self.demand = Demand::Satisfied;
         self.quiet = 0;
+        refusal.map_or(Decision::Hold, |cause| self.back_off(now, cause))
     }
 
     fn restart(&mut self, now: Instant) -> Interval {
@@ -132,18 +148,20 @@ impl HttpWindow {
         mem::take(&mut self.interval)
     }
 
-    fn back_off(&mut self, now: Instant) {
+    fn back_off(&mut self, now: Instant, cause: Reason) -> Decision {
         // A batch of in-flight requests can fail together, even across a sync.
         if self
             .last_fault_cut
             .is_none_or(|last| now.saturating_duration_since(last) >= INTERVAL)
         {
             self.last_fault_cut = Some(now);
-            self.shrink();
+            self.shrink(cause)
+        } else {
+            Decision::Hold
         }
     }
 
-    fn observe(&mut self, now: Instant, demand: Demand) {
+    fn observe(&mut self, now: Instant, demand: Demand) -> Decision {
         if self.demand == Demand::Starved {
             let delta = now.saturating_duration_since(self.last);
             self.interval.starved = self.interval.starved.saturating_add(delta);
@@ -152,11 +170,13 @@ impl HttpWindow {
         self.demand = demand;
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed >= self.check_after {
-            self.adjust(now, elapsed);
+            self.adjust(now, elapsed)
+        } else {
+            Decision::Hold
         }
     }
 
-    fn adjust(&mut self, now: Instant, elapsed: Duration) {
+    fn adjust(&mut self, now: Instant, elapsed: Duration) -> Decision {
         let seconds = elapsed.as_secs_f64();
         self.pressure = self.interval.starved.as_secs_f64() / seconds;
         let slots = self.limit.to_f64().unwrap_or_default();
@@ -165,70 +185,85 @@ impl HttpWindow {
         // Keep the same origin across slow replies. Short reset intervals
         // otherwise discard both partial windows and most of their service.
         let sparse = count < slots || seconds * count < 3.0 * occupied;
-        if self.starved() && sparse && !self.interval.failed && elapsed < Duration::from_secs(20) {
+        if let Some(cause) = self.interval.refusal {
+            let _ = self.restart(now);
+            return self.back_off(now, cause);
+        }
+        if self.starved() && sparse {
+            return self.wait_for_sample(now, elapsed);
+        }
+        let sample = self.restart(now).sample(self.limit, count / seconds);
+        self.evaluate(sample, occupied / seconds, slots)
+    }
+
+    fn wait_for_sample(&mut self, now: Instant, elapsed: Duration) -> Decision {
+        if elapsed < Duration::from_secs(20) {
             self.check_after = elapsed.saturating_add(INTERVAL);
-            return;
+            return Decision::Hold;
         }
-        let interval = self.restart(now);
-        if interval.failed {
-            self.back_off(now);
-        } else if self.starved() && sparse {
-            self.shrink();
-        } else {
-            let sample = interval.sample(self.limit, count / seconds);
-            self.evaluate(sample, occupied / seconds, slots);
-        }
+        let _ = self.restart(now);
+        self.shrink(Reason::Sparse)
     }
 
     const fn starved(&self) -> bool {
         self.pressure >= 0.25
     }
 
-    fn evaluate(&mut self, sample: Baseline, busy: f64, slots: f64) {
+    fn evaluate(&mut self, sample: Baseline, busy: f64, slots: f64) -> Decision {
         self.cooldown = self.cooldown.saturating_sub(1);
         if self.starved() {
-            self.probe(sample, busy, slots);
-        } else if busy < slots * 0.25 {
-            self.idle();
+            return self.probe(sample, busy, slots);
+        }
+        if busy < slots * 0.25 {
+            self.quiet = self.quiet.saturating_add(1);
+            if self.quiet >= 5 && self.limit > self.floor {
+                return self.shrink(Reason::Idle);
+            }
         } else {
             self.quiet = 0;
         }
+        Decision::Hold
     }
 
-    fn idle(&mut self) {
-        self.quiet = self.quiet.saturating_add(1);
-        if self.quiet >= 5 && self.limit > self.floor {
-            self.shrink();
-        }
-    }
-
-    fn probe(&mut self, sample: Baseline, busy: f64, slots: f64) {
+    fn probe(&mut self, sample: Baseline, busy: f64, slots: f64) -> Decision {
         self.quiet = 0;
         if let Some(old) = self.baseline {
             if sample.rate < old.rate * 1.1 {
-                self.shrink();
-                return;
+                return self.shrink(Reason::NoGain(old.rate, sample.rate));
             }
             // At +50% mean latency, hold the probe against its original
             // baseline. A transient burst must not validate the next doubling.
             if sample.latency.saturating_mul(2) >= old.latency.saturating_mul(3) {
-                return;
+                return Decision::Hold;
             }
             self.baseline = None;
         }
         if busy >= slots * 0.65 && self.limit < self.ceiling && self.cooldown == 0 {
             self.baseline = Some(sample);
-            self.limit = self.limit.saturating_mul(2).min(self.ceiling);
+            return self.resize(
+                self.limit.saturating_mul(2).min(self.ceiling),
+                Reason::Saturated,
+            );
         }
+        Decision::Hold
     }
 
-    fn shrink(&mut self) {
-        self.limit = self
+    fn shrink(&mut self, cause: Reason) -> Decision {
+        let target = self
             .baseline
             .take()
             .map_or_else(|| self.limit.div_ceil(2).max(self.floor), |old| old.limit);
         self.quiet = 0;
         self.cooldown = COOLDOWN;
+        self.resize(target, cause)
+    }
+
+    const fn resize(&mut self, target: usize, cause: Reason) -> Decision {
+        if self.limit == target {
+            return Decision::Hold;
+        }
+        let previous = mem::replace(&mut self.limit, target);
+        Decision::Changed(previous, target, cause)
     }
 }
 
@@ -253,8 +288,10 @@ pub(super) fn observe(app: &mut Runtime) {
     let posts = Demand::from(pipe.post_backlog());
     if let Some(active) = &mut app.pipeline {
         let now = Instant::now();
-        active.window.observe(now, prices);
-        active.posts.observe(now, posts);
+        let price = active.window.observe(now, prices);
+        let post = active.posts.observe(now, posts);
+        price.record(app, "GET price");
+        post.record(app, "POST");
     }
 }
 

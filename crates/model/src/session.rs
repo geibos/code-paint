@@ -104,8 +104,14 @@ pub struct Snapshot {
     pub passed: usize,
     /// Targets skipped because the color already matched.
     pub matched: usize,
-    /// Confirmed writes, including reconciled submissions.
+    /// Confirmed writes, including receipts retained in the checkpoint.
     pub accepted: usize,
+    /// Successful writes this pass, unavailable from checkpoint marks alone.
+    #[serde(skip)]
+    pub pass_paints: Option<crate::PaintLanes>,
+    /// Targets awaiting pricing admission, excluding in-flight requests.
+    #[serde(skip)]
+    pub unpriced: crate::PaintLanes,
     /// Targets matching the latest local copy of the canvas.
     pub on_board: usize,
     /// Targets left unresolved for manual retry.

@@ -1,7 +1,9 @@
 use super::{acknowledge, live_pair, pending_pair, start_quote, submission};
-use crate::paint::{Feed, Pipeline, Runtime};
+use crate::paint::{Feed, Pipeline, Receipt, Runtime, Timed, WindowLimits, recovery::Interruption};
 use anyhow::{Context as _, Result, ensure};
 use canvas::{Client, Reply, Update};
+use core::future::ready;
+use engine::Operation;
 use model::{Action, PaintMode, Phase, Request};
 use std::{
     io,
@@ -59,6 +61,92 @@ fn retry(app: &mut Runtime) -> Result<()> {
     ensure!(pipe.retry_price(job, None, later), "lost GET");
     ensure!(pipe.pricing == 1, "expected one retried GET");
     ensure!(!pipe.retry_price(job, None, later), "duplicate retry");
+    Ok(())
+}
+
+fn unpriced(app: &mut Runtime) -> Result<model::PaintLanes> {
+    app.job.as_ref().context("job")?.report(&mut app.view);
+    app.pipeline
+        .as_ref()
+        .context("pipeline")?
+        .report_retries(&mut app.view);
+    Ok(app.view.unpriced)
+}
+
+#[tokio::test]
+async fn repeated_rotations_keep_limits_across_automatic_recovery() -> Result<()> {
+    let (mut app, _sender) = live_pair()?;
+    app.view.dry_run = false;
+    app.start_live_http()?;
+    let before = limits(&app)?;
+    app.interrupted(Operation::Pricing, 0, Interruption::Rotation)?;
+    ensure!(unpriced(&mut app)?.initial == 1, "lost delayed GET");
+    retry(&mut app)?;
+    ensure!(unpriced(&mut app)?.initial == 0, "duplicate delayed GET");
+    app.interrupted(Operation::Pricing, 0, Interruption::Rotation)?;
+    ensure!(app.view.phase == Phase::Paused, "unbounded GET retries");
+    app.pipeline = Some(Pipeline::new(Client::dry()));
+    app.recovering = true;
+    app.start_live_http()?;
+    ensure!(limits(&app)? == before, "rotation reset the limits");
+    Ok(())
+}
+
+fn limits(app: &Runtime) -> Result<WindowLimits> {
+    let http = super::http::slots(app)?;
+    Ok((http.pricing.slots.limit, http.publish.slots.limit))
+}
+
+#[tokio::test]
+async fn normal_rotation_retries_get_but_quarantines_post_without_shrinking() -> Result<()> {
+    let (mut app, _sender) = live_pair()?;
+    app.view.dry_run = false;
+    app.start_live_http()?;
+    let before = limits(&app)?;
+    app.job
+        .as_mut()
+        .context("job")?
+        .transition(1, Mark::Pending);
+    app.interrupted(Operation::Pricing, 0, Interruption::Rotation)?;
+    app.interrupted(Operation::Publish, 1, Interruption::Rotation)?;
+    let pipe = app.pipeline.as_mut().context("pipeline")?;
+    ensure!(
+        pipe.feed.unknown() == 1 && pipe.writes.is_empty(),
+        "POST needs a snapshot"
+    );
+    pipe.feed.invalidate();
+    app.synchronize()?;
+    ensure!(limits(&app)? == before, "GOAWAY changed admission limits");
+    retry(&mut app)
+}
+
+#[tokio::test]
+async fn lost_posts_only_cut_their_own_window_once_and_log_the_reason() -> Result<()> {
+    let mut app = pending_pair()?;
+    app.view.dry_run = false;
+    app.start_live_http()?;
+    for index in 0..2 {
+        let error = io::Error::from(io::ErrorKind::ConnectionReset);
+        let call = Timed::measure(Instant::now(), ready(Err(error.into()))).await;
+        app.record_receipt(Receipt::Sent(submission(&app, index)?, call))?;
+    }
+    let pipe = app.pipeline.as_mut().context("active")?;
+    pipe.window.suspend().record(&mut app, "GET price");
+    check_fault_log(&app)
+}
+
+fn check_fault_log(app: &Runtime) -> Result<()> {
+    let mut changes = app
+        .view
+        .logs
+        .iter()
+        .filter(|line| line.contains("slots ") && line.contains('→'));
+    let event = changes.next().context("missing change")?;
+    ensure!(
+        event.contains("POST slots 256→128 · transport · reset"),
+        "wrong change"
+    );
+    ensure!(changes.next().is_none(), "duplicate or GET penalty");
     Ok(())
 }
 

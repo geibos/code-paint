@@ -87,7 +87,27 @@ fn occupancy((name, stage): Counter, display: Display) -> Span<'static> {
     }
 }
 
-pub(super) fn limit(block: Block<'static>, wait: WaitReason) -> Block<'static> {
+pub(super) fn job(block: Block<'static>, area: Rect, snapshot: &Snapshot) -> Block<'static> {
+    let bordered = limit(block, snapshot.queues.reason);
+    let Some(model::PaintLanes { initial, rework }) = snapshot.pass_paints else {
+        return bordered;
+    };
+    if snapshot.phase == model::Phase::Idle {
+        return bordered;
+    }
+    let required = " Pass OK: Initial 0  Rework 0 "
+        .len()
+        .saturating_add(extra_digits(initial))
+        .saturating_add(extra_digits(rework));
+    let caption = if required <= usize::from(area.width.saturating_sub(2)) {
+        format!(" Pass OK: Initial {initial}  Rework {rework} ")
+    } else {
+        format!(" Pass OK: I {initial}  R {rework} ")
+    };
+    bordered.title_bottom(caption.fg(super::MINT))
+}
+
+fn limit(block: Block<'static>, wait: WaitReason) -> Block<'static> {
     let Some(cause) = reason(wait) else {
         return block;
     };
@@ -97,15 +117,18 @@ pub(super) fn limit(block: Block<'static>, wait: WaitReason) -> Block<'static> {
     block.title(title)
 }
 
+fn extra_digits(count: usize) -> usize {
+    usize::try_from(count.checked_ilog10().unwrap_or(0)).unwrap_or(0)
+}
+
 fn strip_width(counters: &[Counter]) -> usize {
-    let digits = |count: usize| usize::try_from(count.checked_ilog10().unwrap_or(0)).unwrap_or(0);
     counters.iter().fold(1, |width, (name, stage)| {
         // Leading space, label, space, first digits of each number and slash.
         width
             .saturating_add(name.len())
             .saturating_add(5)
-            .saturating_add(digits(stage.used))
-            .saturating_add(digits(stage.limit))
+            .saturating_add(extra_digits(stage.used))
+            .saturating_add(extra_digits(stage.limit))
     })
 }
 
@@ -148,6 +171,14 @@ fn local_summary(node: &Node) -> Line<'static> {
     ])
 }
 
+fn queue_title(snapshot: &Snapshot) -> Line<'static> {
+    if snapshot.phase != model::Phase::Running || snapshot.pass_paints.is_none() {
+        return Line::from("Queues · pixels");
+    }
+    let model::PaintLanes { initial, rework } = snapshot.unpriced;
+    Line::from(format!("Queues · px  Unpriced I:{initial} R:{rework}"))
+}
+
 pub(super) fn queues(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     if let Some(local) = snapshot.nodes.first()
         && local.connected
@@ -158,7 +189,7 @@ pub(super) fn queues(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     if snapshot.queues == Queues::default() {
         return;
     }
-    line(frame, row(area, 1), "Queues · pixels", IRIS);
+    line(frame, row(area, 1), queue_title(snapshot), IRIS);
     let cells = stages(&snapshot.queues);
     let (pairs, _) = cells.as_chunks::<2>();
     let rows = pairs

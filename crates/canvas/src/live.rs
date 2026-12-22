@@ -71,6 +71,16 @@ pub fn http_status(error: &anyhow::Error) -> Option<u16> {
     })
 }
 
+/// True only for an HTTP/2 `GOAWAY` with `NO_ERROR`, not a reset or cancellation.
+/// This says nothing about whether a paint was committed.
+#[must_use]
+pub fn orderly_shutdown(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<h2::Error>())
+        .is_some_and(|stream| stream.is_go_away() && stream.reason() == Some(h2::Reason::NO_ERROR))
+}
+
 /// Classify a transient Canvas transport failure without exposing request or error text.
 /// A failed POST may already have committed; this is not permission to replay it.
 #[must_use]
@@ -222,10 +232,30 @@ pub fn retry_after(error: &anyhow::Error) -> Option<Duration> {
     }
 }
 
+// A missing TCP segment stalls every HTTP/2 stream on that socket.
+struct WorkPools {
+    prices: Client,
+    paints: Client,
+    fallback: Client,
+    refused: AtomicBool,
+}
+
+impl WorkPools {
+    fn new(builder: &impl Fn() -> ClientBuilder) -> reqwest::Result<Self> {
+        let http2_pool = || Remote::pool(builder().http2_prior_knowledge());
+        Ok(Self {
+            prices: http2_pool()?,
+            paints: http2_pool()?,
+            fallback: Remote::pool(builder().http1_only())?,
+            refused: AtomicBool::new(false),
+        })
+    }
+}
+
 pub(super) struct Remote {
     http: Client,
     layers: Client,
-    multiplexed: Option<Client>,
+    multiplexed: Option<WorkPools>,
     negotiated_h2: AtomicBool,
     api: String,
     websocket: String,
@@ -316,14 +346,14 @@ impl Remote {
     }
 
     fn new(api: String, websocket: String, builder: impl Fn() -> ClientBuilder) -> Result<Self> {
+        let multiplexed = api
+            .starts_with("https://")
+            .then(|| WorkPools::new(&builder))
+            .transpose()?;
         Ok(Self {
             http: Self::pool(builder())?,
-            // A missing TCP segment stalls every HTTP/2 stream on that socket.
             layers: Self::pool(builder())?,
-            multiplexed: api
-                .starts_with("https://")
-                .then(|| Self::pool(builder().http2_prior_knowledge()))
-                .transpose()?,
+            multiplexed,
             negotiated_h2: AtomicBool::new(false),
             api,
             websocket,
@@ -342,21 +372,28 @@ impl Remote {
             .build()
     }
 
-    fn work_pool(&self) -> &Client {
+    fn work_pool(&self, select: impl FnOnce(&WorkPools) -> &Client) -> &Client {
         // Hyper coalesces concurrent dials before TLS only in HTTP/2-only mode.
         // The flag selects between immutable pools; it publishes no other state.
-        if self.negotiated_h2.load(Ordering::Relaxed)
-            && let Some(pool) = &self.multiplexed
-        {
-            return pool;
+        let Some(pools) = &self.multiplexed else {
+            return &self.http;
+        };
+        if pools.refused.load(Ordering::Relaxed) {
+            &pools.fallback
+        } else if self.negotiated_h2.load(Ordering::Relaxed) {
+            select(pools)
+        } else {
+            &self.http
         }
-        &self.http
     }
 
     fn work_error(&self, error: &anyhow::Error) {
-        if protocol_refused(error) {
-            // Re-negotiate on the next call, never replay the current POST.
-            self.negotiated_h2.store(false, Ordering::Relaxed);
+        if let Some(pools) = &self.multiplexed
+            && protocol_refused(error)
+        {
+            // A cached config socket may still speak HTTP/2. Force HTTP/1.1
+            // for subsequent work on this client, never replay this POST.
+            pools.refused.store(true, Ordering::Relaxed);
         }
     }
 
@@ -437,7 +474,7 @@ impl Remote {
     pub(super) async fn challenge(&self, pixel: Pixel) -> Result<Challenge> {
         let response = self
             .get(
-                self.work_pool(),
+                self.work_pool(|pools| &pools.prices),
                 &format!("challenge?x={}&y={}", pixel.x, pixel.y),
             )
             .await
@@ -462,7 +499,7 @@ impl Remote {
         // Register before handoff: notify_waiters also reaches unpolled Notified futures.
         let stopped = self.stop_diagnostics.notified();
         let response = self
-            .work_pool()
+            .work_pool(|pools| &pools.paints)
             .post(format!("{}/paint", self.api))
             .json(&payload)
             .send()

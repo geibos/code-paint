@@ -669,6 +669,61 @@ fn loaded_cluster() -> Operator {
 }
 
 #[test]
+fn pass_paints_do_not_classify_checkpoint_receipts_without_a_pass() -> Result<()> {
+    let user = Operator::new(Snapshot {
+        phase: Phase::Idle,
+        resumable: true,
+        accepted: 27,
+        ..running()
+    });
+    let text = user.screen(50, 15)?.text;
+    ensure!(text.contains("Accepted 27"), "{text}");
+    ensure!(!text.contains("Pass OK:"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn pass_paints_keep_both_lanes_visible_without_displacing_job_fields() -> Result<()> {
+    let mut user = loaded_cluster();
+    user.snapshot.accepted = 123;
+    user.snapshot.pass_paints = Some(model::PaintLanes {
+        initial: 45,
+        rework: 67,
+    });
+    for (width, height) in [(50, 15), (78, 24), (120, 24)] {
+        let text = user.screen(width, height)?.text;
+        ensure!(text.contains("Pass OK: Initial 45  Rework 67"), "{text}");
+        ensure!(text.contains("Accepted 123  Elapsed 00:00:00"), "{text}");
+        ensure!(text.contains("Passed 7/10  Skipped 0"), "{text}");
+        ensure!(text.contains("Limit: publish"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn pass_paints_fit_large_counts_and_expand_with_the_unpriced_queues() -> Result<()> {
+    let mut user = loaded_cluster();
+    user.snapshot.pass_paints = Some(model::PaintLanes {
+        initial: 12_345_678,
+        rework: 987_654_321,
+    });
+    user.snapshot.unpriced = model::PaintLanes {
+        initial: 4321,
+        rework: 765,
+    };
+    let grid = user.screen(78, 24)?.text;
+    ensure!(grid.contains("Pass OK: I 12345678  R 987654321"), "{grid}");
+    ensure!(user.key('z').is_none());
+    let text = user.screen(50, 15)?.text;
+    ensure!(text.contains("Unpriced I:4321 R:765"), "{text}");
+    ensure!(
+        text.contains("Publish 512/512") && text.contains("~1250ms"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn telemetry_coordinator_fits_stage_limits_and_local_reserve_on_the_main_screen() -> Result<()> {
     let user = loaded_cluster();
     for (width, height) in [(50, 15), (120, 24), (140, 46)] {

@@ -33,6 +33,35 @@ pub struct Stage {
     pub limit: usize,
 }
 
+/// Role of a target in the current pass, preserved until its response arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintLane {
+    /// First visit during the foreground pass.
+    Initial,
+    /// Automatic correction or defense.
+    Rework,
+}
+
+/// Local counters split by the route taken by the coordinator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PaintLanes {
+    /// Foreground drawing, including explicit new passes.
+    pub initial: usize,
+    /// Automatic corrections for Repair and Defend.
+    pub rework: usize,
+}
+
+impl PaintLanes {
+    /// Count one additional target or receipt in its original lane.
+    pub const fn record(&mut self, lane: PaintLane) {
+        let count = match lane {
+            PaintLane::Initial => &mut self.initial,
+            PaintLane::Rework => &mut self.rework,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
 /// Disjoint coordinator counts. A pixel occurs at most once in this snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Queues {

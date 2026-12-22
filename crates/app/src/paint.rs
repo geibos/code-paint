@@ -27,6 +27,8 @@ mod supply;
 mod tests;
 mod trace;
 
+pub(crate) type WindowLimits = (usize, usize);
+
 const PRICE_WINDOW: usize = 16;
 const WRITE_WINDOW: usize = 64;
 const VERIFY_WINDOW: usize = 2;
@@ -150,11 +152,6 @@ impl Pipeline {
             pricing: 0,
             verifying: 0,
         }
-    }
-
-    pub(crate) fn start_live_http(&mut self) {
-        self.window.start_live();
-        self.posts.start_live();
     }
 
     /// cancel-safe: yes; `JoinSet::join_next` leaves every unreceived completion queued.
@@ -460,6 +457,18 @@ impl Pipeline {
         }
     }
 
+    fn start_windows(&mut self, recovery: Option<WindowLimits>) -> &'static str {
+        if let Some((price, post)) = recovery {
+            self.window.restore(price);
+            self.posts.restore(post);
+            "HTTP/2 rotation"
+        } else {
+            self.window.start_live();
+            self.posts.start_live();
+            "manual start"
+        }
+    }
+
     fn withdraw(&mut self, job: &mut Job) {
         // Even a still-running commit can land after Stop. Its compensating
         // changes are serialized behind it, never ahead of it.
@@ -475,6 +484,27 @@ impl Pipeline {
     reason = "Runtime's coordinator pipeline is separate from UI and LAN lifecycle methods"
 )]
 impl Runtime {
+    pub(crate) fn start_live_http(&mut self) -> Result<()> {
+        if self.view.dry_run {
+            return Ok(());
+        }
+        let pipe = self
+            .pipeline
+            .as_mut()
+            .context("Missing Canvas connection")?;
+        let reason = match (self.recovering, self.rotation_limits.take()) {
+            (false, _) => pipe.start_windows(None),
+            (true, None) => "automatic recovery",
+            (true, limits) => pipe.start_windows(limits),
+        };
+        let price = pipe.window.limit();
+        let post = pipe.posts.limit();
+        self.event(format!(
+            "HTTP slots · {reason} · GET price {price} · POST {post}"
+        ));
+        Ok(())
+    }
+
     pub(crate) fn blocking_stage(&self) -> WaitReason {
         match (&self.job, &self.pipeline) {
             (Some(job), Some(pipe)) => pipe.wait_reason(job, &self.view, job.leased()),
@@ -518,7 +548,9 @@ impl Runtime {
     fn journal_failed(&mut self, error: &Error) {
         // Detach the failed pass before cancellation can stage any more marks.
         // Keep only the pipeline until outstanding HTTP limits have been read.
-        let _failed = self.job.take();
+        if let Some(job) = self.job.take() {
+            job.report(&mut self.view);
+        }
         self.edit = None;
         self.cancel_publications();
         self.cancel_leases();
@@ -602,14 +634,16 @@ impl Runtime {
             .context("Missing Canvas connection")?;
         let action = pipe.synchronize(job);
         self.view.synced = matches!(action, Action::Ready | Action::Background);
-        if !self.view.synced {
-            pipe.window.suspend();
-            pipe.posts.suspend();
-        }
         self.view.deferred = job.deferred().saturating_add(pipe.feed.unknown());
         pipe.feed
             .sync_detail()
             .clone_into(&mut self.view.sync_detail);
+        if !self.view.synced {
+            let price = pipe.window.suspend();
+            let post = pipe.posts.suspend();
+            price.record(self, "GET price");
+            post.record(self, "POST");
+        }
         self.trace_sync(action);
         self.handle_sync(action)
     }
@@ -958,6 +992,11 @@ impl Runtime {
         };
         self.record_publication(&call);
         if self.job.is_none() && self.view.phase != Phase::Running {
+            if matches!(call.response, Ok(Reply::Accepted))
+                && let Some(paints) = &mut self.view.pass_paints
+            {
+                paints.record(solution.lane);
+            }
             return self.detached_response(call.response);
         }
         self.receipt(solution, call.response)
@@ -966,14 +1005,13 @@ impl Runtime {
     fn record_publication(&mut self, call: &Timed<Reply>) {
         let outcome = post_outcome(&call.response);
         self.record_http(Operation::Publish, call.timing(), outcome);
-        // A conflicting color says nothing about transport capacity. Do not
-        // count it as an acceptance or penalize both windows for one point.
-        if outcome != HttpOutcome::Status(409)
-            && let Some(pipe) = &mut self.pipeline
-        {
+        if let Some(pipe) = &mut self.pipeline {
             pipe.posts.completed(call.completed, call.service, outcome);
-            if outcome != HttpOutcome::Success {
-                pipe.window.rejected();
+            // Only an explicit downstream refusal constrains the other lane.
+            if let HttpOutcome::Status(code) = outcome
+                && code != 409
+            {
+                pipe.window.downstream_refused(code);
             }
         }
         if let Ok(Reply::Conflict(conflict)) = &call.response {
@@ -1107,10 +1145,17 @@ impl Runtime {
                 return Ok(());
             }
         }
+        self.retry_failure(&message, error)
+    }
+
+    fn retry_failure(&mut self, message: &str, error: &Error) -> Result<()> {
         if forbidden(error) {
-            return self.stop_canvas(&message);
+            return self.stop_canvas(message);
         }
-        self.backoff(&message, retry_after(error))
+        if canvas::orderly_shutdown(error) && self.view.phase == Phase::Running {
+            return self.rotate_connection(message);
+        }
+        self.backoff(message, retry_after(error))
     }
 
     fn retry_disputed_read(&mut self, error: &Error) -> bool {
@@ -1127,6 +1172,7 @@ impl Runtime {
     }
 
     pub(crate) fn limit(&mut self, wait: Duration) {
+        self.rotation_limits = None;
         let deadline = retry_deadline(wait);
         self.limited_until = self.limited_until.max(Some(deadline));
         if let Some(pause) = &mut self.pause_until {
@@ -1135,6 +1181,7 @@ impl Runtime {
     }
 
     pub(crate) fn backoff(&mut self, reason: &str, delay: Option<Duration>) -> Result<()> {
+        self.rotation_limits = None;
         self.view.errors = self.view.errors.saturating_add(1);
         if let Some(wait) = delay {
             self.limit(wait);

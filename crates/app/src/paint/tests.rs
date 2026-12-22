@@ -138,6 +138,7 @@ fn submission(app: &Runtime, index: usize) -> Result<Solution> {
         index,
         work,
         nonce: 0,
+        lane: job.paint_lane(index).context("target route")?,
     })
 }
 
@@ -589,6 +590,11 @@ fn check_detached_posts(app: &mut Runtime) -> Result<()> {
     let posts = app.view.http.publish;
     ensure!(posts.total == 2, "both detached receipts");
     ensure!(posts.status.success == 1, "one accepted");
+    let pass = app.view.pass_paints.context("lost pass counters")?;
+    ensure!(
+        pass.initial == 1 && pass.rework == 0,
+        "late receipt missing"
+    );
     ensure!(posts.status.limited == 1, "one limited");
     Ok(())
 }

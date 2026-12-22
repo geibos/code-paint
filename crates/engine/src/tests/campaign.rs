@@ -113,6 +113,54 @@ fn paint(job: &mut Job, index: usize) {
     job.observe(job.pixel(index).expect("target"));
 }
 
+const fn lanes(initial: usize, rework: usize) -> model::PaintLanes {
+    model::PaintLanes { initial, rework }
+}
+
+#[test]
+fn pass_paints_count_each_defense_receipt_once_even_on_the_same_target() {
+    let mut job = Job::restore(all(PaintMode::Defend), vec![Mark::Open; 4], &blank()).expect("job");
+    let now = Instant::now();
+    for index in job.fetch(4) {
+        paint(&mut job, index);
+    }
+    tick(&mut job, now, Maintenance::Watch);
+    for instant in [now, later(now)] {
+        job.observe(erased(0));
+        tick(&mut job, instant, Maintenance::Working);
+        assert_eq!(job.fetch(4), [0], "lost target");
+        paint(&mut job, 0);
+        job.transition(0, Mark::Accepted);
+    }
+    let view = report(&job);
+    assert_eq!(view.pass_paints, Some(lanes(4, 2)), "successful writes");
+    assert_eq!((view.passed, view.accepted), (4, 6), "unique vs receipts");
+}
+
+#[test]
+fn pass_paints_resume_rework_without_guessing_the_route_of_old_receipts() {
+    let spent = Mark::Rework {
+        slices: 1,
+        conflicts: 0,
+        revoked: 0,
+    };
+    let marks = vec![spent, Mark::Accepted, Mark::Open, Mark::Pending];
+    let mut canvas = colored();
+    canvas.rgb[0] = [0; 3];
+    canvas.rgb[2] = [0; 3];
+    let mut job = Job::restore(mixed(PaintMode::Defend), marks, &canvas).expect("job");
+    let before = report(&job);
+    assert_eq!(before.unpriced, lanes(1, 1), "both lanes queued");
+    assert_eq!(before.pass_paints, Some(lanes(0, 0)), "no new writes");
+    for index in job.fetch(4) {
+        paint(&mut job, index);
+    }
+    let after = report(&job);
+    assert_eq!(after.unpriced, lanes(0, 0), "both lanes drained");
+    assert_eq!(after.pass_paints, Some(lanes(1, 1)), "restored repair");
+    assert_eq!(after.accepted, 3, "old receipt but not reconciled match");
+}
+
 fn shared_defense() -> Job {
     let mut canvas = blank();
     canvas.rgb[0] = [9; 3];
@@ -249,6 +297,7 @@ fn repair_confirms_the_final_rgb_before_completing_and_unblocks_queue() {
     let retry = later(now);
     tick(&mut job, retry, Maintenance::Check);
     refreshed(&mut job, retry, Maintenance::Done);
+    assert_eq!(report(&job).pass_paints, Some(lanes(4, 1)), "repair round");
     assert!(!job.watching(), "no automatic work after success");
 }
 
