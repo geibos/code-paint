@@ -83,7 +83,7 @@ pub(crate) struct State {
     pub node: usize,
     pub log_offset: usize,
     pub drop_offset: usize,
-    pub network_page: u8,
+    pub panel_page: isize,
     pub help_offset: usize,
     pub preview: Option<Arc<Preview>>,
     pub first_target: bool,
@@ -650,7 +650,6 @@ impl State {
             }
         }
         self.navigate(snapshot, code);
-        self.update_network_page(code);
         None
     }
 
@@ -694,6 +693,7 @@ impl State {
     }
 
     fn navigate(&mut self, snapshot: &Snapshot, code: Key) {
+        let previous = self.focus;
         match (code, self.focus) {
             (Key::Char('?') | Key::F(1), _) => {
                 self.help_offset = 0;
@@ -712,6 +712,7 @@ impl State {
             }
             _ => self.focus_key(snapshot, code),
         }
+        self.update_panel_page(previous, code);
     }
 
     fn scroll_log(&mut self, snapshot: &Snapshot, code: Key) {
@@ -726,16 +727,22 @@ impl State {
         }
     }
 
-    const fn update_network_page(&mut self, code: Key) {
-        self.network_page = if !self.expanded || self.focus != 4 {
+    const fn update_panel_page(&mut self, previous: usize, code: Key) {
+        self.panel_page = if !self.expanded || self.focus != previous {
             0
-        } else if matches!(code, Key::Up | Key::PageUp) {
-            self.network_page.wrapping_sub(1)
-        } else if matches!(code, Key::Down | Key::PageDown) {
-            self.network_page.wrapping_add(1)
         } else {
-            self.network_page
+            match (self.focus, code) {
+                (2 | 4, Key::Up | Key::PageUp) => self.panel_page.saturating_sub(1),
+                (2 | 4, Key::Down | Key::PageDown) => self.panel_page.saturating_add(1),
+                _ => self.panel_page,
+            }
         };
+    }
+
+    // The current terminal size and number of price buckets are known only at draw time.
+    pub(crate) fn page_index(&self, pages: usize) -> usize {
+        let count = isize::try_from(pages).unwrap_or(isize::MAX).max(1);
+        self.panel_page.rem_euclid(count).unsigned_abs()
     }
 
     fn focus_key(&mut self, snapshot: &Snapshot, code: Key) {
@@ -1039,8 +1046,10 @@ pub(crate) const HELP: &[&str] = &[
     "1-6 Focus panel          Tab Next panel",
     "z   Expand / restore     h   Hide panel",
     "a   Show all             ↑↓  Nodes / log",
+    "2 z ↑↓ Price mix · expected at quoted prices",
+    "Net: coverage/s · Eff: net / expected",
     "3   ↑↓ select peer · z expand RTT · × gap",
-    "↑↓  Network pages when expanded (4, z)",
+    "4 z ↑↓ Network · HTTP versions & failures",
     "6 z Recent drops · PgUp/PgDn browse",
     "?   Help                 q   Quit",
     "Settings: w/h scale, p position, a Auto",

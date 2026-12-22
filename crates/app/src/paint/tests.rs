@@ -642,7 +642,10 @@ async fn refuse_read(mut socket: TcpStream) -> Result<()> {
 async fn start_quote(app: &mut Runtime) -> Result<TcpStream> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let pipe = app.pipeline.as_mut().context("pipeline")?;
-    pipe.client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+    pipe.client = Client::local(
+        &format!("http://{}", listener.local_addr()?),
+        model::HttpMode::Auto,
+    )?;
     pipe.schedule_quote(app.job.as_ref().context("job")?, 0, None);
     timeout(Duration::from_secs(3), accept_read(listener)).await?
 }

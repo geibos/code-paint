@@ -1,4 +1,5 @@
 mod diagnostics;
+mod transport;
 
 use core::fmt::Write as _;
 use core::iter::once;
@@ -16,7 +17,7 @@ use ratatui::{
 use super::{CORAL, GOLD, IRIS, MUTED, SKY, State, TEXT, clean, line, middle, rate, row};
 
 // Choosing a new destination changes dry_run before the old pass is cleared.
-const fn show_pass(phase: Phase) -> bool {
+pub(super) const fn show_pass(phase: Phase) -> bool {
     matches!(
         phase,
         Phase::Running | Phase::Paused | Phase::Stopped | Phase::Finished | Phase::Conflict
@@ -82,7 +83,7 @@ fn summary(
     block: Block<'static>,
     width: u16,
     snapshot: &Snapshot,
-    (page, pages): (u8, u8),
+    (page, pages): (usize, usize),
 ) -> Block<'static> {
     let mut top = Line::default();
     let mut bottom = Line::default();
@@ -100,17 +101,9 @@ fn summary(
         .title_bottom(bottom.right_aligned())
 }
 
-type Operation<'pass> = (&'static str, &'pass RequestStats);
 type Column = (&'static str, u16);
 
-const fn operations(http: &HttpStats) -> [Operation<'_>; 4] {
-    [
-        ("GET price", &http.pricing),
-        ("POST", &http.publish),
-        ("GET config", &http.config),
-        ("GET RGB", &http.board),
-    ]
-}
+const OPERATIONS: [&str; 4] = ["GET price", "POST", "GET config", "GET RGB"];
 
 fn slots(stage: Stage) -> Span<'static> {
     if stage.limit == 0 {
@@ -269,8 +262,11 @@ fn table<const N: usize>(
         .bold();
     let widths =
         once(Constraint::Length(10)).chain(columns.map(|(_, width)| Constraint::Length(width)));
-    let rows =
-        operations(http).map(|(name, stats)| Row::new(once(name.fg(SKY)).chain(cells(stats))));
+    let requests = [&http.pricing, &http.publish, &http.config, &http.board];
+    let rows = OPERATIONS
+        .into_iter()
+        .zip(requests)
+        .map(|(name, stats)| Row::new(once(name.fg(SKY)).chain(cells(stats))));
     Table::new(rows, widths).header(header)
 }
 
@@ -409,19 +405,32 @@ fn overview(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     }
 }
 
-// Four sections fit in pairs at 24 rows, or together at 36. Each page
-// count divides the wrapping key counter so Up also cycles from page 1.
-const fn pagination(height: u16, phase: Phase, state: &State) -> (u8, u8) {
-    let pages = match height {
-        _ if !show_pass(phase) || !state.expanded => 1,
-        0..19 => 4,
+pub(super) fn caption(block: Block<'static>, snapshot: &Snapshot) -> Block<'static> {
+    let requested = snapshot.transport.requested.label();
+    let actual = if show_pass(snapshot.phase) {
+        transport::observed(&snapshot.transport)
+    } else {
+        "--"
+    };
+    let label = format!(" HTTP {requested} → {actual} ");
+    block.title(Line::from(label).fg(SKY).right_aligned())
+}
+
+// The original four sections fit in pairs at 24 rows, or together at 36.
+fn pagination(height: u16, snapshot: &Snapshot, state: &State) -> (usize, usize) {
+    if !show_pass(snapshot.phase) || !state.expanded {
+        return (1, 1);
+    }
+    let sections = match height {
+        0..19 => 4_usize,
         19..31 => 2,
         _ => 1,
     };
-    (state.network_page.rem_euclid(pages), pages)
+    let pages = transport::pages(height, &snapshot.transport);
+    (sections, sections.saturating_add(pages))
 }
 
-fn section(frame: &mut Frame, area: Rect, snapshot: &Snapshot, page: (u8, u8)) {
+fn section(frame: &mut Frame, area: Rect, snapshot: &Snapshot, page: (usize, usize)) {
     let stats = &snapshot.diagnostics;
     match page {
         (0, _) => {
@@ -447,12 +456,16 @@ pub(super) fn draw(
     (snapshot, state): (&Snapshot, &State),
 ) {
     let inner = block.inner(area);
-    let page = pagination(inner.height, snapshot.phase, state);
-    frame.render_widget(summary(block, area.width, snapshot, page), area);
-    if show_pass(snapshot.phase) {
-        section(frame, inner, snapshot, page);
-    } else {
+    let (sections, pages) = pagination(inner.height, snapshot, state);
+    let page = state.page_index(pages);
+    frame.render_widget(summary(block, area.width, snapshot, (page, pages)), area);
+    if !show_pass(snapshot.phase) {
         aggregate(frame, row(inner, 0), "LAN RTT", snapshot.lan_ms);
         line(frame, row(inner, 1), "No active pass", MUTED);
+    } else if page < sections {
+        section(frame, inner, snapshot, (page, sections));
+    } else {
+        let offset = page.saturating_sub(sections);
+        transport::draw(frame, inner, &snapshot.transport, offset);
     }
 }

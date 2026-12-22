@@ -5,7 +5,6 @@ use crate::runtime::Runtime;
 use anyhow::{Error, Result};
 use cluster::{Event, Link};
 use compute::Execution;
-pub(crate) use demand::bandwidth;
 use engine::Job;
 use flights::Flight;
 pub(crate) use flights::Flights;

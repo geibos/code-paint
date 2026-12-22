@@ -182,6 +182,7 @@ impl Runtime {
             .pipeline
             .as_mut()
             .context("Missing Canvas connection")?;
+        pipe.client.reset_protocols();
         *pipe = Pipeline::new(pipe.client.clone());
         job.retry();
         self.begin_job()
@@ -316,7 +317,6 @@ impl Runtime {
     fn reset_counters(&mut self) -> Result<()> {
         self.metrics = Metrics::new()?;
         self.reset_diagnostics();
-        self.view.http = model::HttpStats::default();
         self.view.requests_ps = 0.0;
         self.view.elapsed = 0.0;
         self.view.rtt_ms = [0.0; 3];

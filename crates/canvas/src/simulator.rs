@@ -18,8 +18,11 @@ use axum::{
 use core::{mem, net::SocketAddr, time::Duration};
 use futures_util::stream;
 use hex::FromHex;
-use hyper::server::conn::http1;
-use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+    service::TowerToHyperService,
+};
 use model::Pixel;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -96,9 +99,9 @@ pub(super) async fn run(listener: TcpListener, max_connections: usize) -> Result
                 let (tcp, _) = accepted?;
                 let service = TowerToHyperService::new(app.clone());
                 let _connection = connections.spawn(async move {
-                    let connection = http1::Builder::new()
-                        .serve_connection(TokioIo::new(tcp), service)
-                        .with_upgrades();
+                    let mut builder = Builder::new(TokioExecutor::new());
+                    let _limits = builder.http2().max_concurrent_streams(128);
+                    let connection = builder.serve_connection_with_upgrades(TokioIo::new(tcp), service);
                     // Bound idle clients as well as partially uploaded requests.
                     let _ = timeout(Duration::from_secs(90), connection).await;
                 });

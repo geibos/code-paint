@@ -60,6 +60,10 @@ impl Samples {
         })
     }
 
+    pub(super) const fn successes(&self) -> u64 {
+        self.status.success
+    }
+
     pub(super) fn record(&mut self, timing: RequestTiming, outcome: HttpOutcome) {
         self.start.saturating_record(micros(timing.start));
         self.service.saturating_record(micros(timing.service));

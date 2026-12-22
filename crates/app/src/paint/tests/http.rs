@@ -141,7 +141,8 @@ async fn a_paused_config_refusal_counts_once_and_extends_the_deadline() -> Resul
     let mut app = open_pair()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let pipe = app.pipeline.as_mut().context("pipeline")?;
-    pipe.client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    pipe.client = Client::local(&endpoint, model::HttpMode::Auto)?;
     pipe.refresh(None);
     let limit = Duration::from_secs(3);
     let socket = timeout(limit, super::accept_read(listener)).await??;
@@ -190,6 +191,9 @@ async fn undecodable_board_counts_once_without_leaking_failure_detail() -> Resul
         !http.last_problem.contains("private") && !http.last_problem.is_empty(),
         "safe detail"
     );
+    let lanes = &app.view.transport;
+    ensure!(lanes.board.failures.get("other") == Some(&1), "RGB failure");
+    ensure!(lanes.pricing.failures.is_empty(), "unrelated lane failed");
     ensure!(app.view.phase == Phase::Paused, "normal retry policy");
     check_safe_log(&app, "RGB")
 }

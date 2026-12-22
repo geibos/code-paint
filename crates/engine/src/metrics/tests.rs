@@ -2,6 +2,8 @@ use super::{HttpOutcome, Metrics, Operation, RequestTiming};
 use model::{Node, RequestStats, Snapshot, Stage, StatusCounts};
 use std::time::{Duration, Instant};
 
+mod performance;
+
 fn active(cpu_hps: f64, gpu_hps: f64) -> Node {
     Node {
         connected: true,

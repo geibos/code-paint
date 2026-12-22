@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
 use directories::ProjectDirs;
-use model::Node;
+use model::{HttpMode, Node};
 use std::{
     fs::{self, File},
     io::{self, IsTerminal as _, Write as _},
@@ -60,6 +60,21 @@ pub(crate) struct Options {
     /// Test against an explicit loopback Canvas simulator.
     #[arg(long, requires = "coordinator")]
     pub local: Option<String>,
+    /// Canvas REST protocol. Does not change WebSocket or LAN traffic.
+    #[arg(long, value_name = "auto|1.1|2", default_value = "auto", value_parser = http_mode, requires = "coordinator", conflicts_with_all = ["dry_run", "benchmark", "bench_worker"])]
+    pub http_version: HttpMode,
+    /// Read-only diagnostics on 127.0.0.1 for the coordinator. Zero disables the listener.
+    #[arg(long, default_value_t = 9867, requires = "coordinator", conflicts_with_all = ["benchmark", "bench_worker"])]
+    pub observe_port: u16,
+}
+
+fn http_mode(input: &str) -> Result<HttpMode, String> {
+    match input {
+        "auto" => Ok(HttpMode::Auto),
+        "1.1" => Ok(HttpMode::Http1),
+        "2" => Ok(HttpMode::Http2),
+        _ => Err("Expected auto, 1.1 or 2".into()),
+    }
 }
 
 pub(crate) fn author(input: &str) -> Result<String, String> {

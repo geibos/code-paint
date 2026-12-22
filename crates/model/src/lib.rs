@@ -6,6 +6,7 @@ mod diagnostics;
 mod flow;
 mod http;
 mod images;
+mod observability;
 mod placement;
 mod session;
 
@@ -18,5 +19,6 @@ pub use diagnostics::{Diagnostics, JournalStats, WaitStats};
 pub use flow::{PaintLane, PaintLanes, Queues, Stage, WaitReason};
 pub use http::{HttpStats, RequestStats, StatusCounts};
 pub use images::{ImageControl, ImageState, ImageStatus, PaintMode};
+pub use observability::{ChannelStats, HttpMode, Performance, TransportStats};
 pub use placement::{Candidate, Order, Preview, Request};
 pub use session::{Action, Phase, RttHistory, Snapshot};

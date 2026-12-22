@@ -277,6 +277,15 @@ impl Interval {
     }
 }
 
+pub(super) fn suspend(app: &mut Runtime) {
+    if let Some(pipe) = &mut app.pipeline {
+        let price = pipe.window.suspend();
+        let post = pipe.posts.suspend();
+        price.record(app, "GET price");
+        post.record(app, "POST");
+    }
+}
+
 pub(super) fn observe(app: &mut Runtime) {
     if app.view.dry_run {
         return;

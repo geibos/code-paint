@@ -17,7 +17,8 @@ async fn cancelling_a_placement_does_not_discard_server_backoff() -> Result<()> 
     let (mut app, _sender) = live_pair()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = format!("http://{}", listener.local_addr()?);
-    app.pipeline.as_mut().context("active")?.client = Client::local(&address)?;
+    app.pipeline.as_mut().context("active")?.client =
+        Client::local(&address, model::HttpMode::Auto)?;
     let request = Request {
         dry_run: app.view.dry_run,
         ..Request::default()

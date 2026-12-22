@@ -43,7 +43,7 @@ pub enum PaintLane {
 }
 
 /// Local counters split by the route taken by the coordinator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaintLanes {
     /// Foreground drawing, including explicit new passes.
     pub initial: usize,

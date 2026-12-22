@@ -1,9 +1,10 @@
+use self::InvalidResponse::Decode;
 use crate::{Attempt, Config, Conflict, Refresh, Reply, Source, Update, validate_work};
 use anyhow::{Context as _, Result, bail, ensure};
 use core::{fmt, net::SocketAddr, time::Duration};
 use futures_util::{SinkExt as _, StreamExt as _};
 use hex::FromHex;
-use model::{Board, Challenge, Pixel};
+use model::{Board, Challenge, HttpMode, Pixel, TransportStats};
 use reqwest::{
     Client, ClientBuilder, Response, StatusCode, Version,
     header::{HeaderMap, RETRY_AFTER},
@@ -21,7 +22,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::SystemTime,
 };
@@ -79,6 +80,52 @@ pub fn orderly_shutdown(error: &anyhow::Error) -> bool {
         .chain()
         .find_map(|cause| cause.downcast_ref::<h2::Error>())
         .is_some_and(|stream| stream.is_go_away() && stream.reason() == Some(h2::Reason::NO_ERROR))
+}
+
+#[derive(Debug)]
+enum InvalidResponse {
+    Decode(&'static str),
+    Protocol,
+}
+
+impl fmt::Display for InvalidResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Decode(message) => message,
+            Self::Protocol => "Canvas response did not use the required HTTP version",
+        })
+    }
+}
+
+/// Fixed diagnostic category for a failed call, independent of its retry policy.
+/// No error text, URLs or response bodies are returned.
+#[must_use]
+pub fn failure_kind(error: &anyhow::Error) -> &'static str {
+    if orderly_shutdown(error) {
+        return "goaway";
+    }
+    if let Some(stream) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<h2::Error>())
+    {
+        return transport_failure(error).unwrap_or_else(|| frame_kind(stream));
+    }
+    match error.downcast_ref::<InvalidResponse>() {
+        Some(InvalidResponse::Protocol) => "protocol negotiation",
+        Some(Decode(_)) => "decode",
+        None if error.is::<serde_json::Error>() => "decode",
+        None => transport_failure(error).unwrap_or("other"),
+    }
+}
+
+fn frame_kind(stream: &h2::Error) -> &'static str {
+    if stream.is_go_away() {
+        "h2 goaway"
+    } else if stream.is_reset() {
+        "h2 reset"
+    } else {
+        "h2"
+    }
 }
 
 /// Classify a transient Canvas transport failure without exposing request or error text.
@@ -232,23 +279,61 @@ pub fn retry_after(error: &anyhow::Error) -> Option<Duration> {
     }
 }
 
+// Each lane is an independent gauge. No other data is published with a version.
+#[derive(Default)]
+struct Protocol(AtomicU8);
+
+impl Protocol {
+    fn record(&self, version: Version) {
+        let code = match version {
+            Version::HTTP_11 => 1,
+            Version::HTTP_2 => 2,
+            _ => 3,
+        };
+        self.0.store(code, Ordering::Relaxed);
+    }
+
+    fn publish(&self, slot: &mut Option<HttpMode>) {
+        // A fresh connection has not observed this lane yet. A previous
+        // response from the same pass is still the last known response.
+        *slot = match self.0.load(Ordering::Relaxed) {
+            0 => return,
+            1 => Some(HttpMode::Http1),
+            2 => Some(HttpMode::Http2),
+            _ => None,
+        };
+    }
+}
+
+#[derive(Default)]
+struct Protocols {
+    config: Protocol,
+    board: Protocol,
+    pricing: Protocol,
+    publish: Protocol,
+}
+
 // A missing TCP segment stalls every HTTP/2 stream on that socket.
 struct WorkPools {
     prices: Client,
     paints: Client,
-    fallback: Client,
+    fallback: Option<Client>,
     refused: AtomicBool,
 }
 
 impl WorkPools {
-    fn new(builder: &impl Fn() -> ClientBuilder) -> reqwest::Result<Self> {
-        let http2_pool = || Remote::pool(builder().http2_prior_knowledge());
-        Ok(Self {
-            prices: http2_pool()?,
-            paints: http2_pool()?,
-            fallback: Remote::pool(builder().http1_only())?,
+    fn new(mode: HttpMode, builder: &impl Fn() -> ClientBuilder) -> reqwest::Result<Option<Self>> {
+        let fallback = match mode {
+            HttpMode::Http1 => return Ok(None),
+            HttpMode::Http2 => None,
+            HttpMode::Auto => Some(Remote::pool(builder(), HttpMode::Http1)?),
+        };
+        Ok(Some(Self {
+            prices: Remote::pool(builder(), HttpMode::Http2)?,
+            paints: Remote::pool(builder(), HttpMode::Http2)?,
+            fallback,
             refused: AtomicBool::new(false),
-        })
+        }))
     }
 }
 
@@ -256,7 +341,9 @@ pub(super) struct Remote {
     http: Client,
     layers: Client,
     multiplexed: Option<WorkPools>,
+    mode: HttpMode,
     negotiated_h2: AtomicBool,
+    protocols: Protocols,
     api: String,
     websocket: String,
     stop_diagnostics: Notify,
@@ -305,15 +392,16 @@ impl<'author> From<Attempt<'author>> for Submission<'author> {
 }
 
 impl Remote {
-    pub(super) fn live() -> Result<Self> {
+    pub(super) fn live(mode: HttpMode) -> Result<Self> {
         Self::new(
             "https://canvas.bandwidthyt.com/api".into(),
             "wss://canvas.bandwidthyt.com/api/ws".into(),
+            mode,
             Client::builder,
         )
     }
 
-    pub(super) fn local(base: &str) -> Result<Self> {
+    fn loopback(base: &str) -> Result<SocketAddr> {
         // Rebuild both origins from a numeric address; never resolve even localhost via DNS.
         let authority = base
             .strip_prefix("http://")
@@ -330,9 +418,15 @@ impl Remote {
             addr.ip().is_loopback() && addr.port() != 0,
             "Simulator must be on loopback"
         );
+        Ok(addr)
+    }
+
+    pub(super) fn local(base: &str, mode: HttpMode) -> Result<Self> {
+        let addr = Self::loopback(base)?;
         Self::new(
             format!("http://{addr}/api"),
             format!("ws://{addr}/api/ws"),
+            mode,
             Self::simulator_pool,
         )
     }
@@ -345,31 +439,63 @@ impl Remote {
             .pool_idle_timeout(Duration::from_secs(1))
     }
 
-    fn new(api: String, websocket: String, builder: impl Fn() -> ClientBuilder) -> Result<Self> {
-        let multiplexed = api
-            .starts_with("https://")
-            .then(|| WorkPools::new(&builder))
-            .transpose()?;
+    fn new(
+        api: String,
+        websocket: String,
+        mode: HttpMode,
+        builder: impl Fn() -> ClientBuilder,
+    ) -> Result<Self> {
+        // Cleartext has no ALPN. Only explicit HTTP/2 opts into prior knowledge.
+        let policy = if mode == HttpMode::Auto && api.starts_with("http://") {
+            HttpMode::Http1
+        } else {
+            mode
+        };
         Ok(Self {
-            http: Self::pool(builder())?,
-            layers: Self::pool(builder())?,
-            multiplexed,
+            http: Self::pool(builder(), policy)?,
+            layers: Self::pool(builder(), policy)?,
+            multiplexed: WorkPools::new(policy, &builder)?,
+            mode,
             negotiated_h2: AtomicBool::new(false),
+            protocols: Protocols::default(),
             api,
             websocket,
             stop_diagnostics: Notify::new(),
         })
     }
 
-    fn pool(builder: ClientBuilder) -> reqwest::Result<Client> {
-        builder
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .retry(retry::never())
-            .connect_timeout(CONNECT)
-            .timeout(Duration::from_secs(20))
-            .gzip(true)
-            .build()
+    pub(super) fn observe_protocol(&self, stats: &mut TransportStats) {
+        self.protocols.pricing.publish(&mut stats.pricing.protocol);
+        self.protocols.publish.publish(&mut stats.publish.protocol);
+        self.protocols.config.publish(&mut stats.config.protocol);
+        self.protocols.board.publish(&mut stats.board.protocol);
+    }
+
+    pub(super) fn reset_protocols(&self) {
+        let Protocols {
+            config,
+            board,
+            pricing,
+            publish,
+        } = &self.protocols;
+        for lane in [config, board, pricing, publish] {
+            lane.0.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn pool(builder: ClientBuilder, mode: HttpMode) -> reqwest::Result<Client> {
+        match mode {
+            HttpMode::Auto => builder,
+            HttpMode::Http1 => builder.http1_only(),
+            HttpMode::Http2 => builder.http2_prior_knowledge(),
+        }
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .retry(retry::never())
+        .connect_timeout(CONNECT)
+        .timeout(Duration::from_secs(20))
+        .gzip(true)
+        .build()
     }
 
     fn work_pool(&self, select: impl FnOnce(&WorkPools) -> &Client) -> &Client {
@@ -378,17 +504,20 @@ impl Remote {
         let Some(pools) = &self.multiplexed else {
             return &self.http;
         };
-        if pools.refused.load(Ordering::Relaxed) {
-            &pools.fallback
-        } else if self.negotiated_h2.load(Ordering::Relaxed) {
-            select(pools)
-        } else {
-            &self.http
+        if let Some(fallback) = &pools.fallback {
+            if pools.refused.load(Ordering::Relaxed) {
+                return fallback;
+            }
+            if !self.negotiated_h2.load(Ordering::Relaxed) {
+                return &self.http;
+            }
         }
+        select(pools)
     }
 
     fn work_error(&self, error: &anyhow::Error) {
         if let Some(pools) = &self.multiplexed
+            && pools.fallback.is_some()
             && protocol_refused(error)
         {
             // A cached config socket may still speak HTTP/2. Force HTTP/1.1
@@ -397,12 +526,36 @@ impl Remote {
         }
     }
 
-    async fn get(&self, pool: &Client, path: &str) -> Result<Response> {
+    fn observe(&self, response: &Response, protocol: Option<&Protocol>) -> Result<()> {
+        let version = response.version();
+        if let Some(observed) = protocol {
+            observed.record(version);
+        }
+        // HTTP/1-only clients can still receive HTTP/1.0. Preserve definitive refusals.
+        let compatible = match self.mode {
+            HttpMode::Auto => true,
+            HttpMode::Http1 => version == Version::HTTP_11,
+            HttpMode::Http2 => version == Version::HTTP_2,
+        };
+        ensure!(
+            compatible || response.status() != StatusCode::OK,
+            InvalidResponse::Protocol
+        );
+        Ok(())
+    }
+
+    async fn get(
+        &self,
+        pool: &Client,
+        path: &str,
+        protocol: Option<&Protocol>,
+    ) -> Result<Response> {
         let response = pool
             .get(format!("{}/{path}", self.api))
             .send()
             .await
             .map_err(reqwest::Error::without_url)?;
+        self.observe(&response, protocol)?;
         match response.status() {
             StatusCode::OK => Ok(response),
             StatusCode::TOO_MANY_REQUESTS => {
@@ -417,11 +570,15 @@ impl Remote {
     }
 
     async fn settings(&self) -> Result<(Settings, usize)> {
-        let response = self.get(&self.http, "config").await?;
+        let response = self
+            .get(&self.http, "config", Some(&self.protocols.config))
+            .await?;
         let negotiated = response.version() == Version::HTTP_2;
         let settings: Settings = serde_json::from_slice(&body(response).await?)
             .context("Invalid Canvas configuration")?;
-        settings.validate()?;
+        settings
+            .validate()
+            .context(Decode("Invalid Canvas configuration"))?;
         let count = settings.pixel_count()?;
         self.negotiated_h2.store(negotiated, Ordering::Relaxed);
         Ok((settings, count))
@@ -437,11 +594,10 @@ impl Remote {
     }
 
     pub(super) async fn read_colors(&self, rgb: &mut [[u8; 3]]) -> Result<()> {
-        read_exact(
-            self.get(&self.layers, "board").await?,
-            rgb.as_flattened_mut(),
-        )
-        .await
+        let response = self
+            .get(&self.layers, "board", Some(&self.protocols.board))
+            .await?;
+        read_exact(response, rgb.as_flattened_mut()).await
     }
 
     pub(super) async fn snapshot(&self) -> Result<(Config, Board)> {
@@ -461,7 +617,7 @@ impl Remote {
     }
 
     async fn heat(&self, count: usize, base: u8) -> Result<Vec<u8>> {
-        let response = self.get(&self.layers, "heat").await?;
+        let response = self.get(&self.layers, "heat", None).await?;
         let mut map = vec![0; count];
         read_exact(response, &mut map).await?;
         ensure!(
@@ -476,14 +632,15 @@ impl Remote {
             .get(
                 self.work_pool(|pools| &pools.prices),
                 &format!("challenge?x={}&y={}", pixel.x, pixel.y),
+                Some(&self.protocols.pricing),
             )
             .await
             .inspect_err(|error| self.work_error(error))?;
         let Price { bits, kib, epoch } =
             serde_json::from_slice(&body(response).await?).context("Invalid Canvas challenge")?;
-        validate_work(bits, kib)?;
+        validate_work(bits, kib).context(Decode("Invalid Canvas challenge"))?;
         Ok(Challenge {
-            epoch: FromHex::from_hex(epoch).context("Expected a 16-byte Canvas epoch")?,
+            epoch: FromHex::from_hex(epoch).context(Decode("Expected a 16-byte Canvas epoch"))?,
             bits,
             kib,
         })
@@ -506,6 +663,7 @@ impl Remote {
             .await
             .map_err(anyhow::Error::from)
             .inspect_err(|error| self.work_error(error))?;
+        self.observe(&response, Some(&self.protocols.publish))?;
         classify(response, stopped).await
     }
 
@@ -553,12 +711,12 @@ impl Settings {
         let range = 1..=0x0001_0000;
         ensure!(
             range.contains(&self.width) && range.contains(&self.height),
-            "Invalid Canvas dimensions"
+            Decode("Invalid Canvas dimensions")
         );
         usize::try_from(self.width)?
             .checked_mul(usize::try_from(self.height)?)
             .filter(|&count| count <= MAX_PIXELS)
-            .context("Canvas exceeds pixel limit")
+            .context(Decode("Canvas exceeds pixel limit"))
     }
 }
 
@@ -692,11 +850,11 @@ async fn read_exact(mut response: Response, mut dest: &mut [u8]) -> Result<()> {
     {
         let (prefix, rest) = dest
             .split_at_mut_checked(chunk.len())
-            .context("Oversized Canvas response")?;
+            .context(Decode("Oversized Canvas response"))?;
         prefix.copy_from_slice(&chunk);
         dest = rest;
     }
-    ensure!(dest.is_empty(), "Truncated Canvas response");
+    ensure!(dest.is_empty(), Decode("Truncated Canvas response"));
     Ok(())
 }
 
@@ -710,7 +868,7 @@ async fn body(mut response: Response) -> Result<Vec<u8>> {
     {
         ensure!(
             bytes.len().saturating_add(chunk.len()) <= MAX_JSON,
-            "Canvas response too large"
+            Decode("Canvas response too large")
         );
         bytes.extend_from_slice(&chunk);
     }

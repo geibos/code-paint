@@ -5,6 +5,8 @@ use model::{
 
 use super::{Key, Operator, loaded_cluster, running};
 
+mod observations;
+
 fn peers() -> Operator {
     let mut snapshot = running();
     let remote = |identity: &str| model::Node {
@@ -294,8 +296,7 @@ fn tall_network_shows_http_transport_and_local_timings_together() -> Result<()> 
 fn browse(width: u16, height: u16, pages: u8) -> Result<String> {
     let mut user = coordinator();
     user.snapshot.diagnostics = measurements();
-    ensure!(user.key('4').is_none());
-    ensure!(user.key('z').is_none());
+    ensure!(user.key('4').is_none() && user.key('z').is_none());
     let first = user.screen(width, height)?.text;
     ensure!(first.contains("↑↓"), "{first}");
     let mut text = first.clone();
@@ -306,6 +307,8 @@ fn browse(width: u16, height: u16, pages: u8) -> Result<String> {
     ensure!(user.press(Key::Down).is_none());
     ensure!(user.screen(width, height)?.text == first);
     ensure!(user.press(Key::Up).is_none());
+    ensure!(user.screen(width, height)?.text.contains("HTTP requested"));
+    ensure!(user.press(Key::Up).is_none());
     ensure!(user.screen(width, height)?.text.contains("Tail"));
     ensure!(user.key('z').is_none());
     ensure!(user.key('z').is_none());
@@ -315,7 +318,7 @@ fn browse(width: u16, height: u16, pages: u8) -> Result<String> {
 
 #[test]
 fn short_network_pages_reach_every_section_then_return_to_http() -> Result<()> {
-    for (width, height, pages) in [(50, 15, 4), (80, 24, 2)] {
+    for (width, height, pages) in [(50, 15, 5), (80, 24, 3)] {
         let text = browse(width, height, pages)?;
         check_rows(&text, DIAGNOSTICS)?;
         for field in ["429", "Outcomes", "Wait p95", "POST 409 price changed"] {

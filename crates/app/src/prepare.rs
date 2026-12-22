@@ -284,10 +284,10 @@ impl Runtime {
         }
         ensure!(!self.view.dry_only, "Offline mode cannot open Canvas");
         self.ensure_rate_limit()?;
-        self.options
-            .local
-            .as_deref()
-            .map_or_else(Client::live, Client::local)
+        self.options.local.as_deref().map_or_else(
+            || Client::live(self.options.http_version),
+            |base| Client::local(base, self.options.http_version),
+        )
     }
 
     #[expect(

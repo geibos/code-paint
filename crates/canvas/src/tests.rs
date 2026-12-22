@@ -1,6 +1,6 @@
 use super::{
-    Client, Conflict, Reply, Update, forbidden, http_status, retry_after, serve, simulator,
-    transport_failure,
+    Client, Conflict, Reply, Update, failure_kind, forbidden, http_status, retry_after, serve,
+    simulator, transport_failure,
 };
 use anyhow::{Context as _, Result, ensure};
 use axum::{
@@ -9,18 +9,19 @@ use axum::{
         Query,
         ws::{Message, WebSocketUpgrade},
     },
-    http::{StatusCode, header},
+    http::{Request, StatusCode, header},
     response::{IntoResponse as _, Response},
     routing::{get, post},
 };
 use core::{future::ready, time::Duration};
 use futures_util::StreamExt as _;
-use model::{Challenge, Pixel};
+use h2::client::handshake;
+use model::{Challenge, HttpMode, Pixel, TransportStats};
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     task::JoinHandle,
     time::{advance, pause, timeout},
 };
@@ -131,7 +132,9 @@ async fn rejects_non_loopback_endpoints() -> Result<()> {
         "http://127.0.0.1:80/path",
         "http://127.0.0.1:80?url=external",
     ] {
-        ensure!(Client::local(url).is_err(), "accepted {url}");
+        for mode in [HttpMode::Auto, HttpMode::Http1, HttpMode::Http2] {
+            ensure!(Client::local(url, mode).is_err(), "accepted {url}");
+        }
     }
     let rejected = timeout(DEADLINE, serve("0.0.0.0:0".parse()?)).await?;
     ensure!(rejected.is_err(), "exposed simulator on LAN");
@@ -218,7 +221,7 @@ impl Server {
     async fn start(router: Option<Router>) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
-        let client = Client::local(&base)?;
+        let client = Client::local(&base, HttpMode::Auto)?;
         let task = tokio::spawn(async move {
             if let Some(app) = router {
                 axum::serve(listener, app).await?;
@@ -264,10 +267,9 @@ fn board_fixture(rgb: Vec<u8>) -> Router {
 async fn rejects_truncated_and_oversized_rgb_but_allows_missing_heat() -> Result<()> {
     for rgb in [vec![0; 5], vec![0; 7]] {
         let server = Server::start(Some(board_fixture(rgb))).await?;
-        ensure!(
-            server.client.snapshot().await.is_err(),
-            "invalid RGB length"
-        );
+        let read = server.client.snapshot().await;
+        let error = read.err().context("accepted invalid RGB length")?;
+        ensure!(failure_kind(&error) == "decode", "bad RGB category");
     }
     let server = Server::start(Some(board_fixture(vec![1, 2, 3, 4, 5, 6]))).await?;
     let (settings, board) = server.client.snapshot().await?;
@@ -282,7 +284,8 @@ async fn rejects_untrusted_dimensions_before_reading_pixels() -> Result<()> {
     let server = Server::start(Some(config(4097, 4096))).await?;
     let rejected = server.client.snapshot().await;
     ensure!(
-        matches!(rejected, Err(error) if error.to_string().contains("pixel limit")),
+        matches!(rejected, Err(error) if error.to_string().contains("pixel limit")
+            && failure_kind(&error) == "decode"),
         "missing size limit"
     );
     Ok(())
@@ -339,6 +342,7 @@ async fn rejects_bad_challenge_before_scheduling() -> Result<()> {
         let server = Server::start(Some(app)).await?;
         let result = server.client.challenge(PIXEL).await;
         let error = result.err().context("accepted invalid price or epoch")?;
+        ensure!(failure_kind(&error) == "decode", "wrong price category");
         ensure!(
             http_status(&error).is_none(),
             "bad payload reported as HTTP failure"
@@ -363,6 +367,10 @@ async fn paint_does_not_follow_redirects() -> Result<()> {
     let response = server.client.paint(PIXEL, price, VALID, "abc").await;
     let error = response.err().context("redirect followed")?;
     ensure!(http_status(&error) == Some(307), "lost redirect status");
+    let mut stats = TransportStats::default();
+    server.client.observe_protocol(&mut stats);
+    ensure!(stats.publish.protocol == Some(HttpMode::Http1), "lost POST");
+    ensure!(stats.pricing.protocol.is_none(), "invented GET");
     Ok(())
 }
 
@@ -494,6 +502,77 @@ async fn pricing_delay_preserves_post_limits_and_can_be_reset() -> Result<()> {
     server.control(json!({"pricing_delay_ms": 0})).await?;
     let reset = timeout(DEADLINE, client.challenge(PIXEL)).await??;
     ensure!(reset == price, "could not reset pricing delay");
+    Ok(())
+}
+
+#[tokio::test]
+async fn simulator_advertises_a_bounded_h2c_window() -> Result<()> {
+    let server = Server::start(None).await?;
+    let addr = server.base.strip_prefix("http://").context("not local")?;
+    let (sender, driver) = handshake(TcpStream::connect(addr).await?).await?;
+    let mut lane = sender.ready().await?;
+    let request = Request::get(format!("{}/api/config", server.base)).body(())?;
+    let (response, _) = lane.send_request(request, true)?;
+    tokio::select! {
+        reply = timeout(DEADLINE, response) => ensure!(reply??.status() == StatusCode::OK, "config"),
+        _ = driver => anyhow::bail!("HTTP/2 connection closed before reply"),
+    }
+    ensure!(lane.current_max_send_streams() == 128, "wrong h2c limit");
+    Ok(())
+}
+
+#[tokio::test]
+async fn simulator_supports_both_rest_protocols_with_websocket_updates() -> Result<()> {
+    for (mode, expected) in [
+        (HttpMode::Auto, HttpMode::Http1),
+        (HttpMode::Http1, HttpMode::Http1),
+        (HttpMode::Http2, HttpMode::Http2),
+    ] {
+        let server = Server::start(None).await?;
+        let client = Client::local(&server.base, mode)?;
+        let mut stream = client.listen();
+        let ready = timeout(DEADLINE, stream.recv()).await?;
+        ensure!(ready == Some(Update::Connected), "upgrade failed");
+        let price = client.challenge(PIXEL).await?;
+        let reply = client.paint(PIXEL, price, VALID, "abc").await?;
+        ensure!(reply == Reply::Accepted, "paint failed");
+        let event = timeout(DEADLINE, stream.recv()).await?;
+        ensure!(event == Some(Update::Pixel(PIXEL)), "missing pixel");
+        check_board_protocol(&client, expected).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_on_an_existing_pool_does_not_reuse_old_protocol_observations() -> Result<()> {
+    let server = Server::start(None).await?;
+    let _price = server.client.challenge(PIXEL).await?;
+    server.client.reset_protocols();
+    let _plan = server.client.refresh().await?;
+    let mut current = TransportStats::default();
+    server.client.observe_protocol(&mut current);
+    ensure!(
+        current.config.protocol == Some(HttpMode::Http1),
+        "missing config"
+    );
+    ensure!(current.pricing.protocol.is_none(), "stale price");
+    current.publish.protocol = Some(HttpMode::Http2);
+    server.client.observe_protocol(&mut current);
+    ensure!(
+        current.publish.protocol == Some(HttpMode::Http2),
+        "erased prior response without a newer one"
+    );
+    Ok(())
+}
+
+async fn check_board_protocol(client: &Client, expected: HttpMode) -> Result<()> {
+    let (_, board) = client.snapshot().await?;
+    ensure!(board.matches(PIXEL), "missing paint");
+    let mut stats = TransportStats::default();
+    client.observe_protocol(&mut stats);
+    for channel in [stats.config, stats.board, stats.pricing, stats.publish] {
+        ensure!(channel.protocol == Some(expected), "wrong REST protocol");
+    }
     Ok(())
 }
 
@@ -886,9 +965,57 @@ async fn get_errors_do_not_expose_coordinates_or_unstructured_refusals() -> Resu
 }
 
 #[tokio::test]
-async fn get_transport_errors_do_not_expose_coordinates() -> Result<()> {
+async fn response_versions_survive_status_errors_and_are_shared_by_clones() -> Result<()> {
+    let server = Server::start(Some(Router::new())).await?;
+    let client = server.client.clone();
+    let mut stats = TransportStats {
+        requested: HttpMode::Http1,
+        ..TransportStats::default()
+    };
+    let _prior = stats.pricing.failures.insert("timeout".into(), 2);
+    ensure!(client.refresh().await.is_err(), "expected missing config");
+    let price = client.challenge(PIXEL).await;
+    let error = price.err().context("expected missing price")?;
+    ensure!(http_status(&error) == Some(404), "price status");
+    server.client.observe_protocol(&mut stats);
+    ensure!(stats.requested == HttpMode::Http1, "lost requested mode");
+    ensure!(stats.pricing.failures["timeout"] == 2, "lost failures");
+    let observed = Some(HttpMode::Http1);
+    ensure!(stats.pricing.protocol == observed, "lost GET");
+    ensure!(stats.config.protocol == observed, "lost config");
+    ensure!(stats.board.protocol.is_none(), "invented board response");
+    ensure!(stats.publish.protocol.is_none(), "invented POST response");
+    Ok(())
+}
+
+#[tokio::test]
+async fn forced_http11_rejects_http10_without_reporting_a_false_version() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let client = Client::local(&base, HttpMode::Http1)?;
+    let price = json!({"epoch":EPOCH,"bits":23,"kib":512});
+    let reply = format!("HTTP/1.0 200 OK\r\n\r\n{price}");
+    let (outcome, sent) = tokio::join!(client.challenge(PIXEL), wire_response(listener, &reply));
+    sent?;
+    let error = outcome.err().context("accepted HTTP/1.0")?;
+    let mut stats = TransportStats::default();
+    client.observe_protocol(&mut stats);
+    ensure!(stats.pricing.protocol.is_none(), "misreported HTTP/1.0");
+    let kind = failure_kind(&error);
+    ensure!(kind == "protocol negotiation", "wrong category: {kind}");
+    Ok(())
+}
+
+async fn loopback_pair() -> Result<(TcpListener, Client)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let client = Client::local(&base, HttpMode::Auto)?;
+    Ok((listener, client))
+}
+
+#[tokio::test]
+async fn get_transport_errors_do_not_expose_coordinates() -> Result<()> {
+    let (listener, client) = loopback_pair().await?;
     let disconnect = async {
         let (socket, _) = listener.accept().await?;
         drop(socket);
@@ -925,6 +1052,8 @@ fn transport_categories_ignore_private_context_and_messages() -> Result<()> {
         let cause = Error::new(kind, "connection reset: https://user:private@localhost/");
         let error = anyhow::Error::new(cause).context("timeout ?token=private");
         ensure!(transport_failure(&error) == expected, "wrong class: {kind}");
+        let label = expected.unwrap_or("other");
+        ensure!(failure_kind(&error) == label, "wrong category: {kind}");
     }
     Ok(())
 }
@@ -950,6 +1079,11 @@ fn transport_recognizes_socket_resource_exhaustion() -> Result<()> {
 }
 
 async fn partial_response(listener: TcpListener, status: u16, length: usize) -> Result<()> {
+    let reply = format!("HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\n\r\n{{");
+    wire_response(listener, &reply).await
+}
+
+async fn wire_response(listener: TcpListener, reply: &str) -> Result<()> {
     use tokio::io::{
         AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, copy, sink,
     };
@@ -964,15 +1098,13 @@ async fn partial_response(listener: TcpListener, status: u16, length: usize) -> 
         line.clear();
     }
     let _copied = copy(&mut (&mut reader).take(size), &mut sink()).await?;
-    let data = format!("HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\n\r\n{{");
-    reader.get_mut().write_all(data.as_bytes()).await?;
+    reader.get_mut().write_all(reply.as_bytes()).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn transport_does_not_turn_a_truncated_refusal_into_an_ambiguous_post() -> Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+    let (listener, client) = loopback_pair().await?;
     let price = Client::dry().challenge(PIXEL).await?;
     let (reply, sent) = tokio::join!(
         client.paint(PIXEL, price, VALID, "abc"),
@@ -986,13 +1118,13 @@ async fn transport_does_not_turn_a_truncated_refusal_into_an_ambiguous_post() ->
 #[tokio::test]
 async fn transport_distinguishes_interrupted_body_from_invalid_json() -> Result<()> {
     for (length, expected) in [(64, Some("read")), (1, None)] {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let client = Client::local(&format!("http://{}", listener.local_addr()?))?;
+        let (listener, client) = loopback_pair().await?;
         let respond = partial_response(listener, 200, length);
         let (result, sent) = tokio::join!(client.challenge(PIXEL), respond);
         sent?;
         let error = result.err().context("accepted bad body")?.context("price");
         ensure!(transport_failure(&error) == expected, "length {length}");
+        ensure!(failure_kind(&error) == expected.unwrap_or("decode"), "body");
     }
     Ok(())
 }
@@ -1126,10 +1258,27 @@ async fn restored_pixels_survive_first_subscription_refresh() -> Result<()> {
 }
 
 #[tokio::test]
+async fn dry_work_does_not_report_network_responses() -> Result<()> {
+    let client = Client::dry();
+    let _snapshot = client.snapshot().await?;
+    let price = client.challenge(PIXEL).await?;
+    let _receipt = client.paint(PIXEL, price, VALID, "abc").await?;
+    let mut stats = TransportStats::default();
+    client.observe_protocol(&mut stats);
+    for channel in [stats.config, stats.board, stats.pricing, stats.publish] {
+        ensure!(channel.protocol.is_none(), "dry run invented a response");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn restore_refuses_network_clients_and_wrong_board_shape() -> Result<()> {
     let client = Client::dry();
     let (_, mut board) = client.snapshot().await?;
-    for remote in [Client::live()?, Client::local("http://127.0.0.1:1")?] {
+    for remote in [
+        Client::live(HttpMode::Auto)?,
+        Client::local("http://127.0.0.1:1", HttpMode::Auto)?,
+    ] {
         ensure!(
             remote.restore_dry(&board).await.is_err(),
             "restored remote target"

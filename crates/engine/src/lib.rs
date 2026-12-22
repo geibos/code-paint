@@ -6,4 +6,4 @@ mod placement;
 mod tests;
 
 pub use job::{Job, Maintenance, Solution};
-pub use metrics::{HttpOutcome, JournalMeter, Metrics, Operation, RequestTiming};
+pub use metrics::{HttpOutcome, JournalMeter, Metrics, Operation, RequestTiming, bandwidth};

@@ -17,8 +17,10 @@ const MAX_OUTPUT_PIXELS: u32 = 4 * 1024 * 1024;
 
 pub(super) fn load(req: &Request, board: &Board, position: Option<Origin>) -> Result<Artwork> {
     validate_board(board)?;
-    let bytes =
-        read_file(&req.path).with_context(|| format!("Cannot read {}", req.path.display()))?;
+    let bytes = read_file(&req.path).with_context(|| {
+        let file = req.path.file_name().unwrap_or_default().to_string_lossy();
+        format!("Cannot read {file}")
+    })?;
     let decoder = open_decoder(&bytes)?;
     let (width, height) = output_size(req, board, position, decoder.dimensions())?;
     let source = DynamicImage::from_decoder(decoder).context("Corrupt image data")?;

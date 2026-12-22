@@ -1,6 +1,7 @@
 mod dialogs;
 mod flow;
 mod network;
+mod performance;
 
 use core::time::Duration;
 use std::borrow::Cow;
@@ -330,7 +331,11 @@ fn panel_block(area: Rect, number: usize, snapshot: &Snapshot, focus: usize) -> 
     let base = panel(name, color, border);
     match number {
         1 if snapshot.coordinator => flow::job(base, area, snapshot),
-        2 | 5 => timeline(base),
+        2 if snapshot.coordinator && network::show_pass(snapshot.phase) => timeline(
+            performance::caption(base, area.width, &snapshot.performance),
+        ),
+        5 => timeline(network::caption(base, snapshot)),
+        2 => timeline(base),
         3 if snapshot.coordinator => flow::strip(base, area, &snapshot.queues),
         _ => base,
     }
@@ -347,7 +352,11 @@ fn paint(frame: &mut Frame, (area, number): (Rect, usize), snapshot: &Snapshot, 
     match number {
         1 if !snapshot.coordinator => worker(frame, inner, snapshot),
         1 => job(frame, inner, snapshot),
-        2 => compute(frame, inner, snapshot),
+        2 => {
+            compute(frame, inner, snapshot);
+            let plot = performance::draw(frame, middle(inner, 3, 0), snapshot, state);
+            graph(frame, plot, &snapshot.compute_history, SKY);
+        }
         3 => nodes(frame, inner, snapshot, state),
         5 => canvas(frame, inner, snapshot),
         _ => logs(frame, inner, snapshot, state),
@@ -456,7 +465,6 @@ fn compute(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     line(frame, row(area, 0), total, SKY);
     line(frame, row(area, 1), sources, TEXT);
     line(frame, row(area, 2), format!("Capacity {capacity}"), MUTED);
-    graph(frame, area, &snapshot.compute_history, SKY);
 }
 
 const fn middle(area: Rect, top: u16, bottom: u16) -> Rect {
@@ -464,13 +472,12 @@ const fn middle(area: Rect, top: u16, bottom: u16) -> Rect {
     Rect::new(area.x, area.y.saturating_add(top), area.width, height)
 }
 
-fn graph(frame: &mut Frame, area: Rect, history: &[u64], color: Color) {
-    let plot = middle(area, 3, 0);
+fn graph(frame: &mut Frame, plot: Rect, history: &[u64], color: Color) {
     if plot.is_empty() {
         return;
     }
     if history.is_empty() {
-        line(frame, row(area, 3), "Waiting for samples", MUTED);
+        line(frame, row(plot, 0), "Waiting for samples", MUTED);
         return;
     }
     let width = usize::from(plot.width);
@@ -552,7 +559,7 @@ fn canvas(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
     line(frame, row(area, 0), speed, GOLD);
     line(frame, row(area, 1), format!("{board}  {reads}"), TEXT);
     line(frame, row(area, 2), clean(&snapshot.endpoint), MUTED);
-    graph(frame, area, &snapshot.accepted_history, GOLD);
+    graph(frame, middle(area, 3, 0), &snapshot.accepted_history, GOLD);
 }
 
 type Column = (&'static str, Constraint);

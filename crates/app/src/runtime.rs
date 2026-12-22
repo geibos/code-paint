@@ -6,6 +6,7 @@ use crate::{
     control::{describe, destination},
     executor::{Completion, Executor},
     network::{Flights, MAX_BATCH},
+    observe::Recorder,
     paint::{Journal, Pipeline, WindowLimits},
     power::{self, Inhibitor},
     prepare::{Edit, Prepared},
@@ -17,6 +18,7 @@ use model::{Action, Node, Phase, Profile, Queues, Snapshot, WaitReason};
 use std::future::pending;
 use std::{
     net::Ipv4Addr,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 use storage::{Mark, Store};
@@ -53,6 +55,7 @@ pub(crate) struct Runtime {
     pub deadlines: Flights,
     pub executor: Executor,
     pub metrics: Metrics,
+    pub recorder: Option<Arc<Recorder>>,
     pub meter: Throughput,
     pub waits: Waits,
     pub dips: Dips,
@@ -127,6 +130,7 @@ impl Runtime {
             deadlines: Flights::default(),
             executor: Executor::new()?,
             metrics: Metrics::new()?,
+            recorder: None,
             meter: Throughput::new(Instant::now()),
             waits: Waits::default(),
             dips: Dips::default(),
@@ -163,12 +167,15 @@ fn saved_author(options: &Options, store: &Store) -> Result<String> {
 
 fn initial_view(options: &Options, store: &Store, local_node: &Node) -> Result<Snapshot> {
     let coordinator = options.coordinator || options.dry_run;
-    let author = saved_author(options, store)?;
     let mut view = Snapshot {
         coordinator,
         name: local_node.name.clone(),
-        author,
+        author: saved_author(options, store)?,
         endpoint: initial_endpoint(options)?,
+        transport: model::TransportStats {
+            requested: options.http_version,
+            ..model::TransportStats::default()
+        },
         dry_only: options.dry_run,
         dry_run: options.dry_run,
         yes: options.yes,
@@ -210,7 +217,7 @@ fn initial_endpoint(options: &Options) -> Result<String> {
         return Ok("Offline simulation".to_owned());
     }
     if let Some(base) = &options.local {
-        let _client = canvas::Client::local(base)?;
+        let _client = canvas::Client::local(base, options.http_version)?;
         return Ok(base.clone());
     }
     Ok("https://canvas.bandwidthyt.com".to_owned())
@@ -395,6 +402,12 @@ impl Runtime {
     }
 
     pub(crate) fn reset_diagnostics(&mut self) {
+        self.view.http = model::HttpStats::default();
+        self.view.transport = model::TransportStats {
+            requested: self.options.http_version,
+            ..model::TransportStats::default()
+        };
+        self.view.performance = model::Performance::default();
         self.store.reset_stats();
         self.waits = Waits::default();
         self.dips = Dips::default();

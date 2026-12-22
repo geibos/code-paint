@@ -1,5 +1,6 @@
 use super::PRICE_WINDOW;
-use crate::network::{PORTION, bandwidth};
+use crate::network::PORTION;
+use engine::bandwidth;
 use model::{Challenge, Snapshot, WINDOW};
 use num_traits::ToPrimitive;
 

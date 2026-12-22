@@ -1,5 +1,5 @@
 //! Bounded asynchronous work. Only this coordinator module can publish a pixel.
-use crate::runtime::Runtime;
+use crate::{observe::Call, runtime::Runtime};
 use anyhow::{Context as _, Error, Result, ensure};
 use canvas::{Client, Refresh, Reply, forbidden, http_status, retry_after};
 use cluster::Link;
@@ -627,25 +627,32 @@ impl Runtime {
     }
 
     fn synchronize(&mut self) -> Result<()> {
+        let action = self.update_feed()?;
+        if !self.view.synced {
+            pressure::suspend(self);
+        }
+        self.trace_sync(action);
+        self.handle_sync(action)
+    }
+
+    fn update_feed(&mut self) -> Result<Action> {
         let job = self.job.as_mut().context("Missing job")?;
         let pipe = self
             .pipeline
             .as_mut()
             .context("Missing Canvas connection")?;
         let action = pipe.synchronize(job);
-        self.view.synced = matches!(action, Action::Ready | Action::Background);
+        let synced = matches!(action, Action::Ready | Action::Background);
+        if synced && !self.view.synced {
+            self.metrics
+                .begin_coverage(job.generation(), job.on_board());
+        }
+        self.view.synced = synced;
         self.view.deferred = job.deferred().saturating_add(pipe.feed.unknown());
         pipe.feed
             .sync_detail()
             .clone_into(&mut self.view.sync_detail);
-        if !self.view.synced {
-            let price = pipe.window.suspend();
-            let post = pipe.posts.suspend();
-            price.record(self, "GET price");
-            post.record(self, "POST");
-        }
-        self.trace_sync(action);
-        self.handle_sync(action)
+        Ok(action)
     }
 
     fn handle_sync(&mut self, action: Action) -> Result<()> {
@@ -771,7 +778,7 @@ impl Runtime {
         let Some(call) = read else {
             return Ok(None);
         };
-        self.record_http(operation, call.timing(), read_outcome(&call.response));
+        self.record_http(operation, &call, read_outcome(&call.response));
         match call.response {
             Ok(payload) if self.view.phase == Phase::Running => Ok(Some(payload)),
             Ok(_) => Ok(None),
@@ -788,12 +795,10 @@ impl Runtime {
         let Some(call) = read else {
             return Ok(());
         };
-        let timing = call.timing();
-        let quote = call.response;
-        let outcome = read_outcome(&quote);
+        let outcome = read_outcome(&call.response);
         pipe.window.completed(call.completed, call.service, outcome);
-        self.record_http(Operation::Pricing, timing, outcome);
-        match quote {
+        self.record_http(Operation::Pricing, &call, outcome);
+        match call.response {
             Ok(price) => self.offer_price(index, price),
             Err(error) => self.transient(Operation::Pricing, index, &error),
         }
@@ -802,6 +807,7 @@ impl Runtime {
     fn offer_price(&mut self, index: usize, price: Challenge) -> Result<()> {
         count_quote(&mut self.view, price.bits);
         if self.view.phase == Phase::Running {
+            self.metrics.quote(price);
             let pipe = self.pipeline.as_mut().context("Missing pipeline")?;
             self.view.kib = price.kib;
             pipe.recovery.priced(index);
@@ -970,10 +976,42 @@ impl Runtime {
         Ok(())
     }
 
-    fn record_http(&mut self, operation: Operation, timing: RequestTiming, outcome: HttpOutcome) {
+    fn record_http<Response>(
+        &mut self,
+        operation: Operation,
+        call: &Timed<Response>,
+        outcome: HttpOutcome,
+    ) {
+        let timing = call.timing();
         self.metrics.api(operation, timing, outcome);
-        if outcome == HttpOutcome::Success {
-            return;
+        if let Some(pipe) = &self.pipeline {
+            pipe.client.observe_protocol(&mut self.view.transport);
+        }
+        let failure = if outcome == HttpOutcome::Failed {
+            call.response.as_ref().err().map(canvas::failure_kind)
+        } else {
+            None
+        };
+        if let Some(recorder) = &self.recorder
+            && !self.view.dry_run
+        {
+            let sample = Call::new(operation, timing, outcome, failure);
+            recorder.push(self.current_generation(), sample);
+        }
+        if outcome != HttpOutcome::Success {
+            self.http_problem(operation, outcome, failure);
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.job
+            .as_ref()
+            .map_or(self.view.generation, Job::generation)
+    }
+
+    fn http_problem(&mut self, operation: Operation, outcome: HttpOutcome, failure: Option<&str>) {
+        if let Some(cause) = failure {
+            count_failure(&mut self.view.transport, operation, cause);
         }
         let label = operation_label(operation);
         let problem = &mut self.view.http.last_problem;
@@ -1004,7 +1042,7 @@ impl Runtime {
 
     fn record_publication(&mut self, call: &Timed<Reply>) {
         let outcome = post_outcome(&call.response);
-        self.record_http(Operation::Publish, call.timing(), outcome);
+        self.record_http(Operation::Publish, call, outcome);
         if let Some(pipe) = &mut self.pipeline {
             pipe.posts.completed(call.completed, call.service, outcome);
             // Only an explicit downstream refusal constrains the other lane.
@@ -1243,6 +1281,20 @@ impl Runtime {
             self.pipeline = None;
             self.status("Pass complete");
         }
+    }
+}
+
+fn count_failure(transport: &mut model::TransportStats, operation: Operation, cause: &str) {
+    let channel = match operation {
+        Operation::Pricing => &mut transport.pricing,
+        Operation::Publish => &mut transport.publish,
+        Operation::Board => &mut transport.board,
+        Operation::Config => &mut transport.config,
+    };
+    if let Some(count) = channel.failures.get_mut(cause) {
+        *count = count.saturating_add(1);
+    } else {
+        let _previous = channel.failures.insert(cause.to_owned(), 1);
     }
 }
 

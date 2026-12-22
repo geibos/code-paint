@@ -3,8 +3,10 @@ use hdrhistogram::Histogram;
 use http::Samples;
 pub use http::{HttpOutcome, Operation, RequestTiming};
 pub use journal::JournalMeter;
-use model::Snapshot;
+use model::{Challenge, Snapshot};
 use num_traits::ToPrimitive as _;
+use performance::Window;
+pub use performance::bandwidth;
 use std::{
     mem,
     time::{Duration, Instant},
@@ -12,6 +14,7 @@ use std::{
 
 mod http;
 mod journal;
+mod performance;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +28,7 @@ pub struct Metrics {
     publish: Samples,
     config: Samples,
     board: Samples,
+    performance: Window,
     requests: u32,
     accepted: u32,
     last: Instant,
@@ -70,6 +74,7 @@ impl Metrics {
             publish: Samples::new()?,
             config: Samples::new()?,
             board: Samples::new()?,
+            performance: Window::default(),
             requests: 0,
             accepted: 0,
             last: started,
@@ -91,6 +96,17 @@ impl Metrics {
         if operation == Operation::Publish && outcome == HttpOutcome::Success {
             self.accepted = self.accepted.saturating_add(1);
         }
+    }
+
+    /// Start sampling after the initial board merge, before any new work is admitted.
+    pub fn begin_coverage(&mut self, generation: u64, on_board: usize) {
+        self.performance
+            .begin(generation, on_board, self.publish.successes());
+    }
+
+    /// Record one decoded price, including its actual memory cost and surcharge.
+    pub fn quote(&mut self, price: Challenge) {
+        self.performance.quote(price);
     }
 
     /// Record an observation from the local network.
@@ -126,6 +142,7 @@ impl Metrics {
         self.publish.refresh(&mut view.http.publish, elapsed);
         self.config.refresh(&mut view.http.config, elapsed);
         self.board.refresh(&mut view.http.board, elapsed);
+        self.performance.refresh(view, now);
         self.refresh_lan(view);
         if let Some(interval) = elapsed {
             self.boundary = self

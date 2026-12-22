@@ -1,19 +1,7 @@
 use super::LEASE;
-use engine::Job;
+use engine::{Job, bandwidth};
 use model::Node;
 use num_traits::ToPrimitive as _;
-
-const CALIBRATION_KIB: f64 = 1_024.0;
-
-// Wall-time CPU/GPU samples include idle time and can mix differently priced
-// challenges. Both the live active rate and the fallback use KiB × attempts/s.
-pub(crate) fn bandwidth(node: &Node) -> f64 {
-    if node.active_rate.is_finite() && node.active_rate > 0.0 {
-        node.active_rate
-    } else {
-        (node.profile.cpu_hps + node.profile.gpu_hps) * CALIBRATION_KIB
-    }
-}
 
 // A serial executor needs time for all queued attempts and the return trip.
 // Spend at most half the remainder per take to allow for rate fluctuations.

@@ -1,5 +1,5 @@
 use super::super::{Remote, classify, transport_failure};
-use crate::{Attempt, Reply, orderly_shutdown};
+use crate::{Attempt, Reply, failure_kind, orderly_shutdown};
 use anyhow::{Context as _, Result, bail, ensure};
 use axum::{
     body::Body,
@@ -15,9 +15,12 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use model::Pixel;
+use model::{HttpMode, Pixel, TransportStats};
 use reqwest::{Certificate, Client};
-use std::{io::ErrorKind, sync::Arc};
+use std::{
+    io::{Error, ErrorKind},
+    sync::Arc,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Notify,
@@ -46,7 +49,7 @@ struct Peer {
     tls: TlsAcceptor,
 }
 
-async fn pair(protocol: &[u8]) -> Result<(Remote, Peer)> {
+async fn pair(protocol: &[u8], mode: HttpMode) -> Result<(Remote, Peer)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (tls, root) = identity(addr.ip().to_string(), protocol)?;
@@ -54,6 +57,7 @@ async fn pair(protocol: &[u8]) -> Result<(Remote, Peer)> {
     let remote = Remote::new(
         format!("https://{addr}/api"),
         format!("wss://{addr}/api/ws"),
+        mode,
         builder,
     )?;
     Ok((remote, Peer { listener, tls }))
@@ -110,17 +114,26 @@ async fn paint_http11(client: Remote) -> Result<()> {
         matches!(receipt, Reply::Accepted),
         "missing HTTP/1.1 receipt"
     );
+    let mut stats = TransportStats::default();
+    client.observe_protocol(&mut stats);
+    ensure!(
+        stats.pricing.protocol == Some(HttpMode::Http1)
+            && stats.publish.protocol == Some(HttpMode::Http1),
+        "wrong HTTP/1.1 response versions"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn tls_with_only_http11_still_returns_a_price() -> Result<()> {
-    let (client, peer) = pair(b"http/1.1").await?;
-    let run = async move {
-        let _settings = client.settings().await?;
-        paint_http11(client).await
-    };
-    timeout(DEADLINE, async { tokio::try_join!(run, fallback(peer)) }).await??;
+    for mode in [HttpMode::Auto, HttpMode::Http1] {
+        let (client, peer) = pair(b"http/1.1", mode).await?;
+        let run = async move {
+            let _settings = client.settings().await?;
+            paint_http11(client).await
+        };
+        timeout(DEADLINE, async { tokio::try_join!(run, fallback(peer)) }).await??;
+    }
     Ok(())
 }
 
@@ -231,7 +244,9 @@ async fn mixed_requests(client: Remote, received: &Notify) -> Result<()> {
     );
     let error = write.err().context("reset POST counted as accepted")?;
     ensure!(
-        transport_failure(&error) == Some("h2 reset") && !orderly_shutdown(&error),
+        transport_failure(&error) == Some("h2 reset")
+            && !orderly_shutdown(&error)
+            && failure_kind(&error) == "h2 reset",
         "unclassified reset: {error:#}"
     );
     ensure!(sibling? == challenge, "reset lost sibling GET");
@@ -240,8 +255,12 @@ async fn mixed_requests(client: Remote, received: &Notify) -> Result<()> {
 
 #[tokio::test]
 async fn negotiated_stream_limit_preserves_gets_across_a_post_reset() -> Result<()> {
-    for (limit, reason) in [(2, Reason::CANCEL), (3, Reason::NO_ERROR)] {
-        let (client, peer) = pair(b"h2").await?;
+    for (mode, limit, reason) in [
+        (HttpMode::Auto, 2, Reason::CANCEL),
+        (HttpMode::Auto, 3, Reason::NO_ERROR),
+        (HttpMode::Http2, 2, Reason::NO_ERROR),
+    ] {
+        let (client, peer) = pair(b"h2", mode).await?;
         let read = Notify::new();
         timeout(DEADLINE, async {
             tokio::try_join!(
@@ -293,7 +312,7 @@ async fn paint_during_stall(client: &Remote, stalled: &Notify) -> Result<()> {
 
 #[tokio::test]
 async fn stalled_rgb_connection_does_not_block_pricing_or_publication() -> Result<()> {
-    let (client, peer) = pair(b"h2").await?;
+    let (client, peer) = pair(b"h2", HttpMode::Auto).await?;
     let stalled = Notify::new();
     timeout(DEADLINE, async {
         tokio::select! {
@@ -315,14 +334,10 @@ async fn serve_once(peer: &Peer, payload: &'static str) -> Result<()> {
     match session.accept().await {
         None => Ok(()),
         Some(Ok(_)) => bail!("unexpected stream during drain"),
-        Some(Err(error))
-            if error
-                .get_io()
-                .is_some_and(|socket| socket.kind() == ErrorKind::BrokenPipe) =>
-        {
-            Ok(())
-        }
-        Some(Err(error)) => Err(error.into()),
+        Some(Err(error)) => match error.get_io().map(Error::kind) {
+            Some(ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => Ok(()),
+            Some(_) | None => Err(error.into()),
+        },
     }
 }
 
@@ -334,11 +349,16 @@ fn switch_to_http11(peer: &mut Peer) {
 
 #[tokio::test]
 async fn rejected_config_cannot_select_http2() -> Result<()> {
-    let (client, mut peer) = pair(b"h2").await?;
+    let (client, mut peer) = pair(b"h2", HttpMode::Auto).await?;
     timeout(DEADLINE, async {
         let (settings, served) = tokio::join!(client.settings(), serve_once(&peer, "{}"));
         served?;
-        ensure!(settings.is_err(), "accepted invalid config");
+        let error = settings.err().context("accepted invalid config")?;
+        ensure!(failure_kind(&error) == "decode", "wrong config failure");
+        let mut stats = TransportStats::default();
+        client.observe_protocol(&mut stats);
+        ensure!(stats.config.protocol == Some(HttpMode::Http2), "lost h2");
+        ensure!(stats.pricing.protocol.is_none(), "invented price version");
         switch_to_http11(&mut peer);
         tokio::try_join!(paint_http11(client), fallback(peer))
     })
@@ -362,8 +382,59 @@ async fn refused<Output>(peer: &Peer, request: impl Future<Output = Result<Outpu
     Ok(())
 }
 
+#[tokio::test]
+async fn forced_config_rejects_the_opposite_protocol() -> Result<()> {
+    for (mode, protocol) in [
+        (HttpMode::Http1, b"h2".as_slice()),
+        (HttpMode::Http2, b"http/1.1".as_slice()),
+    ] {
+        let (client, peer) = pair(protocol, mode).await?;
+        timeout(DEADLINE, refused(&peer, client.settings())).await??;
+        let mut stats = TransportStats::default();
+        client.observe_protocol(&mut stats);
+        ensure!(stats.config.protocol.is_none(), "invented a response");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn forced_http2_never_downgrades_after_lane_refusal() -> Result<()> {
+    let (client, mut peer) = pair(b"h2", HttpMode::Http2).await?;
+    timeout(DEADLINE, async {
+        let price = negotiate(&client, &peer).await?;
+        switch_to_http11(&mut peer);
+        refused(&peer, client.paint(submission(price))).await?;
+        refused(&peer, client.challenge(POINT)).await?;
+        refused(&peer, client.read_colors(&mut [[0; 3]])).await?;
+        let mut stats = TransportStats::default();
+        client.observe_protocol(&mut stats);
+        ensure!(stats.pricing.protocol == Some(HttpMode::Http2), "lost h2");
+        ensure!(stats.publish.protocol.is_none(), "invented POST response");
+        ensure!(stats.board.protocol.is_none(), "invented RGB response");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn heat_is_not_an_rgb_observation() -> Result<()> {
+    let (client, peer) = pair(b"h2", HttpMode::Http2).await?;
+    timeout(DEADLINE, async {
+        let _heat = tokio::try_join!(client.heat(1, 8), serve_once(&peer, "\0"))?;
+        let mut stats = TransportStats::default();
+        client.observe_protocol(&mut stats);
+        ensure!(stats.board.protocol.is_none(), "heat counted as RGB");
+        let mut rgb = [[0; 3]];
+        tokio::try_join!(client.read_colors(&mut rgb), serve_once(&peer, "rgb"))?;
+        client.observe_protocol(&mut stats);
+        ensure!(stats.board.protocol == Some(HttpMode::Http2), "lost RGB");
+        Ok(())
+    })
+    .await?
+}
+
 async fn refuse_lane(method: Method) -> Result<()> {
-    let (client, mut peer) = pair(b"h2").await?;
+    let (client, mut peer) = pair(b"h2", HttpMode::Auto).await?;
     let price = negotiate(&client, &peer).await?;
     switch_to_http11(&mut peer);
     if method == Method::POST {
@@ -407,7 +478,7 @@ async fn while_stalled<Output>(
 
 #[tokio::test]
 async fn stalled_price_connection_does_not_block_publication() -> Result<()> {
-    let (client, peer) = pair(b"h2").await?;
+    let (client, peer) = pair(b"h2", HttpMode::Auto).await?;
     timeout(DEADLINE, async {
         let price = negotiate(&client, &peer).await?;
         let get = client.challenge(POINT);
@@ -421,7 +492,7 @@ async fn stalled_price_connection_does_not_block_publication() -> Result<()> {
 
 #[tokio::test]
 async fn stalled_publication_connection_does_not_block_prices() -> Result<()> {
-    let (client, peer) = pair(b"h2").await?;
+    let (client, peer) = pair(b"h2", HttpMode::Auto).await?;
     timeout(DEADLINE, async {
         let price = negotiate(&client, &peer).await?;
         let get = client.challenge(POINT);
@@ -478,7 +549,7 @@ async fn reconnect(client: &Remote, peer: &Peer) -> Result<()> {
 
 #[tokio::test]
 async fn one_handshake_per_lane_for_concurrent_requests_after_goaway() -> Result<()> {
-    let (client, peer) = pair(b"h2").await?;
+    let (client, peer) = pair(b"h2", HttpMode::Auto).await?;
     timeout(DEADLINE, reconnect(&client, &peer)).await??;
     // Only one socket per lane was accepted. Excess dials are queued here.
     let listener = peer.listener.into_std()?;
@@ -494,21 +565,23 @@ async fn one_handshake_per_lane_for_concurrent_requests_after_goaway() -> Result
     Ok(())
 }
 
-async fn goaway(peer: &Peer, reason: Reason) -> Result<()> {
+async fn goaway(peer: &Peer, reason: Reason) -> Result<Session> {
     let mut session = server::handshake(peer.accept().await?).await?;
     // Do not accept the request: GOAWAY must exclude the in-flight stream.
     session.abrupt_shutdown(reason);
     let _closed = session.accept().await;
-    Ok(())
+    // Keep the read half alive until the client sees GOAWAY. Dropping a socket
+    // with the POST still unread can reset TCP before the frame is delivered.
+    Ok(session)
 }
 
 /// cancel-safe: yes; the peer and request are local to this test.
 async fn excluded_post(reason: Reason) -> Result<anyhow::Error> {
-    let (client, peer) = pair(b"h2").await?;
-    let price = negotiate(&client, &peer).await?;
+    let (client, peer) = pair(b"h2", HttpMode::Auto).await?;
+    let price = negotiate(&client, &peer).await.context("price setup")?;
     let post = client.paint(submission(price));
     let (result, sent) = tokio::join!(post, goaway(&peer, reason));
-    sent?;
+    let _connection = sent.context("send GOAWAY")?;
     result.err().context("accepted excluded POST")
 }
 
@@ -523,6 +596,8 @@ async fn only_goaway_with_no_error_is_orderly() -> Result<()> {
         let error = cause.context("paint");
         ensure!(transport_failure(&error) == Some("h2 goaway"), "{error:#}");
         ensure!(orderly_shutdown(&error) == orderly, "{error:#}");
+        let label = if orderly { "goaway" } else { "h2 goaway" };
+        ensure!(failure_kind(&error) == label, "wrong GOAWAY category");
     }
     let bare = anyhow::Error::new(h2::Error::from(Reason::NO_ERROR));
     ensure!(!orderly_shutdown(&bare), "missing GOAWAY frame");
@@ -539,7 +614,7 @@ async fn incomplete(peer: Peer) -> Result<reqwest::Response> {
 
 #[tokio::test]
 async fn connection_loss_after_http2_headers_is_a_transport_failure() -> Result<()> {
-    let (client, peer) = pair(b"h2").await?;
+    let (client, peer) = pair(b"h2", HttpMode::Auto).await?;
     let request = client.http.post(format!("{}/paint", client.api));
     // Dropping the server future closes TLS between the headers and END_STREAM.
     let headers = timeout(DEADLINE, async {

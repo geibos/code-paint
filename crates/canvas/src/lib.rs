@@ -7,7 +7,7 @@ mod simulator;
 use anyhow::{Result, bail, ensure};
 use core::time::Duration;
 use live::Remote;
-use model::{Board, Challenge, Pixel};
+use model::{Board, Challenge, HttpMode, Pixel, TransportStats};
 use serde::{Deserialize, Serialize};
 use simulation::Simulation;
 use std::sync::Arc;
@@ -21,7 +21,9 @@ struct Attempt<'author> {
     name: &'author str,
 }
 
-pub use live::{forbidden, http_status, orderly_shutdown, retry_after, transport_failure};
+pub use live::{
+    failure_kind, forbidden, http_status, orderly_shutdown, retry_after, transport_failure,
+};
 pub use simulator::serve;
 
 const MAX_REQUESTS: usize = 1024;
@@ -169,20 +171,34 @@ impl Client {
         }
     }
 
-    /// Prepare the official HTTPS/WSS client without opening a connection.
+    /// Prepare the official HTTPS/WSS client. `mode` applies only to REST.
     ///
     /// # Errors
     /// Returns an error if transport initialization fails.
-    pub fn live() -> Result<Self> {
-        Ok(Self(Backend::Http(Arc::new(Remote::live()?))))
+    pub fn live(mode: HttpMode) -> Result<Self> {
+        Ok(Self(Backend::Http(Arc::new(Remote::live(mode)?))))
     }
 
-    /// Prepare a client for a loopback simulator.
+    /// Prepare a loopback simulator client. Only explicit HTTP/2 uses cleartext h2c.
     ///
     /// # Errors
     /// Rejects non-loopback destinations and transport initialization failures.
-    pub fn local(base: &str) -> Result<Self> {
-        Ok(Self(Backend::Http(Arc::new(Remote::local(base)?))))
+    pub fn local(base: &str, mode: HttpMode) -> Result<Self> {
+        Ok(Self(Backend::Http(Arc::new(Remote::local(base, mode)?))))
+    }
+
+    /// Copy the last REST response versions, leaving failure counts and requested mode intact.
+    pub fn observe_protocol(&self, stats: &mut TransportStats) {
+        if let Backend::Http(remote) = &self.0 {
+            remote.observe_protocol(stats);
+        }
+    }
+
+    /// Start a new pass on an existing pool without reporting the prior pass's versions.
+    pub fn reset_protocols(&self) {
+        if let Backend::Http(remote) = &self.0 {
+            remote.reset_protocols();
+        }
     }
 
     /// Create an independent, deterministic in-memory board without network capabilities.

@@ -14,7 +14,7 @@ h2 = "0.4"
 hex = "0.4"
 httpdate = "1"
 hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["service", "tokio"] }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 model.workspace = true
 reqwest = { version = "0.12.28", default-features = false, features = ["gzip", "http2", "json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false }

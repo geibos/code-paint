@@ -107,10 +107,10 @@ pub struct Snapshot {
     /// Confirmed writes, including receipts retained in the checkpoint.
     pub accepted: usize,
     /// Successful writes this pass, unavailable from checkpoint marks alone.
-    #[serde(skip)]
+    #[serde(default)]
     pub pass_paints: Option<crate::PaintLanes>,
     /// Targets awaiting pricing admission, excluding in-flight requests.
-    #[serde(skip)]
+    #[serde(default)]
     pub unpriced: crate::PaintLanes,
     /// Targets matching the latest local copy of the canvas.
     pub on_board: usize,
@@ -122,6 +122,12 @@ pub struct Snapshot {
     pub queues: crate::Queues,
     /// Local operation metrics for the coordinator.
     pub http: crate::HttpStats,
+    /// Observed HTTP versions and failure categories by operation.
+    #[serde(default)]
+    pub transport: crate::TransportStats,
+    /// Throughput and price distribution for the rolling observation window.
+    #[serde(default)]
+    pub performance: crate::Performance,
     /// Timings and wait distribution observed locally by the coordinator.
     #[serde(default)]
     pub diagnostics: crate::Diagnostics,

@@ -3,6 +3,7 @@ mod cli;
 mod control;
 mod executor;
 mod network;
+mod observe;
 mod paint;
 mod power;
 mod prepare;
@@ -53,6 +54,7 @@ async fn benchmark(options: &Options) -> Result<()> {
 
 async fn interact(mut app: Runtime) -> Result<()> {
     let (snapshots, screen) = watch::channel(app.view.clone());
+    let _observer = observe::start(&mut app, &screen).await?;
     let (actions, commands) = mpsc::channel(32);
     let terminal = task::spawn_blocking(move || tui::run(screen, actions));
     let outcome = app.run(commands, snapshots).await;
