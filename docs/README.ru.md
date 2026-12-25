@@ -1,5 +1,12 @@
 # code-paint
 
+![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-fab387?logo=rust&logoColor=white&labelColor=313244)
+![macOS на Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-89b4fa?logo=apple&logoColor=white&labelColor=313244)
+![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-a6e3a1?logo=linux&logoColor=white&labelColor=313244)
+![GPU: Metal или OpenGL](https://img.shields.io/badge/GPU-Metal%20%7C%20OpenGL-cba6f7?labelColor=313244)
+[![easy-peasy-rust](https://img.shields.io/badge/style-easy--peasy-fecc02.svg)](https://github.com/skatromb/easy-peasy-rust)
+![Статус: в архиве](https://img.shields.io/badge/status-archived-9399b2?labelColor=313244)
+
 [English](../README.md) · **Русский**
 
 > **Проект завершён и передан в архив.** Для нашей задачи достаточно терминального интерфейса: из него можно разместить изображение, подключить вычислительные узлы и следить за результатом. Мы оставляем исходники и документацию открытыми, но не планируем новые функции или поддержку изменений внешнего API.

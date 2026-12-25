@@ -1,5 +1,12 @@
 # code-paint
 
+![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-fab387?logo=rust&logoColor=white&labelColor=313244)
+![macOS on Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-89b4fa?logo=apple&logoColor=white&labelColor=313244)
+![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-a6e3a1?logo=linux&logoColor=white&labelColor=313244)
+![GPU: Metal or OpenGL](https://img.shields.io/badge/GPU-Metal%20%7C%20OpenGL-cba6f7?labelColor=313244)
+[![easy-peasy-rust](https://img.shields.io/badge/style-easy--peasy-fecc02.svg)](https://github.com/skatromb/easy-peasy-rust)
+![Status: archived](https://img.shields.io/badge/status-archived-9399b2?labelColor=313244)
+
 **English** · [Русский](docs/README.ru.md)
 
 > **Archived.** The terminal interface does everything we need: place an image, connect workers and track progress. The source and documentation remain available, but we don't plan to add features or adapt the client to future API changes.
